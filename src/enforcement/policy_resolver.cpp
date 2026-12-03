@@ -1,0 +1,185 @@
+#include "policy_resolver.hpp"
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
+
+namespace duckdb {
+
+bool ResolvedTable::Matched() const {
+	if (!row_filters.empty()) {
+		return true;
+	}
+	for (auto &mask : column_masks) {
+		if (mask) {
+			return true;
+		}
+	}
+	return false;
+}
+
+vector<string> ResolvedTable::PolicyNames() const {
+	vector<string> result;
+	for (auto &mask : column_masks) {
+		if (mask && std::find(result.begin(), result.end(), mask->name) == result.end()) {
+			result.push_back(mask->name);
+		}
+	}
+	for (auto &filter : row_filters) {
+		result.push_back(filter.get().name);
+	}
+	return result;
+}
+
+string DisplayNames(const vector<string> &names) {
+	vector<string> quoted;
+	for (auto &name : names) {
+		quoted.push_back("\"" + name + "\"");
+	}
+	return StringUtil::Join(quoted, ", ");
+}
+
+PolicyResolver::PolicyResolver(ClientContext &context_p, const AccessPolicies &policies_p)
+    : context(context_p), policies(policies_p) {
+}
+
+idx_t PolicyResolver::Add(TableCatalogEntry &table, optional<TableVersion> version) {
+	for (idx_t handle = 0; handle < targets.size(); handle++) {
+		if (&targets[handle].table.get() == &table && targets[handle].version == version) {
+			return handle;
+		}
+	}
+	targets.push_back({table, std::move(version)});
+	return targets.size() - 1;
+}
+
+const ResolvedTable &PolicyResolver::Get(idx_t handle) {
+	D_ASSERT(handle < targets.size());
+	if (handle >= resolved.size()) {
+		ResolvePending();
+	}
+	return *resolved[handle];
+}
+
+void PolicyResolver::ResolvePending() {
+	auto first = resolved.size();
+	// the tags of the DuckLake tables, read once per catalog
+	vector<optional<DuckLakeTableTags>> tags(targets.size() - first);
+	vector<pair<reference<AttachedDatabase>, vector<idx_t>>> by_database;
+	for (idx_t i = first; i < targets.size(); i++) {
+		auto &catalog = targets[i].table.get().ParentCatalog();
+		if (!DuckLakeMetadata::IsDuckLake(catalog) ||
+		    !policies.CouldMatchCatalog(catalog.GetName().GetIdentifierName())) {
+			continue;
+		}
+		auto &database = catalog.GetAttached();
+		auto entry = std::find_if(by_database.begin(), by_database.end(),
+		                          [&](const pair<reference<AttachedDatabase>, vector<idx_t>> &candidate) {
+			                          return &candidate.first.get() == &database;
+		                          });
+		if (entry == by_database.end()) {
+			by_database.emplace_back(database, vector<idx_t> {i});
+		} else {
+			entry->second.push_back(i);
+		}
+	}
+	for (auto &entry : by_database) {
+		vector<DuckLakeTableRequest> requests;
+		for (auto i : entry.second) {
+			auto &table = targets[i].table.get();
+			requests.push_back(
+			    {table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName(), targets[i].version});
+		}
+		auto result = DuckLakeMetadata::ReadTags(context, entry.first.get(), requests);
+		for (idx_t r = 0; r < requests.size(); r++) {
+			tags[entry.second[r] - first] = std::move(result[r]);
+		}
+	}
+	for (idx_t i = first; i < targets.size(); i++) {
+		auto &table_tags = tags[i - first];
+		resolved.push_back(make_uniq<ResolvedTable>(ResolveTable(targets[i], table_tags ? &*table_tags : nullptr)));
+	}
+}
+
+ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<const DuckLakeTableTags> tags) const {
+	auto &table = target.table.get();
+	vector<string> table_path {table.ParentCatalog().GetName().GetIdentifierName(),
+	                           table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName()};
+	ResolvedTable result;
+	result.name = StringUtil::Join(table_path, ".");
+	if (tags) {
+		if (!tags->found) {
+			throw PermissionException("access_policies: cannot find table %s in the metadata of its DuckLake "
+			                          "catalog, so its policies cannot be checked (tables created in an open "
+			                          "transaction can be used once it commits)",
+			                          result.name);
+		}
+		if (tags->latest_table.empty()) {
+			throw PermissionException("access_policies: table %s no longer exists at the latest snapshot of its "
+			                          "DuckLake catalog, so its policies cannot be checked",
+			                          result.name);
+		}
+		// names in policies refer to the latest snapshot: the table may have been renamed since
+		table_path[1] = tags->latest_schema;
+		table_path[2] = tags->latest_table;
+	}
+
+	for (auto &column : table.GetColumns().Logical()) {
+		auto column_name = column.Name().GetIdentifierName();
+		auto column_path = table_path;
+		column_path.push_back(column_name);
+		optional_ptr<const vector<DuckLakeTag>> column_tags;
+		if (tags) {
+			auto id = tags->column_ids.find(column_name);
+			if (id == tags->column_ids.end()) {
+				throw PermissionException("access_policies: cannot find column %s of table %s in the metadata of "
+				                          "its DuckLake catalog, so its policies cannot be checked",
+				                          column_name, result.name);
+			}
+			auto latest = tags->latest_column_names.find(id->second);
+			if (latest == tags->latest_column_names.end()) {
+				throw PermissionException("access_policies: column %s of table %s no longer exists at the latest "
+				                          "snapshot of its DuckLake catalog, so its policies cannot be checked",
+				                          column_name, result.name);
+			}
+			column_path.back() = latest->second;
+			auto entry = tags->column_tags.find(id->second);
+			if (entry != tags->column_tags.end()) {
+				column_tags = &entry->second;
+			}
+		}
+		vector<string> matches;
+		optional_ptr<const MaskPolicy> mask;
+		for (auto &candidate : policies.masks) {
+			if (candidate.selector.Matches(column_path, column_tags)) {
+				matches.push_back(candidate.name);
+				mask = &candidate;
+			}
+		}
+		auto display = result.name + "." + column_name;
+		if (matches.size() > 1) {
+			throw PermissionException("access_policies: column %s is matched by more than one mask (%s), so the "
+			                          "query is refused",
+			                          display, DisplayNames({matches[0], matches[1]}));
+		}
+		if (mask && column.Generated()) {
+			throw NotImplementedException("access_policies: mask \"%s\" matches generated column %s, which "
+			                              "cannot be masked",
+			                              mask->name, display);
+		}
+		result.column_names.push_back(column_name);
+		result.column_masks.push_back(mask);
+	}
+
+	auto table_tags = tags ? &tags->table_tags : nullptr;
+	for (auto &filter : policies.row_filters) {
+		if (filter.selector.Matches(table_path, table_tags)) {
+			result.row_filters.push_back(filter);
+		}
+	}
+	return result;
+}
+
+} // namespace duckdb

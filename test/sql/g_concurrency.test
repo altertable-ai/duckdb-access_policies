@@ -1,0 +1,77 @@
+# name: test/sql/g_concurrency.test
+# description: G. Connections with different policies, and tag changes, at the same time
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+# G1: connections with different policies query the same table at the same time
+concurrentforeach thread masked unrestricted
+
+onlyif thread=masked
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+
+loop i 0 100
+
+onlyif thread=masked
+query III
+SELECT string_agg(email, ',' ORDER BY id), count(age), count(*) FROM lake.users
+----
+PII_MASKED,PII_MASKED,PII_MASKED	0	3
+
+onlyif thread=unrestricted
+query III
+SELECT string_agg(email, ',' ORDER BY id), count(age), count(*) FROM lake.users
+----
+alice@x.io,bob@x.io,chloe@x.io	3	3
+
+endloop
+
+endloop
+
+# G2: one connection tags and untags a column in a loop while a connection with policies queries it in a loop:
+# every result is either fully masked or fully clear
+concurrentforeach thread tagger reader
+
+onlyif thread=reader
+statement ok
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+loop i 0 100
+
+onlyif thread=tagger
+statement ok
+INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
+SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, 'pii', 'true'
+FROM __ducklake_metadata_lake.ducklake_column c
+JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
+WHERE t.table_name = 'users' AND c.column_name = 'country' AND c.end_snapshot IS NULL AND t.end_snapshot IS NULL
+
+onlyif thread=tagger
+statement ok
+DELETE FROM __ducklake_metadata_lake.ducklake_column_tag g
+USING __ducklake_metadata_lake.ducklake_column c
+WHERE g.table_id = c.table_id AND g.column_id = c.column_id AND c.column_name = 'country' AND g.key = 'pii'
+
+onlyif thread=reader
+query I
+SELECT string_agg(country, ',' ORDER BY id) IN ('PII_MASKED,PII_MASKED,PII_MASKED', 'FR,US,FR') FROM lake.users
+----
+true
+
+endloop
+
+endloop
+
+# once the tagger is done, the column is clear again
+statement ok
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+query II
+SELECT string_agg(country, ',' ORDER BY id), string_agg(email, ',' ORDER BY id) FROM lake.users
+----
+FR,US,FR	PII_MASKED,PII_MASKED,PII_MASKED

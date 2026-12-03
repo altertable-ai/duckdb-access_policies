@@ -1,0 +1,90 @@
+//===----------------------------------------------------------------------===//
+//                         access_policies
+//
+// policy_config.hpp
+//
+// The policies a host passes to a connection with SET access_policies, parsed and validated.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb.hpp"
+#include "duckdb/common/optional.hpp"
+#include "ducklake_metadata.hpp"
+
+namespace duckdb {
+
+static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
+
+//! Selects DuckLake tables or columns by tag, compared exactly. Without a value, any value matches
+struct TagSelector {
+	string name;
+	optional<string> value;
+
+	bool Matches(const vector<DuckLakeTag> &tags) const;
+};
+
+//! A `catalog.schema.table` or `catalog.schema.table.column` name. Compared case-insensitively, like DuckDB
+//! identifiers
+struct QualifiedObjectName {
+	vector<string> parts;
+
+	//! Parses a dotted name, where each part may be double-quoted
+	static QualifiedObjectName Parse(const string &text, idx_t expected_parts, const string &policy_name);
+	//! Whether this is the name of the object, given as its name parts
+	bool Matches(const vector<string> &object) const;
+};
+
+//! The objects a policy applies to: the tables (row filters) or columns (masks) that have a tag, or a list of names
+struct Selector {
+	optional<TagSelector> tag;
+	vector<QualifiedObjectName> objects;
+
+	//! Whether the selector matches the object, given as its name parts and its tags (nullptr for objects outside
+	//! DuckLake, which have no tags)
+	bool Matches(const vector<string> &object, optional_ptr<const vector<DuckLakeTag>> tags) const;
+	//! Whether the selector could match an object of the catalog
+	bool CouldMatchCatalog(const string &catalog) const;
+};
+
+//! Replaces the values of the columns it selects
+struct MaskPolicy {
+	string name;
+	Selector selector;
+	//! SQL expression per type id, in terms of `val`
+	unordered_map<LogicalTypeId, string> by_type;
+	//! SQL expression for JSON columns: JSON is a VARCHAR with an alias, so it has a key of its own
+	optional<string> json;
+	//! SQL expression for the types without a key
+	string default_expression = "NULL";
+
+	//! The SQL expression of the mask for a column of this type
+	const string &ExpressionFor(const LogicalType &type) const;
+};
+
+//! Hides the rows of the tables it selects that do not satisfy its condition
+struct RowFilterPolicy {
+	string name;
+	Selector selector;
+	string filter;
+};
+
+//! The value of the `access_policies` setting
+struct AccessPolicies {
+	optional<string> principal;
+	//! Attribute names are compared exactly
+	unordered_map<string, string> attributes;
+	vector<MaskPolicy> masks;
+	vector<RowFilterPolicy> row_filters;
+
+	bool HasPolicies() const {
+		return !masks.empty() || !row_filters.empty();
+	}
+	//! Whether a policy could match a table of the catalog: if not, its metadata need not be read
+	bool CouldMatchCatalog(const string &catalog) const;
+
+	//! Parses and validates the JSON value. Throws an InvalidInputException naming access_policies
+	static shared_ptr<const AccessPolicies> Parse(const string &json);
+};
+
+} // namespace duckdb
