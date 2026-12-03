@@ -5,8 +5,10 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -206,6 +208,19 @@ static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable
 	CheckNotMetadataCatalog(enforcement.context, name.Catalog().GetIdentifierName(), "CREATE TABLE");
 	if (info.base->on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		AddWriteByName(enforcement, name, "CREATE OR REPLACE TABLE", writes);
+	}
+	// a foreign key checks every value written to the new table against the referenced table
+	for (auto &constraint : info.base->Cast<CreateTableInfo>().constraints) {
+		if (constraint->type != ConstraintType::FOREIGN_KEY) {
+			continue;
+		}
+		auto &foreign_key = constraint->Cast<ForeignKeyConstraint>().info;
+		if (foreign_key.type != ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE) {
+			continue;
+		}
+		auto schema = foreign_key.schema.GetIdentifierName().empty() ? name.Schema() : foreign_key.schema;
+		AddWriteByName(enforcement, QualifiedName(name.Catalog(), schema, foreign_key.table), "FOREIGN KEY reference",
+		               writes);
 	}
 }
 

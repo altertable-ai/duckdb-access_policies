@@ -5,7 +5,7 @@
 include test/sql/setup/ducklake_users.test_template
 
 statement ok
-CREATE TABLE memory.people(id INTEGER, email VARCHAR)
+CREATE TABLE memory.people(id INTEGER, email VARCHAR UNIQUE)
 
 statement ok
 INSERT INTO memory.people VALUES (1, 'p1@x.io')
@@ -185,6 +185,24 @@ CREATE TABLE memory.created AS SELECT 1 AS i
 
 statement ok
 DROP TABLE memory.created
+
+# a foreign key to a protected table would tell, row by row, whether a value is in a masked column
+statement error
+CREATE TABLE memory.probe(x VARCHAR REFERENCES memory.people(email))
+----
+<REGEX>:.*access_policies.*FOREIGN KEY reference.*memory.main.people.*people_emails.*
+
+statement ok
+CREATE TABLE memory.keyed(k INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE memory.referencing(k INTEGER REFERENCES memory.keyed(k))
+
+statement ok
+DROP TABLE memory.referencing
+
+statement ok
+DROP TABLE memory.keyed
 
 # triggers run their statements in other connections, so they are refused
 statement error
