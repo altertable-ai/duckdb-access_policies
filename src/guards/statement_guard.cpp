@@ -113,24 +113,27 @@ void StatementGuard::CheckNotMetadata(ClientContext &context, TableCatalogEntry 
 	CheckNotMetadataCatalog(context, table.ParentCatalog().GetName().GetIdentifierName(), what);
 }
 
-//! The catalog a possibly unqualified name refers to ("a.b" may name a schema or a catalog, as the binder decides)
-static string CatalogOf(ClientContext &context, const QualifiedName &name_p) {
+//! What an ALTER, DROP, CREATE OR REPLACE or COPY FROM names
+struct NamedTarget {
+	//! The catalog of the name ("a.b" may name a schema or a catalog, as the binder decides)
+	string catalog;
+	//! The table it names, if it names a table that exists
+	optional_ptr<TableCatalogEntry> table;
+};
+
+static NamedTarget ResolveTarget(ClientContext &context, const QualifiedName &name_p) {
 	auto name = name_p;
 	Binder::BindSchemaOrCatalog(context, name);
-	auto &catalog = name.Catalog();
-	return (catalog.empty() ? DatabaseManager::GetDefaultDatabase(context) : catalog).GetIdentifierName();
-}
-
-//! The table an ALTER, DROP or CREATE OR REPLACE refers to, if it is a table that exists
-static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const QualifiedName &name_p) {
-	try {
-		auto name = name_p;
-		Binder::BindSchemaOrCatalog(context, name);
-		return Catalog::GetEntry<TableCatalogEntry>(context, name, OnEntryNotFound::RETURN_NULL);
-	} catch (CatalogException &) {
-		// the name refers to an entry of another type
-		return nullptr;
+	NamedTarget target;
+	target.catalog =
+	    (name.Catalog().empty() ? DatabaseManager::GetDefaultDatabase(context) : name.Catalog()).GetIdentifierName();
+	// tables and views share a catalog set: the entry found may be a view
+	auto entry =
+	    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+		target.table = entry->Cast<TableCatalogEntry>();
 	}
+	return target;
 }
 
 static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
@@ -142,10 +145,10 @@ static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, 
 //! A write or DDL on an entry by name: checked if the entry is a table
 static void AddWriteByName(EnforcementContext &enforcement, const QualifiedName &name, const string &what,
                            vector<WriteCheck> &writes) {
-	CheckNotMetadataCatalog(enforcement.context, CatalogOf(enforcement.context, name), what);
-	auto table = LookupTable(enforcement.context, name);
-	if (table) {
-		AddWrite(enforcement, *table, what, writes);
+	auto target = ResolveTarget(enforcement.context, name);
+	CheckNotMetadataCatalog(enforcement.context, target.catalog, what);
+	if (target.table) {
+		AddWrite(enforcement, *target.table, what, writes);
 	}
 }
 
@@ -164,7 +167,7 @@ static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
 	auto what = info.is_from ? "COPY FROM" : "COPY TO";
 	if (info.is_from) {
 		// the file is read while COPY binds, so the table it writes to is checked first
-		auto table = LookupTable(enforcement.context, info.GetQualifiedName());
+		auto table = ResolveTarget(enforcement.context, info.GetQualifiedName()).table;
 		if (table) {
 			vector<WriteCheck> writes;
 			AddWrite(enforcement, *table, what, writes);
@@ -226,7 +229,7 @@ static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable
 
 static void CheckCreate(EnforcementContext &enforcement, LogicalCreate &create) {
 	auto catalog = create.schema ? create.schema->ParentCatalog().GetName().GetIdentifierName()
-	                             : CatalogOf(enforcement.context, create.info->GetQualifiedName());
+	                             : ResolveTarget(enforcement.context, create.info->GetQualifiedName()).catalog;
 	CheckNotMetadataCatalog(enforcement.context, catalog, "CREATE");
 }
 
@@ -240,7 +243,7 @@ static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vec
 
 static void CheckDropSchema(EnforcementContext &enforcement, DropInfo &info, vector<WriteCheck> &writes) {
 	auto &context = enforcement.context;
-	auto catalog = CatalogOf(context, info.GetQualifiedName());
+	auto catalog = ResolveTarget(context, info.GetQualifiedName()).catalog;
 	CheckNotMetadataCatalog(context, catalog, "DROP SCHEMA");
 	if (!info.cascade) {
 		// a schema can only be dropped with the tables in it when CASCADE is given
