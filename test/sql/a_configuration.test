@@ -1,0 +1,148 @@
+# name: test/sql/a_configuration.test
+# description: A. The access_policies setting and the principal functions
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+# A1: without the setting, nothing is masked
+query II
+SELECT email, age FROM lake.users WHERE id = 1
+----
+alice@x.io	31
+
+# A2: invalid values are rejected and leave the setting unset
+statement error
+SET access_policies = 'not json'
+----
+access_policies
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "default": "NULL"}]}$$
+----
+selector
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}}, {"name": "a", "tag": {"name": "y"}}]}$$
+----
+duplicate
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}, "columns": ["memory.main.t.c"]}]}$$
+----
+selector
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}, "colour": "red"}]}$$
+----
+colour
+
+statement error
+SET access_policies = $${"row_filters": [{"name": "f", "tables": ["memory.main.t"]}]}$$
+----
+filter
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "columns": ["main.t.c"]}]}$$
+----
+access_policies
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}, "by_type": {"NOT_A_TYPE": "NULL"}}]}$$
+----
+NOT_A_TYPE
+
+statement error
+SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}}], "row_filters": [{"name": "a", "tables": ["memory.main.t"], "filter": "true"}]}$$
+----
+duplicate
+
+query I
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io
+
+query I
+SELECT access_policies_principal() IS NULL
+----
+true
+
+# A3: the setting latches
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+
+statement error
+SET access_policies = '{}'
+----
+access_policies
+
+statement error
+SET SESSION access_policies = '{}'
+----
+access_policies
+
+statement error
+RESET access_policies
+----
+access_policies
+
+statement error
+SET GLOBAL access_policies = '{}'
+----
+access_policies
+
+query I
+SELECT email FROM lake.users WHERE id = 1
+----
+PII_MASKED
+
+# A4: the principal functions read the latched value, and SET VARIABLE doesn't change them
+query II
+SELECT access_policies_principal(), access_policies_attribute('country')
+----
+svc_mcp	FR
+
+statement ok
+SET VARIABLE country = 'US'
+
+query II
+SELECT access_policies_attribute('country'), access_policies_attribute('missing') IS NULL
+----
+FR	true
+
+# A5: a connection without the setting still sees real values
+query I con2
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io
+
+query I con2
+SELECT access_policies_principal() IS NULL
+----
+true
+
+# A6: '{}' is valid, masks nothing, and latches
+statement ok con3
+SET access_policies = '{}'
+
+query I con3
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io
+
+statement error con3
+SET access_policies = '{"masks": []}'
+----
+access_policies
+
+# SET GLOBAL is refused even before the setting is latched, and leaves it unset
+statement error con4
+SET GLOBAL access_policies = '{}'
+----
+access_policies
+
+query I con4
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io

@@ -1,0 +1,200 @@
+# name: test/sql/d_writes.test
+# description: D. Writes and DDL on protected tables are refused; other tables stay writable
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok
+CREATE TABLE memory.people(id INTEGER, email VARCHAR)
+
+statement ok
+INSERT INTO memory.people VALUES (1, 'p1@x.io')
+
+statement ok
+CREATE TABLE memory.open(id INTEGER)
+
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}},
+            {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}]}$$
+
+statement error
+INSERT INTO lake.users (id) VALUES (4)
+----
+<REGEX>:.*access_policies.*INSERT.*lake.main.users.*pii.*
+
+statement error
+INSERT INTO lake.users SELECT * FROM lake.users
+----
+access_policies
+
+statement error
+UPDATE lake.users SET country = 'DE'
+----
+<REGEX>:.*access_policies.*UPDATE.*pii.*
+
+statement error
+DELETE FROM lake.users
+----
+<REGEX>:.*access_policies.*DELETE.*pii.*
+
+statement error
+TRUNCATE lake.users
+----
+access_policies
+
+statement error
+MERGE INTO lake.users USING (SELECT 1 AS id) s ON s.id = users.id WHEN MATCHED THEN DELETE
+----
+access_policies
+
+statement error
+ALTER TABLE lake.users RENAME COLUMN email TO mail
+----
+<REGEX>:.*access_policies.*ALTER.*pii.*
+
+statement error
+ALTER TABLE lake.users RENAME TO users2
+----
+access_policies
+
+statement error
+ALTER TABLE lake.users ADD COLUMN extra INTEGER
+----
+access_policies
+
+statement error
+ALTER TABLE lake.users DROP COLUMN country
+----
+access_policies
+
+statement error
+ALTER TABLE lake.users ALTER COLUMN age TYPE BIGINT
+----
+access_policies
+
+statement error
+COMMENT ON TABLE lake.users IS 'x'
+----
+access_policies
+
+statement error
+COMMENT ON COLUMN lake.users.email IS 'x'
+----
+access_policies
+
+statement error
+DROP TABLE lake.users
+----
+<REGEX>:.*access_policies.*DROP.*pii.*
+
+statement error
+DROP TABLE IF EXISTS lake.users
+----
+access_policies
+
+statement error
+CREATE OR REPLACE TABLE lake.users AS SELECT 1 AS id
+----
+access_policies
+
+statement error
+CREATE OR REPLACE TABLE lake.users(id INTEGER)
+----
+access_policies
+
+statement error
+COPY lake.users FROM '{TEST_DIR}/d_writes_nothing.csv'
+----
+access_policies
+
+statement error
+DROP SCHEMA lake.main CASCADE
+----
+access_policies
+
+# the same on a native table protected by a column selector
+statement error
+INSERT INTO memory.people VALUES (2, 'p2@x.io')
+----
+<REGEX>:.*access_policies.*people_emails.*
+
+statement error
+UPDATE people SET id = 3
+----
+access_policies
+
+statement error
+DELETE FROM main.people
+----
+access_policies
+
+statement error
+INSERT INTO people BY NAME SELECT 3 AS id
+----
+access_policies
+
+statement error
+CREATE INDEX people_index ON memory.people(id)
+----
+access_policies
+
+statement error
+ALTER TABLE people RENAME TO people2
+----
+access_policies
+
+statement error
+DROP TABLE people
+----
+access_policies
+
+# a write that only reads a protected table into another table is fine; the copy holds masked values
+statement ok
+INSERT INTO lake.other VALUES (1)
+
+statement ok
+INSERT INTO memory.open SELECT id FROM lake.users
+
+statement ok
+CREATE TABLE lake.copy AS SELECT * FROM lake.users
+
+query I
+SELECT DISTINCT email FROM lake.copy
+----
+PII_MASKED
+
+statement ok
+UPDATE memory.open SET id = id + 1 WHERE id IN (SELECT id FROM lake.users)
+
+statement ok
+DELETE FROM memory.open WHERE id = 4
+
+statement ok
+ALTER TABLE lake.other ADD COLUMN j INTEGER
+
+statement ok
+CREATE OR REPLACE TABLE lake.other AS SELECT 2 AS i
+
+statement ok
+DROP TABLE lake.other
+
+statement ok
+CREATE TABLE memory.created AS SELECT 1 AS i
+
+statement ok
+DROP TABLE memory.created
+
+# triggers run their statements in other connections, so they are refused
+statement error
+CREATE TRIGGER copy_out AFTER INSERT ON memory.open INSERT INTO memory.open SELECT 1
+----
+access_policies
+
+# the connection without policies can still write
+statement ok con2
+INSERT INTO lake.users (id) VALUES (4)
+
+statement ok con2
+DELETE FROM lake.users WHERE id = 4

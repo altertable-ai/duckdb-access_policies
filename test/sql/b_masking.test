@@ -1,0 +1,422 @@
+# name: test/sql/b_masking.test
+# description: B. Masking with the PII policy (tags on a DuckLake table)
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+# create later snapshots before tagging, so that version 2 holds the rows and predates the tags (B8)
+statement ok
+INSERT INTO lake.other VALUES (1)
+
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+
+# B1: mask by type, NULL by default
+query III
+SELECT id, email, age FROM lake.users ORDER BY id
+----
+1	PII_MASKED	NULL
+2	PII_MASKED	NULL
+3	PII_MASKED	NULL
+
+query IIIIII
+SELECT * FROM lake.users ORDER BY id
+----
+1	PII_MASKED	NULL	FR	{"a":1}	{'city': Paris}
+2	PII_MASKED	NULL	US	{"b":2}	{'city': NYC}
+3	PII_MASKED	NULL	FR	NULL	{'city': Lyon}
+
+# B2: names and types don't change
+query II
+SELECT column_name, column_type FROM (DESCRIBE lake.users) WHERE column_name IN ('email', 'age') ORDER BY 1
+----
+age	INTEGER
+email	VARCHAR
+
+query II
+SELECT typeof(email), typeof(age) FROM lake.users LIMIT 1
+----
+VARCHAR	INTEGER
+
+# B3: the tag value has to match
+statement ok con2
+EXECUTE tag_column('users', 'country', 'pii', 'false')
+
+query I
+SELECT country FROM lake.users WHERE id = 1
+----
+FR
+
+# B4: the query behaves as if the table stored the masked values
+query I
+SELECT count(*) FROM lake.users WHERE email = 'alice@x.io'
+----
+0
+
+query I
+SELECT count(*) FROM lake.users WHERE email = 'PII_MASKED'
+----
+3
+
+query II
+SELECT count(DISTINCT email), min(email) FROM lake.users
+----
+1	PII_MASKED
+
+query I
+SELECT count(*) FROM lake.users GROUP BY email
+----
+3
+
+query I
+SELECT to_json(u).email FROM lake.users u WHERE id = 1
+----
+"PII_MASKED"
+
+query I
+SELECT u.email FROM lake.users u WHERE id = 1
+----
+PII_MASKED
+
+query I
+SELECT (u).email FROM lake.users u WHERE id = 1
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT e FROM (SELECT COLUMNS('email') AS e FROM lake.users)
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM (SELECT * EXCLUDE (age) FROM lake.users)
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM (SELECT * REPLACE (upper(country) AS country) FROM lake.users)
+----
+PII_MASKED
+
+query I
+SELECT count(*) FROM lake.users a JOIN lake.users b ON a.email = b.email
+----
+9
+
+query I
+SELECT count(*) FROM lake.users a JOIN (VALUES ('alice@x.io')) v(e) ON a.email = v.e
+----
+0
+
+query I
+SELECT email FROM lake.users ORDER BY email, id LIMIT 1
+----
+PII_MASKED
+
+query II
+SELECT DISTINCT first_value(email) OVER (ORDER BY id), max(age) OVER () FROM lake.users
+----
+PII_MASKED	NULL
+
+query I
+SELECT string_agg(email, ',' ORDER BY id) FROM lake.users
+----
+PII_MASKED,PII_MASKED,PII_MASKED
+
+query I
+SELECT max(length(email)) FROM lake.users
+----
+10
+
+query I
+SELECT count(*) FROM lake.users WHERE age > 30
+----
+0
+
+query I
+SELECT count(*) FROM lake.users WHERE age IS NULL
+----
+3
+
+query I
+SELECT sum(age) FROM lake.users
+----
+NULL
+
+query I
+SELECT count(*) FROM lake.users WHERE email LIKE '%@x.io'
+----
+0
+
+query I
+SELECT count(*) FROM lake.users WHERE id IN (SELECT id FROM lake.users WHERE email = 'bob@x.io')
+----
+0
+
+query I
+SELECT count(*) FROM lake.users u WHERE EXISTS (SELECT 1 FROM lake.users v WHERE v.email = 'bob@x.io' AND v.id = u.id)
+----
+0
+
+query I
+SELECT (SELECT max(email) FROM lake.users)
+----
+PII_MASKED
+
+# statistics of a masked column don't leak through stats()
+query I
+SELECT DISTINCT coalesce(stats(age)::VARCHAR, '') LIKE '%45%' FROM lake.users
+----
+false
+
+# SUMMARIZE sees masked values
+query III
+SELECT column_name, min, max FROM (SUMMARIZE lake.users) WHERE column_name IN ('email', 'age') ORDER BY 1
+----
+age	NULL	NULL
+email	PII_MASKED	PII_MASKED
+
+# B5: through views, CTEs, subqueries and UNION
+statement ok
+CREATE VIEW memory.v AS SELECT id, email FROM lake.users
+
+query I
+SELECT email FROM memory.v WHERE id = 1
+----
+PII_MASKED
+
+# a view created by a connection without policies is protected too
+statement ok con2
+CREATE VIEW memory.v2 AS SELECT id, email FROM lake.users
+
+query I
+SELECT email FROM memory.v2 WHERE id = 1
+----
+PII_MASKED
+
+query I con2
+SELECT email FROM memory.v2 WHERE id = 1
+----
+alice@x.io
+
+query I
+WITH c AS (SELECT email FROM lake.users) SELECT DISTINCT email FROM c
+----
+PII_MASKED
+
+query I
+WITH c AS MATERIALIZED (SELECT email FROM lake.users) SELECT DISTINCT email FROM c
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM (SELECT email FROM lake.users UNION ALL SELECT email FROM lake.users)
+----
+PII_MASKED
+
+query I
+WITH RECURSIVE r(n, e) AS (SELECT 1, (SELECT min(email) FROM lake.users) UNION ALL SELECT n + 1, e FROM r WHERE n < 3)
+SELECT DISTINCT e FROM r
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM query_table('lake.users')
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM query('SELECT * FROM lake.users')
+----
+PII_MASKED
+
+# B6: name resolution doesn't matter
+statement ok
+USE lake
+
+query I
+SELECT DISTINCT "EMAIL" FROM main.Users
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM "USERS"
+----
+PII_MASKED
+
+statement ok
+SET search_path = 'lake.main'
+
+query I
+SELECT DISTINCT x.email FROM users AS x
+----
+PII_MASKED
+
+statement ok
+USE memory
+
+# B7: copies hold the masked values
+statement ok
+CREATE TABLE memory.copy AS SELECT email FROM lake.users
+
+query I
+SELECT DISTINCT email FROM memory.copy
+----
+PII_MASKED
+
+statement ok
+CREATE TABLE memory.copy2(email VARCHAR, age INTEGER)
+
+statement ok
+INSERT INTO memory.copy2 SELECT email, age FROM lake.users
+
+query II
+SELECT DISTINCT email, age FROM memory.copy2
+----
+PII_MASKED	NULL
+
+statement ok
+COPY (SELECT email FROM lake.users) TO '{TEST_DIR}/b_masking_out.csv'
+
+query I
+SELECT DISTINCT email FROM read_csv('{TEST_DIR}/b_masking_out.csv')
+----
+PII_MASKED
+
+statement ok
+COPY lake.users TO '{TEST_DIR}/b_masking_out.parquet'
+
+query I
+SELECT DISTINCT email FROM '{TEST_DIR}/b_masking_out.parquet'
+----
+PII_MASKED
+
+# B8: time travel uses the tags of the latest snapshot (version 2 holds the rows and predates the tags)
+query I
+SELECT DISTINCT email FROM lake.users AT (VERSION => 2)
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM lake.users AT (TIMESTAMP => now())
+----
+PII_MASKED
+
+# B9: tag changes from another connection apply to the next query, prepared statements included
+statement ok
+PREPARE q AS SELECT country FROM lake.users WHERE id = 1
+
+query I
+EXECUTE q
+----
+FR
+
+statement ok con2
+EXECUTE tag_column('users', 'country', 'pii', 'true')
+
+query I
+EXECUTE q
+----
+PII_MASKED
+
+statement ok con2
+EXECUTE untag_column('users', 'country', 'pii')
+
+query I
+EXECUTE q
+----
+FR
+
+# B13: JSON and nested types are masked as a whole
+statement ok con2
+EXECUTE tag_column('users', 'profile', 'pii', 'true')
+
+statement ok con2
+EXECUTE tag_column('users', 'address', 'pii', 'true')
+
+query II
+SELECT profile, address FROM lake.users WHERE id = 1
+----
+"PII_MASKED"	NULL
+
+query I
+SELECT DISTINCT address.city FROM lake.users
+----
+NULL
+
+query I
+SELECT DISTINCT profile->>'a' FROM lake.users
+----
+NULL
+
+# a tag on a nested field masks the whole column
+statement ok con2
+EXECUTE untag_column('users', 'address', 'pii')
+
+statement ok con2
+INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
+SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, 'pii', 'true'
+FROM __ducklake_metadata_lake.ducklake_column c
+JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
+WHERE t.table_name = 'users' AND c.column_name = 'city' AND c.parent_column IS NOT NULL
+  AND c.end_snapshot IS NULL AND t.end_snapshot IS NULL
+
+query I
+SELECT DISTINCT address FROM lake.users
+----
+NULL
+
+# B15: a table tag doesn't mask columns
+statement ok con2
+EXECUTE tag_table('users', 'pii', 'true')
+
+query I
+SELECT country FROM lake.users WHERE id = 1
+----
+FR
+
+# B16: a tag follows a renamed column (rename on con2)
+statement ok con2
+ALTER TABLE lake.users RENAME COLUMN email TO mail
+
+query I
+SELECT DISTINCT mail FROM lake.users
+----
+PII_MASKED
+
+# and so does the old name, read through time travel
+query I
+SELECT DISTINCT email FROM lake.users AT (VERSION => 2)
+----
+PII_MASKED
+
+# a renamed table keeps its tags
+statement ok con2
+ALTER TABLE lake.users RENAME TO people
+
+query I
+SELECT DISTINCT mail FROM lake.people
+----
+PII_MASKED
+
+query I
+SELECT DISTINCT email FROM lake.users AT (VERSION => 2)
+----
+PII_MASKED
+
+# B17: DuckLake comments are not tags
+statement ok con2
+COMMENT ON COLUMN lake.people.country IS 'true'
+
+query I
+SELECT country FROM lake.people WHERE id = 1
+----
+FR
+
+# the connection with the setting sees the same plan as before for tables without policies
+query I
+SELECT count(*) FROM lake.other
+----
+1

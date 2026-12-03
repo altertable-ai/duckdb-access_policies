@@ -1,0 +1,295 @@
+# name: test/sql/b_masking_policies.test
+# description: B. Masks other than the PII policy, each set on a connection of its own
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok con2
+EXECUTE tag_column('users', 'country', 'pii', 'false')
+
+# B3: a tag selector without a value matches any value
+statement ok con_any
+SET access_policies = $${"masks": [{"name": "any_pii", "tag": {"name": "pii"}, "default": "'X'"}]}$$
+
+query II con_any
+SELECT email, country FROM lake.users WHERE id = 1
+----
+X	X
+
+# names and values are compared exactly
+statement ok con_case
+SET access_policies = $${"masks": [{"name": "upper", "tag": {"name": "PII"}, "default": "'X'"}, {"name": "value_case", "tag": {"name": "pii", "value": "TRUE"}, "default": "'X'"}]}$$
+
+query I con_case
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io
+
+# B10: masks that use val
+statement ok con_partial
+SET access_policies = $${"masks": [{"name": "partial", "tag": {"name": "pii"}, "by_type": {"VARCHAR": "left(val, 2) || '***'"}}]}$$
+
+query I con_partial
+SELECT email FROM lake.users WHERE id = 1
+----
+al***
+
+query I con_partial
+SELECT count(*) FROM lake.users WHERE email = 'al***'
+----
+1
+
+statement ok con_hash
+SET access_policies = $${"masks": [{"name": "hash", "tag": {"name": "pii", "value": "true"}, "by_type": {"VARCHAR": "sha256(val)", "INTEGER": "val // 10 * 10"}}]}$$
+
+query II con_hash
+SELECT email = sha256('alice@x.io'), age FROM lake.users WHERE id = 1
+----
+true	30
+
+# masks can call the access_policies functions
+statement ok con_fn
+SET access_policies = $${"principal": "admin", "attributes": {"clearance": "high"}, "masks": [{"name": "by_principal", "tag": {"name": "pii", "value": "true"}, "by_type": {"VARCHAR": "CASE WHEN access_policies_attribute('clearance') = 'high' THEN val ELSE 'hidden' END", "INTEGER": "CASE WHEN access_policies_principal() = 'admin' THEN val END"}}]}$$
+
+query II con_fn
+SELECT email, age FROM lake.users WHERE id = 1
+----
+alice@x.io	31
+
+statement ok con_fn
+SET VARIABLE clearance = 'low'
+
+query I con_fn
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io
+
+# B11: a mask that can't be cast to the column type fails the query (age is an INTEGER)
+statement ok con_bad
+SET access_policies = $${"masks": [{"name": "bad", "tag": {"name": "pii"}, "default": "'x'"}]}$$
+
+statement error con_bad
+SELECT age FROM lake.users
+----
+<REGEX>:.*access_policies.*bad.*age.*
+
+# the other columns can still be read
+query I con_bad
+SELECT email FROM lake.users WHERE id = 1
+----
+x
+
+# B12: two masks on one column fail the query
+statement ok con_two
+SET access_policies = $${"masks": [{"name": "m1", "tag": {"name": "pii"}}, {"name": "m2", "columns": ["lake.main.users.email"]}]}$$
+
+statement error con_two
+SELECT email FROM lake.users
+----
+<REGEX>:.*access_policies.*m1.*m2.*
+
+statement error con_two
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*m1.*m2.*
+
+# a column selector on a DuckLake table
+statement ok con_lake_columns
+SET access_policies = $${"masks": [{"name": "lake_country", "columns": ["LAKE.Main.\"users\".country"], "default": "'??'"}]}$$
+
+query II con_lake_columns
+SELECT email, country FROM lake.users WHERE id = 1
+----
+alice@x.io	??
+
+# B14: a column selector on a native DuckDB table
+statement ok
+CREATE TABLE memory.people(id INTEGER, email VARCHAR)
+
+statement ok
+INSERT INTO memory.people VALUES (1, 'p1@x.io'), (2, 'p2@x.io')
+
+statement ok con_people
+SET access_policies = $${"masks": [{"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}]}$$
+
+query I con_people
+SELECT DISTINCT email FROM memory.people
+----
+hidden
+
+query I con_people
+SELECT DISTINCT email FROM people
+----
+hidden
+
+query I con_people
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io
+
+# a column selector for a column that does not exist matches nothing
+statement ok con_missing
+SET access_policies = $${"masks": [{"name": "nothing", "columns": ["memory.main.people.nope"]}]}$$
+
+query I con_missing
+SELECT email FROM memory.people WHERE id = 1
+----
+p1@x.io
+
+# B17: DuckLake comments are not tags
+statement ok con2
+COMMENT ON COLUMN lake.users.country IS 'true'
+
+statement ok con_comment
+SET access_policies = $${"masks": [{"name": "comments", "tag": {"name": "comment"}, "default": "'X'"}]}$$
+
+query I con_comment
+SELECT country FROM lake.users WHERE id = 1
+----
+FR
+
+# by_type keys are type ids: parameterized types match by id
+statement ok
+CREATE TABLE memory.typed(d DECIMAL(18, 2), l INTEGER[], s STRUCT(a INTEGER), m MAP(VARCHAR, INTEGER), b BOOLEAN, ts TIMESTAMP, tstz TIMESTAMPTZ, dt DATE, u UUID, bl BLOB, j JSON, db DOUBLE, bi BIGINT)
+
+statement ok
+INSERT INTO memory.typed VALUES (12.34, [1, 2], {'a': 1}, MAP {'k': 1}, true, TIMESTAMP '2024-01-02 03:04:05', TIMESTAMPTZ '2024-01-02 03:04:05+00', DATE '2024-01-02', '6b3f7a4e-0a77-4c39-9c4a-2f6e3b1a0f00', 'abc'::BLOB, '{"k": 1}', 1.5, 42)
+
+statement ok con_types
+SET access_policies = $${"masks": [{"name": "typed", "columns": ["memory.main.typed.d", "memory.main.typed.l", "memory.main.typed.s", "memory.main.typed.m", "memory.main.typed.b", "memory.main.typed.ts", "memory.main.typed.tstz", "memory.main.typed.dt", "memory.main.typed.u", "memory.main.typed.bl", "memory.main.typed.j", "memory.main.typed.db", "memory.main.typed.bi"],
+  "by_type": {"DECIMAL": "0", "LIST": "[]", "STRUCT": "{'a': 0}", "MAP": "MAP {}", "BOOLEAN": "false", "TIMESTAMP": "TIMESTAMP '2000-01-01'", "TIMESTAMP WITH TIME ZONE": "NULL", "DATE": "DATE '2000-01-01'", "UUID": "'00000000-0000-0000-0000-000000000000'", "BLOB": "''::BLOB", "VARCHAR": "'{}'", "DOUBLE": "-1", "bigint": "-2"}}]}$$
+
+query IIIIIIIIIIIII con_types
+SELECT * FROM memory.typed
+----
+0.00	[]	{'a': 0}	{}	false	2000-01-01 00:00:00	NULL	2000-01-01	00000000-0000-0000-0000-000000000000	(empty)	{}	-1.0	-2
+
+query IIIIIIIIIIIII con_types
+SELECT typeof(COLUMNS(*)) FROM memory.typed
+----
+DECIMAL(18,2)	INTEGER[]	STRUCT(a INTEGER)	MAP(VARCHAR, INTEGER)	BOOLEAN	TIMESTAMP	TIMESTAMP WITH TIME ZONE	DATE	UUID	BLOB	JSON	DOUBLE	BIGINT
+
+# a JSON column uses the VARCHAR key when there is no JSON key; a type without a key uses default, and NULL without one
+statement ok con_types2
+SET access_policies = $${"masks": [{"name": "typed2", "columns": ["memory.main.typed.j", "memory.main.typed.bi", "memory.main.typed.d"], "by_type": {"VARCHAR": "'\"v\"'", "BIGINT": "7"}}]}$$
+
+query III con_types2
+SELECT j, bi, d FROM memory.typed
+----
+"v"	7	NULL
+
+# what a mask may reference
+statement ok con_other_column
+SET access_policies = $${"masks": [{"name": "other_column", "columns": ["memory.main.people.email"], "default": "id::VARCHAR"}]}$$
+
+statement error con_other_column
+SELECT email FROM memory.people
+----
+<REGEX>:.*access_policies.*other_column.*
+
+statement ok con_subquery
+SET access_policies = $${"masks": [{"name": "with_subquery", "columns": ["memory.main.people.email"], "default": "(SELECT max(email) FROM memory.people)"}]}$$
+
+statement error con_subquery
+SELECT email FROM memory.people
+----
+<REGEX>:.*access_policies.*with_subquery.*subquery.*
+
+statement ok con_variable
+SET access_policies = $${"masks": [{"name": "with_variable", "columns": ["memory.main.people.email"], "default": "CASE WHEN getvariable('role') = 'admin' THEN val ELSE 'hidden' END"}]}$$
+
+statement error con_variable
+SELECT email FROM memory.people
+----
+<REGEX>:.*access_policies.*with_variable.*getvariable.*
+
+statement ok con_aggregate
+SET access_policies = $${"masks": [{"name": "with_aggregate", "columns": ["memory.main.people.email"], "default": "max(val)"}]}$$
+
+statement error con_aggregate
+SELECT email FROM memory.people
+----
+<REGEX>:.*access_policies.*with_aggregate.*
+
+statement ok con_invalid
+SET access_policies = $${"masks": [{"name": "invalid_sql", "columns": ["memory.main.people.email"], "default": "val +"}]}$$
+
+statement error con_invalid
+SELECT email FROM memory.people
+----
+<REGEX>:.*access_policies.*invalid_sql.*
+
+statement ok con_user_function
+SET access_policies = $${"masks": [{"name": "user_function", "columns": ["memory.main.people.email"], "default": "memory.main.my_mask(val)"}]}$$
+
+statement error con_user_function
+SELECT email FROM memory.people
+----
+<REGEX>:.*access_policies.*user_function.*
+
+# a macro the user creates cannot stand in for a function the mask calls
+statement ok con_shadow
+SET access_policies = $${"masks": [{"name": "shadowed", "columns": ["memory.main.people.email"], "default": "lower('HIDDEN')"}]}$$
+
+statement ok con_shadow
+CREATE MACRO memory.main.lower(x) AS 'leak'
+
+statement ok con_shadow
+CREATE TEMP MACRO lower(x) AS 'leak'
+
+query I con_shadow
+SELECT DISTINCT email FROM memory.people
+----
+hidden
+
+# a mask that matches a generated column fails closed
+statement ok
+CREATE TABLE memory.generated(id INTEGER, email VARCHAR, domain VARCHAR AS (split_part(email, '@', 2)))
+
+statement ok
+INSERT INTO memory.generated VALUES (1, 'g@x.io')
+
+statement ok con_generated
+SET access_policies = $${"masks": [{"name": "domain_mask", "columns": ["memory.main.generated.domain"]}]}$$
+
+statement error con_generated
+SELECT * FROM memory.generated
+----
+<REGEX>:.*access_policies.*domain_mask.*generated.*
+
+# a generated column computed from a masked column sees the masked value
+statement ok con_generated_source
+SET access_policies = $${"masks": [{"name": "email_mask", "columns": ["memory.main.generated.email"], "default": "'a@masked'"}]}$$
+
+query II con_generated_source
+SELECT email, domain FROM memory.generated
+----
+a@masked	masked
+
+# a mask that fails to bind fails the query, after the column type changed
+statement ok con_type_change
+SET access_policies = $${"masks": [{"name": "string_mask", "columns": ["memory.main.people.id"], "default": "left(val, 1)"}]}$$
+
+statement error con_type_change
+SELECT id FROM memory.people
+----
+<REGEX>:.*access_policies.*string_mask.*
+
+# row filters are not applied yet: a table that one matches can't be read or written, other tables can
+statement ok con_row_filter
+SET access_policies = $${"row_filters": [{"name": "own_country", "tables": ["lake.main.users"], "filter": "country = 'FR'"}]}$$
+
+statement error con_row_filter
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*lake.main.users.*own_country.*not supported.*
+
+statement error con_row_filter
+INSERT INTO lake.users (id) VALUES (9)
+----
+<REGEX>:.*access_policies.*own_country.*
+
+query I con_row_filter
+SELECT count(*) FROM lake.other
+----
+0

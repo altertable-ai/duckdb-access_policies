@@ -1,0 +1,410 @@
+# name: test/sql/e_closed_paths.test
+# description: E. Other paths to the data are closed in a connection with policies
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+# small inserts are inlined into the metadata: write them out as data files
+statement ok
+CALL ducklake_flush_inlined_data('lake')
+
+# the data files exist, and a connection without policies can read them
+query I con2
+SELECT count(*) > 0 FROM glob('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+true
+
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+
+# direct reads of the data files, through globs, relative paths, "./", doubled slashes and case
+statement error
+SELECT * FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+<REGEX>:.*access_policies.*data path.*lake.*
+
+statement error
+SELECT * FROM glob('{DATA_PATH}/{BASE_TEST_NAME}/*')
+----
+access_policies
+
+statement error
+SELECT * FROM parquet_metadata('{DATA_PATH}//{BASE_TEST_NAME}/./main/users/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM parquet_schema('{DATA_PATH}/{BASE_TEST_NAME}/main/users/../users/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM parquet_scan(['{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.parquet'])
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet(upper('{DATA_PATH}/{BASE_TEST_NAME}') || '/**/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/m*/u*/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet('{DATA_PATH}/*/main/users/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet('./{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet('file://{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+access_policies
+
+# paths relative to file_search_path
+statement ok
+SET file_search_path = '{DATA_PATH}'
+
+statement error
+SELECT * FROM read_parquet('{BASE_TEST_NAME}/main/users/*.parquet')
+----
+access_policies
+
+statement ok
+RESET file_search_path
+
+statement error
+SELECT * FROM read_blob('{DATA_PATH}/{BASE_TEST_NAME}/**')
+----
+access_policies
+
+statement error
+SELECT * FROM read_text('{DATA_PATH}/{BASE_TEST_NAME}/**')
+----
+access_policies
+
+statement error
+SELECT * FROM read_csv('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_csv_auto('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_json('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_json_objects('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM '{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.parquet'
+----
+access_policies
+
+statement error
+SELECT * FROM sniff_csv('{DATA_PATH}/{BASE_TEST_NAME}/main/users/x.csv')
+----
+access_policies
+
+# a table macro that reads the data path is refused when it expands
+statement ok
+CREATE MACRO memory.main.read_it(p) AS TABLE SELECT * FROM read_parquet(p)
+
+statement error
+SELECT * FROM memory.main.read_it('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+access_policies
+
+# the metadata database file and its WAL are closed too
+statement error
+SELECT * FROM read_blob('{DUCKLAKE_CONNECTION}')
+----
+<REGEX>:.*access_policies.*attached database.*
+
+statement error
+SELECT * FROM read_blob('{DUCKLAKE_CONNECTION}.wal')
+----
+access_policies
+
+statement error
+SELECT * FROM read_duckdb('{DUCKLAKE_CONNECTION}', table_name := 'ducklake_column_tag')
+----
+access_policies
+
+# writing into the data path is refused
+statement error
+COPY (SELECT 1 AS i) TO '{DATA_PATH}/{BASE_TEST_NAME}/main/users/extra.parquet'
+----
+access_policies
+
+statement error
+COPY lake.other FROM '{DATA_PATH}/{BASE_TEST_NAME}/main/users/extra.parquet'
+----
+access_policies
+
+# files elsewhere can still be read
+statement ok
+COPY (SELECT 1 AS i) TO '{TEST_DIR}/e_closed_paths_ok.parquet'
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/e_closed_paths_ok.parquet')
+----
+1
+
+# DuckLake functions that return rows, history or files
+statement error
+SELECT * FROM ducklake_table_insertions('lake', 'main', 'users', 0, 10)
+----
+<REGEX>:.*access_policies.*ducklake_table_insertions.*
+
+statement error
+SELECT * FROM ducklake_table_deletions('lake', 'main', 'users', 0, 10)
+----
+access_policies
+
+statement error
+SELECT * FROM ducklake_table_changes('lake', 'main', 'users', 0, 10)
+----
+access_policies
+
+statement error
+SELECT * FROM ducklake_list_files('lake', 'users')
+----
+access_policies
+
+statement error
+SELECT * FROM ducklake_table_info('lake')
+----
+access_policies
+
+statement error
+CALL ducklake_merge_adjacent_files('lake')
+----
+access_policies
+
+statement error
+CALL ducklake_rewrite_data_files('lake')
+----
+access_policies
+
+statement error
+CALL ducklake_cleanup_old_files('lake', cleanup_all => true)
+----
+access_policies
+
+statement error
+CALL ducklake_delete_orphaned_files('lake', cleanup_all => true)
+----
+access_policies
+
+statement error
+CALL ducklake_expire_snapshots('lake', versions => [1])
+----
+access_policies
+
+statement error
+CALL ducklake_flush_inlined_data('lake')
+----
+access_policies
+
+statement error
+CALL ducklake_set_option('lake', 'data_path', '/tmp/elsewhere')
+----
+access_policies
+
+statement error
+CALL ducklake_add_data_files('lake', 'other', '{TEST_DIR}/e_closed_paths_ok.parquet')
+----
+access_policies
+
+# DuckLake functions that do not expose data stay available
+query I
+SELECT count(*) > 0 FROM ducklake_snapshots('lake')
+----
+true
+
+query I
+SELECT id IS NOT NULL FROM ducklake_current_snapshot('lake')
+----
+true
+
+query I
+SELECT count(*) > 0 FROM ducklake_settings('lake')
+----
+true
+
+query I
+SELECT count(*) > 0 FROM ducklake_options('lake')
+----
+true
+
+# column statistics and samples
+statement error
+SELECT * FROM pragma_storage_info('lake.users')
+----
+access_policies
+
+statement error
+PRAGMA storage_info('lake.users')
+----
+access_policies
+
+# the metadata catalog, for reads and writes
+statement error
+SELECT * FROM __ducklake_metadata_lake.ducklake_file_column_stats
+----
+<REGEX>:.*access_policies.*__ducklake_metadata_lake.*
+
+statement error
+SELECT * FROM __ducklake_metadata_lake.main.ducklake_column_tag
+----
+access_policies
+
+statement error
+DELETE FROM __ducklake_metadata_lake.ducklake_column_tag
+----
+access_policies
+
+statement error
+INSERT INTO __ducklake_metadata_lake.ducklake_tag VALUES (1, 1, NULL, 'x', 'y')
+----
+access_policies
+
+statement error
+UPDATE __ducklake_metadata_lake.ducklake_column_tag SET value = 'false'
+----
+access_policies
+
+statement error
+CREATE TABLE __ducklake_metadata_lake.main.t AS SELECT 1
+----
+access_policies
+
+statement error
+DROP TABLE __ducklake_metadata_lake.ducklake_column_tag
+----
+access_policies
+
+statement error
+SELECT * FROM query_table('__ducklake_metadata_lake.ducklake_column_tag')
+----
+access_policies
+
+statement ok
+USE __ducklake_metadata_lake
+
+statement error
+SELECT * FROM ducklake_column_tag
+----
+access_policies
+
+statement ok
+USE memory
+
+# ATTACH, DETACH, INSTALL and LOAD
+statement error
+ATTACH '{DUCKLAKE_CONNECTION}' AS raw_metadata
+----
+<REGEX>:.*access_policies.*ATTACH.*
+
+statement error
+ATTACH ':memory:' AS scratch
+----
+access_policies
+
+statement error
+DETACH lake
+----
+access_policies
+
+statement error
+LOAD json
+----
+access_policies
+
+statement error
+INSTALL json
+----
+access_policies
+
+statement error
+FORCE INSTALL json
+----
+access_policies
+
+statement error
+UPDATE EXTENSIONS
+----
+access_policies
+
+statement error
+ALTER DATABASE lake SET ALIAS TO lake2
+----
+access_policies
+
+statement error
+EXPORT DATABASE '{TEST_DIR}/e_closed_paths_export'
+----
+access_policies
+
+statement error
+COPY FROM DATABASE lake TO memory
+----
+access_policies
+
+statement error
+VACUUM
+----
+access_policies
+
+statement error
+ANALYZE
+----
+access_policies
+
+# Turning optimizers off changes nothing
+statement ok
+SET enable_optimizer = false
+
+query I
+SELECT DISTINCT email FROM lake.users
+----
+PII_MASKED
+
+statement ok
+SET enable_optimizer = true
+
+statement ok
+SET disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
+
+query I
+SELECT DISTINCT email FROM lake.users WHERE id = 1
+----
+PII_MASKED
+
+# the connection without policies is not restricted
+query I con2
+SELECT count(*) > 0 FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
+----
+true
+
+query I con2
+SELECT count(*) > 0 FROM __ducklake_metadata_lake.ducklake_column_tag
+----
+true

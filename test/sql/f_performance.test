@@ -1,0 +1,86 @@
+# name: test/sql/f_performance.test
+# description: F. No effect when unused, EXPLAIN, and pushdown into protected tables
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok
+CREATE TABLE memory.people AS SELECT range AS id, 'p' || range || '@x.io' AS email FROM range(10000)
+
+# without the setting: plain plans
+query II
+EXPLAIN SELECT * FROM lake.users
+----
+physical_plan	<!REGEX>:.*Secure View.*
+
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}},
+            {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}]}$$
+
+# F1: a table no policy matches gets a plain plan
+query II
+EXPLAIN SELECT * FROM lake.other
+----
+physical_plan	<!REGEX>:.*Secure View.*
+
+# a query that reads no masked column of a protected table needs no boundary
+query II
+EXPLAIN SELECT id, country FROM lake.users
+----
+physical_plan	<!REGEX>:.*Secure View.*
+
+# EXPLAIN shows the boundary and the policy names, not the plan inside nor the masks
+query II
+EXPLAIN SELECT * FROM lake.users
+----
+physical_plan	<REGEX>:.*Secure View.*lake.main.users.*pii.*
+
+query II
+EXPLAIN SELECT * FROM lake.users
+----
+physical_plan	<!REGEX>:.*(PII_MASKED|SEQ_SCAN|DUCKLAKE_SCAN|PROJECTION).*
+
+query II
+EXPLAIN SELECT email FROM memory.people
+----
+physical_plan	<REGEX>:.*Secure View.*memory.main.people.*people_emails.*
+
+# F2: pushdown still reaches the scan of a protected table (pushdown is the optimizer's work: turn it on for the
+# test configuration that turns it off)
+statement ok
+SET enable_optimizer = true
+
+query II
+EXPLAIN SELECT id FROM lake.users WHERE id = 1
+----
+physical_plan	<REGEX>:.*Filters:.*id ?= ?1.*
+
+# when a masked column is read, filters that cannot throw are pushed into the boundary, which reports them
+# (what is inside the boundary is never shown)
+query II
+EXPLAIN SELECT id, email FROM lake.users WHERE id = 1
+----
+physical_plan	<REGEX>:.*Secure View.*Filters:.*id ?= ?1.*
+
+query II
+EXPLAIN SELECT email FROM memory.people WHERE id = 1
+----
+physical_plan	<REGEX>:.*Secure View.*Filters:.*id ?= ?1.*
+
+query I
+SELECT email FROM memory.people WHERE id = 1
+----
+hidden
+
+query I
+SELECT count(*) FROM memory.people WHERE id BETWEEN 10 AND 19 AND email = 'hidden'
+----
+10
+
+# EXPLAIN ANALYZE shows the boundary only, too
+query II
+EXPLAIN ANALYZE SELECT email FROM memory.people WHERE id = 1
+----
+analyzed_plan	<!REGEX>:.*(SEQ_SCAN|TABLE_SCAN|PROJECTION).*
