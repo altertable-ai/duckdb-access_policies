@@ -29,6 +29,7 @@ set(EXTENSION_SOURCES
     src/extension/access_policies_extension.cpp
     src/functions/policy_functions.cpp
     src/guards/function_rules.cpp
+    src/guards/setting_rules.cpp
     src/guards/path_guard.cpp
     src/guards/statement_guard.cpp)
 

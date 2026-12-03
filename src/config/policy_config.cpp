@@ -278,7 +278,7 @@ static LogicalTypeId ParseTypeKey(const string &key, const string &policy_name) 
 	return id;
 }
 
-static MaskPolicy ParseMask(const JSONValue &value, idx_t index) {
+static MaskPolicy ParseMask(ClientContext &context, const JSONValue &value, idx_t index) {
 	auto what = StringUtil::Format("entry %llu of \"masks\"", index + 1);
 	JSONObject members(value, what, {"name", "tag", "columns", "by_type", "default"});
 	MaskPolicy mask;
@@ -291,7 +291,7 @@ static MaskPolicy ParseMask(const JSONValue &value, idx_t index) {
 		RequireObject(*by_type, types_what);
 		by_type->IterateObject([&](const string &key, JSONValue expression_value) {
 			auto expression = PolicySQL::PrepareMask(
-			    GetNonEmptyString(expression_value, "the expression for " + key + " in " + types_what), mask.name);
+			    context, GetNonEmptyString(expression_value, "the expression for " + key + " in " + types_what), mask.name);
 			bool added;
 			string type_name;
 			if (StringUtil::CIEquals(key, JSON_TYPE_KEY)) {
@@ -313,33 +313,33 @@ static MaskPolicy ParseMask(const JSONValue &value, idx_t index) {
 	auto default_sql = default_expression
 	                       ? GetNonEmptyString(*default_expression, "\"default\" of mask \"" + mask.name + "\"")
 	                       : string("NULL");
-	mask.default_expression = PolicySQL::PrepareMask(default_sql, mask.name);
+	mask.default_expression = PolicySQL::PrepareMask(context, default_sql, mask.name);
 	return mask;
 }
 
-static RowFilterPolicy ParseRowFilter(const JSONValue &value, idx_t index) {
+static RowFilterPolicy ParseRowFilter(ClientContext &context, const JSONValue &value, idx_t index) {
 	auto what = StringUtil::Format("entry %llu of \"row_filters\"", index + 1);
 	JSONObject members(value, what, {"name", "tag", "tables", "filter"});
 	RowFilterPolicy filter;
 	filter.name = GetNonEmptyString(members.Require("name"), "the name of " + what);
 	filter.selector = ParseSelector(members, "tables", 3, filter.name);
 	filter.filter = PolicySQL::PrepareFilter(
-	    GetNonEmptyString(members.Require("filter"), "\"filter\" of row filter \"" + filter.name + "\""), filter.name);
+	    context, GetNonEmptyString(members.Require("filter"), "\"filter\" of row filter \"" + filter.name + "\""), filter.name);
 	return filter;
 }
 
 template <class POLICY>
-static vector<POLICY> ParseList(const JSONValue &value, const string &list,
-                                POLICY (*parse)(const JSONValue &value, idx_t index)) {
+static vector<POLICY> ParseList(ClientContext &context, const JSONValue &value, const string &list,
+                                POLICY (*parse)(ClientContext &context, const JSONValue &value, idx_t index)) {
 	if (!value.IsArray()) {
 		PolicyError::InvalidSetting(StringUtil::Format("\"%s\" must be an array, not %s", list, JSONTypeName(value)));
 	}
 	vector<POLICY> result;
-	value.IterateArray([&](JSONValue entry) { result.push_back(parse(entry, result.size())); });
+	value.IterateArray([&](JSONValue entry) { result.push_back(parse(context, entry, result.size())); });
 	return result;
 }
 
-shared_ptr<const AccessPolicies> AccessPolicies::Parse(const string &json) {
+shared_ptr<const AccessPolicies> AccessPolicies::Parse(ClientContext &context, const string &json) {
 	JSONParseError error;
 	auto document = JSONDocument::TryParse(json.c_str(), json.size(), error);
 	if (!document) {
@@ -369,11 +369,11 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(const string &json) {
 	}
 	auto masks = members.Get("masks");
 	if (masks) {
-		result->masks = ParseList<MaskPolicy>(*masks, "masks", ParseMask);
+		result->masks = ParseList<MaskPolicy>(context, *masks, "masks", ParseMask);
 	}
 	auto row_filters = members.Get("row_filters");
 	if (row_filters) {
-		result->row_filters = ParseList<RowFilterPolicy>(*row_filters, "row_filters", ParseRowFilter);
+		result->row_filters = ParseList<RowFilterPolicy>(context, *row_filters, "row_filters", ParseRowFilter);
 	}
 
 	unordered_set<string> names;

@@ -22,12 +22,15 @@
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/planner/operator/logical_pragma.hpp"
+#include "duckdb/planner/operator/logical_reset.hpp"
+#include "duckdb/planner/operator/logical_set.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
 #include "function_rules.hpp"
 #include "policy_errors.hpp"
+#include "setting_rules.hpp"
 
 namespace duckdb {
 
@@ -296,10 +299,18 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 	case LogicalOperatorType::LOGICAL_EXPLAIN:
 	case LogicalOperatorType::LOGICAL_PREPARE:
 	case LogicalOperatorType::LOGICAL_EXECUTE:
-	case LogicalOperatorType::LOGICAL_SET:
-	case LogicalOperatorType::LOGICAL_RESET:
 	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
 		break;
+	case LogicalOperatorType::LOGICAL_SET: {
+		auto &set = op.Cast<LogicalSet>();
+		SettingRules::Check(enforcement.paths, set.name.GetIdentifierName(), set.scope, set.value);
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_RESET: {
+		auto &reset = op.Cast<LogicalReset>();
+		SettingRules::Check(enforcement.paths, reset.name.GetIdentifierName(), reset.scope, nullptr);
+		break;
+	}
 	case LogicalOperatorType::LOGICAL_PRAGMA: {
 		auto &info = *op.Cast<LogicalPragma>().info;
 		FunctionRules::Check(FunctionKind::PRAGMA, enforcement.paths, info.function.GetName().GetIdentifierName(),

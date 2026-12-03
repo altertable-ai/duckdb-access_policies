@@ -84,7 +84,7 @@ struct AccessPolicies {
 	bool CouldMatchCatalog(const string &catalog) const;
 
 	//! Parses and validates the JSON value. Throws an InvalidInputException naming access_policies
-	static shared_ptr<const AccessPolicies> Parse(const string &json);
+	static shared_ptr<const AccessPolicies> Parse(ClientContext &context, const string &json);
 };
 
 } // namespace duckdb

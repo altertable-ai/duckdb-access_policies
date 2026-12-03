@@ -142,6 +142,7 @@ const case_insensitive_map_t<FunctionRule> &Rules() {
 	    {"icu_calendar_names", Allowed()},
 	    {"pg_timezone_names", Allowed()},
 	    {"access_policies_function_rules", Allowed()},
+	    {"access_policies_setting_rules", Allowed()},
 	    // the catalog, the settings and the state of the connection
 	    {"duckdb_approx_database_count", Allowed()},
 	    {"duckdb_available_metrics", Allowed()},

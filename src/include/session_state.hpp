@@ -32,7 +32,7 @@ public:
 	static optional_ptr<EnforcementContext> Enforcement(ClientContext &context);
 
 	//! Latches the value of the setting (NULL for RESET). Throws when it already has one
-	void Latch(const Value &value);
+	void Latch(ClientContext &context, const Value &value);
 
 	//! The enforcement context lives for one statement
 	void StatementBegin(ClientContext &context) override;

@@ -266,7 +266,7 @@ physical_plan	<REGEX>:.*Secure View.*own_country.*
 
 # filters of the query that can't throw are pushed into the boundary (and below to the scan)
 statement ok
-SET enable_optimizer = true
+SET SESSION enable_optimizer = true
 
 query II
 EXPLAIN SELECT id FROM lake.users WHERE id = 3

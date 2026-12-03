@@ -335,7 +335,7 @@ SELECT rowid, id FROM memory.people ORDER BY id
 
 # the optimizer setting changes nothing
 statement ok con_and
-SET enable_optimizer = false
+SET SESSION enable_optimizer = false
 
 query I con_and
 SELECT id FROM lake.users
@@ -343,12 +343,21 @@ SELECT id FROM lake.users
 3
 
 statement ok con_and
-SET enable_optimizer = true
+SET SESSION enable_optimizer = true
 
-statement ok con_and
+# disabled_optimizers is global: a connection with policies cannot set it, another one can
+statement error con_and
 SET disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
+----
+<REGEX>:.*access_policies.*SET disabled_optimizers is refused.*own session.*
+
+statement ok con_admin
+SET GLOBAL disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
 
 query I con_and
 SELECT id FROM lake.users WHERE id > 0
 ----
 3
+
+statement ok con_admin
+RESET GLOBAL disabled_optimizers

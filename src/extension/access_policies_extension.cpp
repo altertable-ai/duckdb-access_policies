@@ -9,6 +9,7 @@
 #include "duckdb/planner/planner_extension.hpp"
 #include "bind_wrappers.hpp"
 #include "function_rules.hpp"
+#include "setting_rules.hpp"
 #include "policy_enforcement.hpp"
 #include "policy_functions.hpp"
 #include "session_state.hpp"
@@ -34,6 +35,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	RegisterPolicyFunctions(loader);
 	FunctionRules::Register(loader);
+	SettingRules::Register(loader);
 
 	PlannerExtension planner_extension;
 	planner_extension.pre_bind_function = PolicyEnforcement::PreBind;

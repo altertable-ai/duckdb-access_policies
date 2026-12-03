@@ -6,7 +6,10 @@
 // The SQL of masks and row filters, parsed and checked once, when the policies are set. Checking makes it independent
 // of the session: functions and types resolve to built-in ones only, and tables must be named with their catalog and
 // schema, so that nothing the user of the connection creates (macros, temporary tables, CTEs, the search path) can
-// change what a policy does.
+// change what a policy does. Functions whose value depends on the session (getvariable, current_setting, ...) or
+// changes from call to call (random, nextval, current_query, ...) are refused. The settings that change what built-in
+// functions compute (TimeZone, default_collation, ...) cannot be changed by a connection with policies (see
+// setting_rules.hpp).
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -24,9 +27,9 @@ struct PolicyExpression {
 class PolicySQL {
 public:
 	//! A mask may use val, constants and built-in scalar functions
-	static PolicyExpression PrepareMask(const string &sql, const string &policy);
+	static PolicyExpression PrepareMask(ClientContext &context, const string &sql, const string &policy);
 	//! A row filter may also use subqueries over tables named with their catalog and schema
-	static PolicyExpression PrepareFilter(const string &sql, const string &policy);
+	static PolicyExpression PrepareFilter(ClientContext &context, const string &sql, const string &policy);
 };
 
 } // namespace duckdb

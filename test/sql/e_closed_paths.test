@@ -99,17 +99,23 @@ SELECT * FROM read_parquet('file://{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.par
 ----
 access_policies
 
-# paths relative to file_search_path
-statement ok
+# paths relative to file_search_path: a connection with policies cannot change it, and a global value set by another
+# connection is followed
+statement error
 SET file_search_path = '{DATA_PATH}'
+----
+<REGEX>:.*access_policies.*SET file_search_path is refused.*
+
+statement ok con2
+SET GLOBAL file_search_path = '{DATA_PATH}'
 
 statement error
 SELECT * FROM read_parquet('{BASE_TEST_NAME}/main/users/*.parquet')
 ----
 access_policies
 
-statement ok
-RESET file_search_path
+statement ok con2
+RESET GLOBAL file_search_path
 
 statement error
 SELECT * FROM read_blob('{DATA_PATH}/{BASE_TEST_NAME}/**')
@@ -460,7 +466,7 @@ access_policies
 
 # Turning optimizers off changes nothing
 statement ok
-SET enable_optimizer = false
+SET SESSION enable_optimizer = false
 
 query I
 SELECT DISTINCT email FROM lake.users
@@ -468,15 +474,18 @@ SELECT DISTINCT email FROM lake.users
 PII_MASKED
 
 statement ok
-SET enable_optimizer = true
+SET SESSION enable_optimizer = true
 
-statement ok
-SET disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
+statement ok con2
+SET GLOBAL disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
 
 query I
 SELECT DISTINCT email FROM lake.users WHERE id = 1
 ----
 PII_MASKED
+
+statement ok con2
+RESET GLOBAL disabled_optimizers
 
 # the connection without policies is not restricted
 query I con2

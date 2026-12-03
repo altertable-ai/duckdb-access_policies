@@ -1,4 +1,4 @@
 {
   "description": "Runs every test with the optimizer turned off on every connection.",
-  "on_new_connection": "SET enable_optimizer = false;"
+  "on_new_connection": "SET SESSION enable_optimizer = false;"
 }

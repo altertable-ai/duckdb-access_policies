@@ -1,6 +1,12 @@
 #include "policy_sql.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/aggregate_function_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/macro_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
+#include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/error_data.hpp"
+#include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
@@ -32,9 +38,25 @@ string Describe(PolicySQLKind kind, const string &policy) {
 	PolicyError::InvalidSetting(Describe(kind, policy) + " " + reason);
 }
 
+//! The built-in functions whose value depends on the session but cannot be changed by the user of the connection:
+//! the policy functions, and date and time functions, which depend on the time of the query and on TimeZone and
+//! Calendar (settings that a connection with policies cannot change)
+const case_insensitive_set_t &SessionFunctionsAllowed() {
+	static const case_insensitive_set_t functions {
+	    "+", "-", "access_policies_attribute", "access_policies_principal", "age", "century", "current_date",
+	    "current_localtime", "current_localtimestamp", "date_diff", "date_part", "date_sub", "date_trunc", "datediff",
+	    "datepart", "datesub", "datetrunc", "day", "dayname", "dayofmonth", "dayofweek", "dayofyear", "decade", "era",
+	    "generate_series", "get_current_time", "get_current_timestamp", "hour", "isodow", "isoyear", "julian",
+	    "last_day", "make_timestamptz", "microsecond", "millennium", "millisecond", "minute", "month", "monthname",
+	    "now", "quarter", "range", "second", "strftime", "time_bucket", "timezone", "timezone_hour",
+	    "timezone_minute", "today", "transaction_timestamp", "week", "weekday", "weekofyear", "year", "yearweek"};
+	return functions;
+}
+
 class PolicySQLChecker {
 public:
-	PolicySQLChecker(PolicySQLKind kind_p, const string &policy_p) : kind(kind_p), policy(policy_p) {
+	PolicySQLChecker(ClientContext &context_p, PolicySQLKind kind_p, const string &policy_p)
+	    : context(context_p), kind(kind_p), policy(policy_p) {
 	}
 
 	//! Fails closed: an expression class that is not known to be safe is refused
@@ -114,11 +136,92 @@ private:
 	//! Functions always resolve to built-in functions, so that a macro the user creates cannot stand in for one
 	template <class T>
 	void QualifyFunction(T &function) {
-		auto function_name = StringUtil::Lower(function.GetQualifiedName().Name().GetIdentifierName());
-		if (function_name == "getvariable" || function_name == "current_setting") {
-			Fail("cannot call " + function_name + ": its value can be changed by the user of the connection");
-		}
 		QualifyBuiltIn(function, "function");
+		auto &name = function.GetQualifiedName();
+		CheckStable(name.Schema(), name.Name());
+	}
+
+	//! Refuses a built-in function whose value the user of the connection can change, through the session or by
+	//! calling it again. Every overload is checked, and the functions that a built-in macro calls
+	void CheckStable(const Identifier &schema, const Identifier &name) {
+		auto function_name = StringUtil::Lower(name.GetIdentifierName());
+		if (!checked.insert(function_name).second) {
+			return;
+		}
+		if (function_name == "getenv") {
+			Fail("cannot call getenv: it reads the environment of the process");
+		}
+		auto &system = Catalog::GetSystemCatalog(context);
+		// functions and macros of a kind share a catalog set: the entry found is checked by its type
+		for (auto type : {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::AGGREGATE_FUNCTION_ENTRY,
+		                  CatalogType::MACRO_ENTRY}) {
+			auto entry = system.GetEntry(context, type, schema, name, OnEntryNotFound::RETURN_NULL);
+			if (!entry) {
+				continue;
+			}
+			switch (entry->type) {
+			case CatalogType::SCALAR_FUNCTION_ENTRY:
+				for (auto &function : entry->Cast<ScalarFunctionCatalogEntry>().functions.functions) {
+					CheckStability(function_name, function->GetStability());
+				}
+				break;
+			case CatalogType::AGGREGATE_FUNCTION_ENTRY:
+				for (auto &function : entry->Cast<AggregateFunctionCatalogEntry>().functions.functions) {
+					CheckStability(function_name, function->GetStability());
+				}
+				break;
+			case CatalogType::MACRO_ENTRY:
+				for (auto &function : entry->Cast<MacroCatalogEntry>().macros) {
+					CheckMacroBody(function_name, function->Cast<ScalarMacroFunction>().expression);
+				}
+				break;
+			default:
+				// window functions compute from the rows they are given only
+				break;
+			}
+		}
+	}
+
+	void CheckStability(const string &function_name, FunctionStability stability) {
+		switch (stability) {
+		case FunctionStability::CONSISTENT:
+			return;
+		case FunctionStability::VOLATILE:
+			// error() is volatile because it throws, not because its value changes
+			if (function_name != "error") {
+				Fail("cannot call " + function_name + ": its value can change from one call to the next");
+			}
+			return;
+		case FunctionStability::CONSISTENT_WITHIN_QUERY:
+			if (SessionFunctionsAllowed().count(function_name) == 0) {
+				Fail("cannot call " + function_name + ": its value depends on the session");
+			}
+			return;
+		}
+		Fail("cannot call " + function_name + ": its stability is unknown");
+	}
+
+	void CheckMacroBody(const string &macro_name, const unique_ptr<ParsedExpression> &body) {
+		if (body) {
+			CheckMacroExpression(macro_name, *body);
+		}
+	}
+
+	void CheckMacroExpression(const string &macro_name, const ParsedExpression &expr) {
+		switch (expr.GetExpressionClass()) {
+		case ExpressionClass::SUBQUERY:
+			Fail("cannot call " + macro_name + ": it is a macro that runs a query");
+		case ExpressionClass::FUNCTION: {
+			auto &name = expr.Cast<FunctionExpression>().GetQualifiedName();
+			CheckStable(name.Schema().GetIdentifierName().empty() ? Identifier(DEFAULT_SCHEMA) : name.Schema(),
+			            name.Name());
+			break;
+		}
+		default:
+			break;
+		}
+		ParsedExpressionIterator::EnumerateChildren(
+		    expr, [&](const ParsedExpression &child) { CheckMacroExpression(macro_name, child); });
 	}
 
 	//! Pins a function or type name to the system catalog, where only built-in functions and types live
@@ -229,12 +332,15 @@ private:
 		}
 	}
 
+	ClientContext &context;
 	PolicySQLKind kind;
 	const string &policy;
+	//! The functions already checked, by lower-case name
+	unordered_set<string> checked;
 };
 
 //! Parses with the default parser options, which the session cannot change, and checks the expression
-PolicyExpression Prepare(PolicySQLKind kind, const string &sql, const string &policy) {
+PolicyExpression Prepare(ClientContext &context, PolicySQLKind kind, const string &sql, const string &policy) {
 	vector<unique_ptr<ParsedExpression>> expressions;
 	try {
 		auto parser = Parser::GetBuiltinParser();
@@ -246,18 +352,18 @@ PolicyExpression Prepare(PolicySQLKind kind, const string &sql, const string &po
 	if (expressions.size() != 1) {
 		ThrowInvalid(kind, policy, "must be a single SQL expression");
 	}
-	PolicySQLChecker(kind, policy).CheckExpression(*expressions[0]);
+	PolicySQLChecker(context, kind, policy).CheckExpression(*expressions[0]);
 	return PolicyExpression {shared_ptr<const ParsedExpression>(std::move(expressions[0]))};
 }
 
 } // namespace
 
-PolicyExpression PolicySQL::PrepareMask(const string &sql, const string &policy) {
-	return Prepare(PolicySQLKind::MASK, sql, policy);
+PolicyExpression PolicySQL::PrepareMask(ClientContext &context, const string &sql, const string &policy) {
+	return Prepare(context, PolicySQLKind::MASK, sql, policy);
 }
 
-PolicyExpression PolicySQL::PrepareFilter(const string &sql, const string &policy) {
-	return Prepare(PolicySQLKind::FILTER, sql, policy);
+PolicyExpression PolicySQL::PrepareFilter(ClientContext &context, const string &sql, const string &policy) {
+	return Prepare(context, PolicySQLKind::FILTER, sql, policy);
 }
 
 } // namespace duckdb
