@@ -12,20 +12,39 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
+#include "duckdb/common/optional.hpp"
+#include "duckdb/common/string_util.hpp"
 
 namespace duckdb {
 
 class AttachedDatabase;
-class BoundAtClause;
 class Catalog;
 
 static constexpr const char *DUCKLAKE_CATALOG_TYPE = "ducklake";
 static constexpr const char *DUCKLAKE_METADATA_PREFIX = "__ducklake_metadata_";
 
+//! A tag on a DuckLake table or column
 struct DuckLakeTag {
 	string key;
-	bool has_value = false;
-	string value;
+	optional<string> value;
+};
+
+//! The AT clause a table is read with
+struct TableVersion {
+	//! "version" or "timestamp"
+	string unit;
+	Value value;
+
+	bool operator==(const TableVersion &other) const {
+		return StringUtil::CIEquals(unit, other.unit) && Value::NotDistinctFrom(value, other.value);
+	}
+};
+
+//! A table whose tags are read
+struct DuckLakeTableRequest {
+	string schema;
+	string table;
+	optional<TableVersion> version;
 };
 
 //! The tags of one DuckLake table, as visible at the latest snapshot of its catalog
@@ -44,30 +63,17 @@ struct DuckLakeTableTags {
 	unordered_map<idx_t, vector<DuckLakeTag>> column_tags;
 };
 
-struct DuckLakeTableRequest {
-	string schema;
-	string table;
-	//! The AT clause the table is read with, if any
-	string at_unit;
-	Value at_value;
-
-	string Key() const;
-};
-
 class DuckLakeMetadata {
 public:
 	//! Whether the catalog is a DuckLake catalog
 	static bool IsDuckLake(Catalog &catalog);
 	//! Whether the catalog is the metadata catalog of a DuckLake catalog
 	static bool IsMetadataCatalog(ClientContext &context, const string &catalog_name);
-	//! The metadata catalog and schema of a DuckLake catalog
-	static void GetMetadataLocation(ClientContext &context, AttachedDatabase &ducklake, string &catalog,
-	                                string &schema);
 	//! The data path of a DuckLake catalog, as given to it (not normalized)
 	static vector<string> GetDataPaths(ClientContext &context, AttachedDatabase &ducklake);
-	//! Reads the tags of the tables of one DuckLake catalog. Throws when they cannot be read
-	static unordered_map<string, DuckLakeTableTags> ReadTags(ClientContext &context, AttachedDatabase &ducklake,
-	                                                         const vector<DuckLakeTableRequest> &tables);
+	//! Reads the tags of tables of one DuckLake catalog, in the order of the requests. Throws when they cannot be read
+	static vector<DuckLakeTableTags> ReadTags(ClientContext &context, AttachedDatabase &ducklake,
+	                                          const vector<DuckLakeTableRequest> &tables);
 };
 
 } // namespace duckdb

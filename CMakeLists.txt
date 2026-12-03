@@ -16,14 +16,18 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include_directories(src/include)
 
 set(EXTENSION_SOURCES
-    src/access_policies_extension.cpp
-    src/ducklake_metadata.cpp
-    src/function_guard.cpp
-    src/path_guard.cpp
-    src/policy_config.cpp
-    src/policy_enforcement.cpp
-    src/policy_functions.cpp
-    src/session_state.cpp)
+    src/config/policy_config.cpp
+    src/config/session_state.cpp
+    src/ducklake/ducklake_metadata.cpp
+    src/enforcement/mask_binder.cpp
+    src/enforcement/policy_enforcement.cpp
+    src/enforcement/policy_resolver.cpp
+    src/enforcement/scan_protection.cpp
+    src/extension/access_policies_extension.cpp
+    src/functions/policy_functions.cpp
+    src/guards/function_guard.cpp
+    src/guards/path_guard.cpp
+    src/guards/statement_guard.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

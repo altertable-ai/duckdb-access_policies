@@ -1,0 +1,370 @@
+#include "statement_guard.hpp"
+
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
+#include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/parser/parsed_data/drop_info.hpp"
+#include "duckdb/parser/statement/copy_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
+#include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_copy_to_file.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_index.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
+#include "duckdb/planner/operator/logical_drop.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_merge_into.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
+#include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
+#include "ducklake_metadata.hpp"
+#include "enforcement_context.hpp"
+
+namespace duckdb {
+
+[[noreturn]] static void Refuse(const string &what, const string &reason) {
+	throw PermissionException("access_policies: %s is refused while policies are set: %s", what, reason);
+}
+
+//===--------------------------------------------------------------------===//
+// Statements refused outright
+//===--------------------------------------------------------------------===//
+//! Why a statement is refused outright, or nullptr when it is not. Every statement type is listed, so that the
+//! compiler flags a new one
+static const char *RefusalReason(StatementType type) {
+	switch (type) {
+	case StatementType::ATTACH_STATEMENT:
+	case StatementType::DETACH_STATEMENT:
+		return "attaching and detaching databases could change what the policies apply to";
+	case StatementType::LOAD_STATEMENT:
+	case StatementType::UPDATE_EXTENSIONS_STATEMENT:
+		return "extensions could replace the code that enforces the policies";
+	case StatementType::EXPORT_STATEMENT:
+	case StatementType::COPY_DATABASE_STATEMENT:
+		return "it copies whole databases, which bypasses the policies";
+	case StatementType::VACUUM_STATEMENT:
+	case StatementType::ANALYZE_STATEMENT:
+		return "it computes statistics over the values of columns";
+	case StatementType::EXTENSION_STATEMENT:
+	case StatementType::CONNECT_STATEMENT:
+	case StatementType::DISCONNECT_STATEMENT:
+	case StatementType::EXTERNAL_RESOURCE_STATEMENT:
+	case StatementType::PASSTHROUGH_STATEMENT:
+	case StatementType::INVALID_STATEMENT:
+	case StatementType::ENUM_SIZE:
+		return "the policies cannot be checked against it";
+	case StatementType::SELECT_STATEMENT:
+	case StatementType::INSERT_STATEMENT:
+	case StatementType::UPDATE_STATEMENT:
+	case StatementType::CREATE_STATEMENT:
+	case StatementType::DELETE_STATEMENT:
+	case StatementType::PREPARE_STATEMENT:
+	case StatementType::EXECUTE_STATEMENT:
+	case StatementType::ALTER_STATEMENT:
+	case StatementType::TRANSACTION_STATEMENT:
+	case StatementType::COPY_STATEMENT:
+	case StatementType::VARIABLE_SET_STATEMENT:
+	case StatementType::CREATE_FUNC_STATEMENT:
+	case StatementType::EXPLAIN_STATEMENT:
+	case StatementType::DROP_STATEMENT:
+	case StatementType::PRAGMA_STATEMENT:
+	case StatementType::CALL_STATEMENT:
+	case StatementType::SET_STATEMENT:
+	case StatementType::RELATION_STATEMENT:
+	case StatementType::LOGICAL_PLAN_STATEMENT:
+	case StatementType::MULTI_STATEMENT:
+	case StatementType::MERGE_INTO_STATEMENT:
+		// checked on the bound plan
+		return nullptr;
+	}
+	return "the policies cannot be checked against it";
+}
+
+[[noreturn]] static void RefuseStatement(StatementType type) {
+	auto reason = RefusalReason(type);
+	D_ASSERT(reason);
+	Refuse(StatementTypeToString(type), reason);
+}
+
+[[noreturn]] static void RefuseTrigger() {
+	Refuse("CREATE TRIGGER", "a trigger runs its statements in the connections of other users");
+}
+
+//===--------------------------------------------------------------------===//
+// Helpers
+//===--------------------------------------------------------------------===//
+static void CheckNotMetadataCatalog(ClientContext &context, const string &catalog, const string &what) {
+	if (DuckLakeMetadata::IsMetadataCatalog(context, catalog)) {
+		throw PermissionException("access_policies: %s is refused while policies are set: \"%s\" is the metadata "
+		                          "catalog of a DuckLake catalog",
+		                          what, catalog);
+	}
+}
+
+void StatementGuard::CheckNotMetadata(ClientContext &context, TableCatalogEntry &table, const string &what) {
+	CheckNotMetadataCatalog(context, table.ParentCatalog().GetName().GetIdentifierName(), what);
+}
+
+//! The catalog a possibly unqualified name refers to ("a.b" may name a schema or a catalog, as the binder decides)
+static string CatalogOf(ClientContext &context, const QualifiedName &name_p) {
+	auto name = name_p;
+	Binder::BindSchemaOrCatalog(context, name);
+	auto &catalog = name.Catalog();
+	return (catalog.empty() ? DatabaseManager::GetDefaultDatabase(context) : catalog).GetIdentifierName();
+}
+
+//! The table an ALTER, DROP or CREATE OR REPLACE refers to, if it is a table that exists
+static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const QualifiedName &name_p) {
+	try {
+		auto name = name_p;
+		Binder::BindSchemaOrCatalog(context, name);
+		return Catalog::GetEntry<TableCatalogEntry>(context, name, OnEntryNotFound::RETURN_NULL);
+	} catch (CatalogException &) {
+		// the name refers to an entry of another type
+		return nullptr;
+	}
+}
+
+static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
+                     vector<WriteCheck> &writes) {
+	StatementGuard::CheckNotMetadata(enforcement.context, table, what);
+	writes.push_back({enforcement.resolver.Add(table), what});
+}
+
+//! A write or DDL on an entry by name: checked if the entry is a table
+static void AddWriteByName(EnforcementContext &enforcement, const QualifiedName &name, const string &what,
+                           vector<WriteCheck> &writes) {
+	CheckNotMetadataCatalog(enforcement.context, CatalogOf(enforcement.context, name), what);
+	auto table = LookupTable(enforcement.context, name);
+	if (table) {
+		AddWrite(enforcement, *table, what, writes);
+	}
+}
+
+void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteCheck &write) {
+	auto &table = enforcement.resolver.Get(write.table);
+	if (table.Matched()) {
+		throw PermissionException("access_policies: %s on table %s is refused: the table is protected by %s",
+		                          write.what, table.name, DisplayNames(table.PolicyNames()));
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// Before binding
+//===--------------------------------------------------------------------===//
+static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
+	auto what = info.is_from ? "COPY FROM" : "COPY TO";
+	if (info.is_from) {
+		// the file is read while COPY binds, so the table it writes to is checked first
+		auto table = LookupTable(enforcement.context, info.GetQualifiedName());
+		if (table) {
+			vector<WriteCheck> writes;
+			AddWrite(enforcement, *table, what, writes);
+			StatementGuard::CheckWrite(enforcement, writes[0]);
+		}
+	}
+	string path = info.file_path;
+	if (info.file_path_expression) {
+		if (info.file_path_expression->GetExpressionClass() != ExpressionClass::CONSTANT) {
+			Refuse("COPY with a computed file name", "the file name must be a literal so that it can be checked");
+		}
+		path = info.file_path_expression->Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
+	}
+	enforcement.paths.Check(path, what);
+}
+
+void StatementGuard::CheckStatement(EnforcementContext &enforcement, SQLStatement &statement) {
+	if (RefusalReason(statement.type)) {
+		RefuseStatement(statement.type);
+	}
+	if (statement.type == StatementType::CREATE_STATEMENT &&
+	    statement.Cast<CreateStatement>().info->type == CatalogType::TRIGGER_ENTRY) {
+		// binding the trigger already binds its statements
+		RefuseTrigger();
+	}
+	if (statement.type == StatementType::COPY_STATEMENT) {
+		CheckCopy(enforcement, *statement.Cast<CopyStatement>().info);
+	} else if (statement.type == StatementType::EXPLAIN_STATEMENT) {
+		CheckStatement(enforcement, *statement.Cast<ExplainStatement>().stmt);
+	}
+}
+
+//===--------------------------------------------------------------------===//
+// After binding
+//===--------------------------------------------------------------------===//
+static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable &create, vector<WriteCheck> &writes) {
+	auto &info = *create.info;
+	auto name =
+	    QualifiedName(info.schema.ParentCatalog().GetName(), info.schema.name, info.base->GetQualifiedName().Name());
+	CheckNotMetadataCatalog(enforcement.context, name.Catalog().GetIdentifierName(), "CREATE TABLE");
+	if (info.base->on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+		AddWriteByName(enforcement, name, "CREATE OR REPLACE TABLE", writes);
+	}
+}
+
+static void CheckCreate(EnforcementContext &enforcement, LogicalCreate &create) {
+	auto catalog = create.schema ? create.schema->ParentCatalog().GetName().GetIdentifierName()
+	                             : CatalogOf(enforcement.context, create.info->GetQualifiedName());
+	CheckNotMetadataCatalog(enforcement.context, catalog, "CREATE");
+}
+
+static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vector<WriteCheck> &writes) {
+	auto &info = *alter.info;
+	if (info.type == AlterType::ALTER_DATABASE) {
+		Refuse("ALTER DATABASE", "renaming databases could change what the policies apply to");
+	}
+	AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes);
+}
+
+static void CheckDropSchema(EnforcementContext &enforcement, DropInfo &info, vector<WriteCheck> &writes) {
+	auto &context = enforcement.context;
+	auto catalog = CatalogOf(context, info.GetQualifiedName());
+	CheckNotMetadataCatalog(context, catalog, "DROP SCHEMA");
+	if (!info.cascade) {
+		// a schema can only be dropped with the tables in it when CASCADE is given
+		return;
+	}
+	auto what = "DROP SCHEMA ... CASCADE";
+	auto schema =
+	    Catalog::GetSchema(context, Identifier(catalog), info.GetQualifiedName().Name(), OnEntryNotFound::RETURN_NULL);
+	if (!schema) {
+		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
+			return;
+		}
+		Refuse(what, "the schema cannot be found, so the tables in it cannot be checked");
+	}
+	schema->Scan(context, CatalogType::TABLE_ENTRY,
+	             [&](CatalogEntry &entry) { AddWrite(enforcement, entry.Cast<TableCatalogEntry>(), what, writes); });
+}
+
+static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector<WriteCheck> &writes) {
+	auto &info = *drop.info;
+	switch (info.type) {
+	case CatalogType::DATABASE_ENTRY:
+		Refuse("DROP DATABASE", "detaching databases could change what the policies apply to");
+	case CatalogType::SCHEMA_ENTRY:
+		CheckDropSchema(enforcement, info, writes);
+		break;
+	default:
+		AddWriteByName(enforcement, info.GetQualifiedName(), "DROP", writes);
+		break;
+	}
+}
+
+void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOperator &op, vector<WriteCheck> &writes) {
+	switch (op.type) {
+	// reads (checked by the caller) and operators that change nothing
+	case LogicalOperatorType::LOGICAL_INVALID:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_UNNEST:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_SAMPLE:
+	case LogicalOperatorType::LOGICAL_PIVOT:
+	case LogicalOperatorType::LOGICAL_SECURE_VIEW:
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+	case LogicalOperatorType::LOGICAL_TRIGGER:
+	case LogicalOperatorType::LOGICAL_PRAGMA:
+	case LogicalOperatorType::LOGICAL_TRANSACTION:
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+	case LogicalOperatorType::LOGICAL_PREPARE:
+	case LogicalOperatorType::LOGICAL_EXECUTE:
+	case LogicalOperatorType::LOGICAL_SET:
+	case LogicalOperatorType::LOGICAL_RESET:
+	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
+		break;
+	// writes
+	case LogicalOperatorType::LOGICAL_INSERT:
+		AddWrite(enforcement, op.Cast<LogicalInsert>().table, "INSERT", writes);
+		break;
+	case LogicalOperatorType::LOGICAL_UPDATE:
+		AddWrite(enforcement, op.Cast<LogicalUpdate>().table, "UPDATE", writes);
+		break;
+	case LogicalOperatorType::LOGICAL_DELETE:
+		AddWrite(enforcement, op.Cast<LogicalDelete>().table, "DELETE", writes);
+		break;
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+		AddWrite(enforcement, op.Cast<LogicalMergeInto>().table, "MERGE INTO", writes);
+		break;
+	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
+		enforcement.paths.Check(op.Cast<LogicalCopyToFile>().file_path, "COPY TO");
+		break;
+	// DDL
+	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+		AddWrite(enforcement, op.Cast<LogicalCreateIndex>().table, "CREATE INDEX", writes);
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		CheckCreateTable(enforcement, op.Cast<LogicalCreateTable>(), writes);
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
+	case LogicalOperatorType::LOGICAL_CREATE_VIEW:
+	case LogicalOperatorType::LOGICAL_CREATE_SCHEMA:
+	case LogicalOperatorType::LOGICAL_CREATE_MACRO:
+	case LogicalOperatorType::LOGICAL_CREATE_TYPE:
+		CheckCreate(enforcement, op.Cast<LogicalCreate>());
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_TRIGGER:
+		RefuseTrigger();
+	case LogicalOperatorType::LOGICAL_ALTER:
+		CheckAlter(enforcement, op.Cast<LogicalAlter>(), writes);
+		break;
+	case LogicalOperatorType::LOGICAL_DROP:
+		CheckDrop(enforcement, op.Cast<LogicalDrop>(), writes);
+		break;
+	// refused outright, for the statements that plan them
+	case LogicalOperatorType::LOGICAL_ATTACH:
+		RefuseStatement(StatementType::ATTACH_STATEMENT);
+	case LogicalOperatorType::LOGICAL_DETACH:
+		RefuseStatement(StatementType::DETACH_STATEMENT);
+	case LogicalOperatorType::LOGICAL_LOAD:
+		RefuseStatement(StatementType::LOAD_STATEMENT);
+	case LogicalOperatorType::LOGICAL_UPDATE_EXTENSIONS:
+		RefuseStatement(StatementType::UPDATE_EXTENSIONS_STATEMENT);
+	case LogicalOperatorType::LOGICAL_EXPORT:
+		RefuseStatement(StatementType::EXPORT_STATEMENT);
+	case LogicalOperatorType::LOGICAL_COPY_DATABASE:
+		RefuseStatement(StatementType::COPY_DATABASE_STATEMENT);
+	case LogicalOperatorType::LOGICAL_VACUUM:
+		RefuseStatement(StatementType::VACUUM_STATEMENT);
+	case LogicalOperatorType::LOGICAL_CONNECT:
+		RefuseStatement(StatementType::CONNECT_STATEMENT);
+	case LogicalOperatorType::LOGICAL_DISCONNECT:
+		RefuseStatement(StatementType::DISCONNECT_STATEMENT);
+	case LogicalOperatorType::LOGICAL_EXTERNAL_RESOURCE:
+		RefuseStatement(StatementType::EXTERNAL_RESOURCE_STATEMENT);
+	case LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR:
+		RefuseStatement(StatementType::EXTENSION_STATEMENT);
+	}
+}
+
+} // namespace duckdb
