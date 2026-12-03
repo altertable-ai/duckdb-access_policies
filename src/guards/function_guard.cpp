@@ -250,6 +250,10 @@ void FunctionGuard::WrapTableFunctions(DatabaseInstance &db) {
 	auto &catalog = Catalog::GetSystemCatalog(db).Cast<DuckCatalog>();
 	catalog.ScanSchemas([&](SchemaCatalogEntry &schema) {
 		schema.Scan(CatalogType::TABLE_FUNCTION_ENTRY, [&](CatalogEntry &entry) {
+			// table macros share the catalog set of table functions; their bodies are bound like any query
+			if (entry.type != CatalogType::TABLE_FUNCTION_ENTRY) {
+				return;
+			}
 			auto &functions = entry.Cast<TableFunctionCatalogEntry>().functions;
 			bool guarded = true;
 			for (auto &function : functions.functions) {
