@@ -119,7 +119,7 @@ bool AccessPolicies::CouldMatchCatalog(const string &catalog) const {
 //===--------------------------------------------------------------------===//
 static constexpr const char *JSON_TYPE_KEY = "JSON";
 
-//! Types that no column has
+//! Whether a column can have the type: the binder's pseudo types are not maskable
 static bool IsMaskableTypeId(LogicalTypeId id) {
 	switch (id) {
 	case LogicalTypeId::INVALID:

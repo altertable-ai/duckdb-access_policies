@@ -81,9 +81,9 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   `INTEGER[]` uses `LIST`. A `JSON` column uses its `JSON` key, or else its `VARCHAR` key. Other types use `default`.
 - **What a mask can use**: constants, the column's real value as `val` (`left(val, 2) || '***'`, `sha256(val)`), the two
   `access_policies_*` functions and built-in scalar functions. It can't reference other columns or tables, subqueries,
-  parameters, aggregates or window functions, `getvariable` or `current_setting`, macros or functions of other catalogs.
-  Function and type names always resolve to built-in ones, so a macro or type created by the user can't stand in for
-  one.
+  parameters, aggregates or window functions, macros or functions of other catalogs, or the functions described in
+  [Functions in policies](#functions-in-policies). Function and type names always resolve to built-in ones, so a macro
+  or type created by the user can't stand in for one.
 - **Two masks on one column** is an error that names both policies, for any query on that table.
 - **The query behaves as if the table stored the masked values**: projections, `*`, `* EXCLUDE`, `COLUMNS(...)`, the
   row as a struct (`SELECT u FROM t u`, `to_json(u)`), `WHERE`, joins, `GROUP BY`, `ORDER BY`, aggregates, window
@@ -105,16 +105,31 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   Functions (window functions included) and types resolve to built-in ones only, so a macro the user creates can't
   stand in for `access_policies_attribute` or `row_number`. Tables in its subqueries must be named with their catalog
   and schema (`lake.main.acl`), not in the `temp` or `system` catalogs, so that the search path, `USE` or a temporary
-  table can't change what they refer to. `WITH`, table functions, sampling, parameters, `getvariable` and
-  `current_setting` are refused, also in `AT (...)`.
+  table can't change what they refer to. `WITH`, table functions, sampling, parameters and the functions described in
+  [Functions in policies](#functions-in-policies) are refused, also in `AT (...)`.
 - **A filter that reads its own table** (directly or through other filters) is refused, as it would apply to itself.
+
+## Functions in policies
+
+A policy must give the same result for the same row whatever the session does, so its SQL can't call a built-in
+function whose value the session can change or that changes from one call to the next. Every overload of every function
+it calls is checked when the policies are set, and so are the functions that built-in macros call:
+
+- **Volatile functions** are refused (`random`, `uuid`, `nextval`, `current_query`, ...), except `error()`, which is
+  volatile because it raises an error, not because its value changes.
+- **Functions that depend on the session** are refused (`getvariable`, `current_setting`, `current_schema`,
+  `current_database`, ...), except the `access_policies_*` functions and the date and time functions (`now()`,
+  `current_date`, `date_part`, ...): those depend on the time of the query and on `TimeZone` and `Calendar`, which a
+  session with policies can't change.
+- `getenv` is refused: it reads the environment of the process.
 
 ## Writes and DDL
 
 A table that a mask or row filter of the session matches is read-only for that session. Refused on it: `INSERT` (also `BY NAME` and
 `ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`, every `ALTER TABLE` (renames included),
-`COMMENT ON`, `CREATE INDEX`, `DROP` (also `IF EXISTS`, and `DROP SCHEMA ... CASCADE` of its schema) and
-`CREATE OR REPLACE`. Tables no policy matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
+`COMMENT ON`, `CREATE INDEX`, `DROP` (also `IF EXISTS`, and `DROP SCHEMA ... CASCADE` of its schema),
+`CREATE OR REPLACE`, and foreign keys that reference it (`CREATE TABLE probe(x VARCHAR REFERENCES people(email))` would
+tell, value by value, what the column holds). Tables no policy matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
 works, and the copy holds masked values.
 
 Errors look like:
@@ -136,16 +151,28 @@ In a session with at least one policy (a session with `{}` is not restricted):
   `read_json*`, `read_blob`, `read_text`, `glob`, `parquet_metadata`, `parquet_schema`, `sniff_csv`, `read_duckdb`,
   replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM` are
   refused on a path under the data path of an attached DuckLake catalog, and on the file (and WAL) of any attached
-  database. Paths are normalized before the check: `file://`, relative paths (also against `file_search_path`), `./`,
-  `..`, doubled slashes, case and symbolic links. A glob is refused when it could match a closed path. A path computed
-  at run time (not a constant) is refused for `COPY`; for table functions DuckDB folds it before the bind.
+  database. So is a directory above a closed path, since directories are read and written recursively. Paths are
+  normalized before the check: `file://`, relative paths (also against `file_search_path`), `./`, `..`, doubled
+  slashes, case and symbolic links. A glob is refused when it could match a closed path. A path computed at run time
+  (not a constant) is refused for `COPY`; for table functions DuckDB folds it before the bind.
+- **Every table and pragma function is classified.** Each one is allowed, allowed once the paths it is given are
+  checked, or refused; a function the extension doesn't know (one that a later version of DuckDB or another extension
+  adds) is refused. `SELECT * FROM access_policies_function_rules()` lists the classification and the reason for each
+  refusal.
+- **Settings**: a session with policies can only change the settings known to leave the policies unchanged, and only
+  for itself (`SET SESSION`, or settings that are per session by default): `schema` and `search_path` (`USE`),
+  `enable_optimizer`, progress bar, profiling (`profiling_output` is checked like a file path), `errors_as_json` and
+  `explain_output`. `SELECT * FROM access_policies_setting_rules()` lists them. Other settings are refused: some change
+  what the SQL of policies computes (`default_collation`, `TimeZone`, `integer_division`, ...), some change where paths
+  lead (`file_search_path`, `home_directory`), and global ones change other connections. Variables (`SET VARIABLE`)
+  can be set, since policies can't read them.
 - **Statements**: `ATTACH`, `DETACH`, `INSTALL`, `LOAD`, `UPDATE EXTENSIONS`, `ALTER DATABASE`, `EXPORT DATABASE`,
   `COPY FROM DATABASE`, `VACUUM`, `ANALYZE` and `CREATE TRIGGER` (trigger bodies run with the privileges of other
   connections), and statements added by parser extensions.
 - **Core functions** that read storage directly: `pragma_storage_info` / `PRAGMA storage_info` (minimum and maximum of
   every segment), `duckdb_table_sample` and `seq_scan`.
-- **Turning optimizers off** (`enable_optimizer`, `disabled_optimizers`) changes nothing: the policies are applied when
-  the query is planned, before the optimizer runs.
+- **Turning optimizers off** (`SET SESSION enable_optimizer = false`, or `disabled_optimizers` set globally by another
+  connection) changes nothing: the policies are applied when the query is planned, before the optimizer runs.
 
 ### DuckLake functions
 
@@ -211,8 +238,8 @@ The query fails rather than returning unprotected data when:
 - a row filter doesn't bind (for example after a column it uses was dropped), reads its own table, or fails when it
   runs;
 - two masks match one column;
-- tags can't be read, or a DuckLake table or column can't be found in the metadata at the latest snapshot (for example
-  a table created in the current, uncommitted transaction, or time travel to a table or column that was dropped since);
+- tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a table
+  or column that was dropped since), or the transaction changed the schema of the DuckLake catalog;
 - a query shape can't be checked (a `COPY` path that isn't constant, a `DROP SCHEMA ... CASCADE` whose schema can't be
   found).
 
@@ -222,16 +249,19 @@ The query fails rather than returning unprotected data when:
   mask expressions. Don't put secrets in them.
 - **Only the data files and database files are closed.** Other files stay readable and writable; use
   `enable_external_access`, `allowed_directories` and `lock_configuration` on the host side for those.
-- **Masks and filters can only call built-in functions**, not macros or functions of other catalogs, and not
-  `getvariable` or `current_setting`. Use `access_policies_attribute` to make them depend on the principal.
+- **Masks and filters can only call built-in functions**, not macros or functions of other catalogs, and not those
+  that depend on the session or change from call to call. Use `access_policies_attribute` to make them depend on the
+  principal.
 - **Tables that row filters read should not be writable by the session**: a filter such as
   `id IN (SELECT user_id FROM lake.main.acl ...)` trusts `lake.main.acl`. Protect such tables with a policy of the
   session (protected tables are read-only) or keep them in a catalog the session can't write.
 - **Row filters can't use generated columns** (the scan doesn't read them), `WITH`, table functions or sampling;
   tables in their subqueries must be fully qualified.
-- **DuckLake tables created or altered in the open transaction** of a session with policies can't be read until the
-  transaction commits, since their tags can't be read yet. Time travel to a table or column that no longer exists at the
-  latest snapshot is refused.
+- **A DuckLake table is found by its name at the snapshot the transaction reads**, and its tags and names at the
+  latest snapshot: a table renamed or replaced by another connection during the transaction keeps the policies of the
+  table the transaction reads. A transaction that changes the schema of a DuckLake catalog (creates, alters or drops
+  anything in it) can't read the catalog's tables until it commits, since its changes are not in the metadata yet.
+  Time travel to a table or column that no longer exists at the latest snapshot is refused.
 - **Rows inlined by DuckLake** live in the metadata catalog, which is refused; DuckLake still reads them for queries on
   the table.
 - **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks of each kind. If loading
@@ -252,8 +282,10 @@ The `duckdb` submodule is pinned to the `altertable-v2.0-cyanoptera` branch of
 `ducklake` to a commit of [altertable-ai/ducklake](https://github.com/altertable-ai/ducklake) that builds against it.
 `extension_config.cmake` builds DuckLake (and `parquet`, `json`) with the extension, so tests can `require ducklake`.
 
-This builds `./build/release/duckdb` and `./build/release/test/unittest` with the extension linked in, and the loadable
-`./build/release/extension/access_policies/access_policies.duckdb_extension`.
+This builds the loadable `./build/release/extension/access_policies/access_policies.duckdb_extension` (and DuckLake's,
+under `./build/release/extension/ducklake/`), and `./build/release/test/unittest`, whose tests load them with
+`require`. The shell `./build/release/duckdb` doesn't have them built in: start it with `-unsigned` and `LOAD` the two
+files.
 
 ## Testing
 
