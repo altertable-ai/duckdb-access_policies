@@ -239,4 +239,4 @@ on every connection. To run one file: `./build/release/test/unittest test/sql/b_
 columns by writing to its metadata tables.
 
 Formatting and static checks: `make format-check` and `make tidy-check` (on macOS, pass the SDK to clang-tidy:
-`make tidy-check TIDY_EXTRA_ARGS="-extra-arg=-isysroot$(xcrun --show-sdk-path)"`).
+`SDKROOT=$(xcrun --show-sdk-path) make tidy-check`).

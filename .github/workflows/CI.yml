@@ -5,7 +5,7 @@
 # The reusable workflows of extension-ci-tools build DuckDB from duckdb/duckdb at a release tag, so they can't build
 # against the DuckDB fork that the `duckdb` submodule pins: this workflow builds from the submodules instead.
 #
-name: Main Extension Distribution Pipeline
+name: Build, test and check
 on:
   push:
   pull_request:
