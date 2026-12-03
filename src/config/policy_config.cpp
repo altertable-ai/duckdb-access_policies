@@ -66,28 +66,26 @@ QualifiedObjectName QualifiedObjectName::Parse(const string &text, idx_t expecte
 	return result;
 }
 
-bool QualifiedObjectName::Matches(const vector<string> &object) const {
-	if (parts.size() != object.size()) {
-		return false;
+string QualifiedObjectName::Key(const vector<string> &parts) {
+	string key;
+	for (auto &part : parts) {
+		// a separator that no identifier contains
+		key += StringUtil::Lower(part);
+		key += '\0';
 	}
-	for (idx_t i = 0; i < parts.size(); i++) {
-		if (!StringUtil::CIEquals(parts[i], object[i])) {
-			return false;
-		}
-	}
-	return true;
+	return key;
+}
+
+void Selector::AddObject(QualifiedObjectName name) {
+	object_keys.insert(QualifiedObjectName::Key(name.parts));
+	objects.push_back(std::move(name));
 }
 
 bool Selector::Matches(const vector<string> &object, optional_ptr<const vector<MetadataTag>> tags) const {
 	if (tag) {
 		return tags && tag->Matches(*tags);
 	}
-	for (auto &name : objects) {
-		if (name.Matches(object)) {
-			return true;
-		}
-	}
-	return false;
+	return object_keys.count(QualifiedObjectName::Key(object)) > 0;
 }
 
 bool Selector::CouldMatchCatalog(const string &catalog) const {
@@ -259,7 +257,7 @@ static Selector ParseSelector(const JSONObject &members, const string &objects_f
 	}
 	objects->IterateArray([&](JSONValue entry) {
 		auto text = GetNonEmptyString(entry, "a name in \"" + objects_field + "\" of policy \"" + policy_name + "\"");
-		selector.objects.push_back(QualifiedObjectName::Parse(text, parts, policy_name));
+		selector.AddObject(QualifiedObjectName::Parse(text, parts, policy_name));
 	});
 	if (selector.objects.empty()) {
 		PolicyError::InvalidSetting(

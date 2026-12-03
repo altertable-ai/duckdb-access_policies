@@ -31,15 +31,18 @@ struct QualifiedObjectName {
 
 	//! Parses a dotted name, where each part may be double-quoted
 	static QualifiedObjectName Parse(const string &text, idx_t expected_parts, const string &policy_name);
-	//! Whether this is the name of the object, given as its name parts
-	bool Matches(const vector<string> &object) const;
+	//! A key that two names have in common when they are equal, compared case-insensitively
+	static string Key(const vector<string> &parts);
 };
 
 //! The objects a policy applies to: the tables (row filters) or columns (masks) that have a tag, or a list of names
 struct Selector {
 	optional<TagSelector> tag;
 	vector<QualifiedObjectName> objects;
+	//! The keys of `objects`
+	unordered_set<string> object_keys;
 
+	void AddObject(QualifiedObjectName name);
 	//! Whether the selector matches the object, given as its name parts and its tags (nullptr for objects outside
 	//! DuckLake, which have no tags)
 	bool Matches(const vector<string> &object, optional_ptr<const vector<MetadataTag>> tags) const;
