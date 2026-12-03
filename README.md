@@ -36,8 +36,10 @@ While a connection hasn't set `access_policies`, the extension has no effect on 
 
 - **Session only.** `SET access_policies = '<json>'` (or `SET SESSION`). `SET GLOBAL access_policies` is refused.
 - **Validated at `SET` time.** Invalid JSON, unknown or missing fields, fields of the wrong type, duplicate policy names
-  and a policy with zero or several selectors (`tag`, `columns`, `tables`) are errors, and the setting stays unset. The SQL inside
-  policies is checked when a query uses it (see "Failing closed").
+  and a policy with zero or several selectors (`tag`, `columns`, `tables`) are errors, and the setting stays unset. So
+  is SQL in a policy that doesn't parse or uses what it may not use (see "What a mask can use" and "The filter is bound
+  on its own"). What depends on the table, such as its columns and their types, is checked when a query uses the
+  policy (see "Failing closed").
 - **Latched.** Once a connection has a value, every later `SET`, `SET SESSION` or `RESET` of `access_policies` fails,
   and so does `RESET ALL`. `{}` is valid: it means no policies, and it latches the setting too.
 - **Fields.** `principal` (string, optional), `attributes` (object of strings, optional), `masks` and `row_filters`
@@ -80,7 +82,8 @@ Two functions read the latched setting, so nothing in SQL can change what they r
 - **What a mask can use**: constants, the column's real value as `val` (`left(val, 2) || '***'`, `sha256(val)`), the two
   `access_policies_*` functions and built-in scalar functions. It can't reference other columns or tables, subqueries,
   parameters, aggregates or window functions, `getvariable` or `current_setting`, macros or functions of other catalogs.
-  Function names always resolve to the built-in functions, so a macro created by the user can't stand in for one.
+  Function and type names always resolve to built-in ones, so a macro or type created by the user can't stand in for
+  one.
 - **Two masks on one column** is an error that names both policies, for any query on that table.
 - **The query behaves as if the table stored the masked values**: projections, `*`, `* EXCLUDE`, `COLUMNS(...)`, the
   row as a struct (`SELECT u FROM t u`, `to_json(u)`), `WHERE`, joins, `GROUP BY`, `ORDER BY`, aggregates, window
@@ -99,10 +102,11 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   user's own expressions (`error()`, a failing `CAST`, a division by zero) can't fire on hidden rows: DuckDB's secure
   view only pushes expressions that can throw past the filters once they are fenced, so they run after them.
 - **The filter is bound on its own**: it sees the table's columns, not the columns, CTEs or parameters of the query.
-  Functions resolve to built-in functions only, so a macro the user creates can't stand in for
-  `access_policies_attribute`. Tables in its subqueries must be named with their catalog and schema
-  (`lake.main.acl`), not in the `temp` or `system` catalogs, so that the search path, `USE` or a temporary table can't
-  change what they refer to. `WITH`, table functions, parameters, `getvariable` and `current_setting` are refused.
+  Functions (window functions included) and types resolve to built-in ones only, so a macro the user creates can't
+  stand in for `access_policies_attribute` or `row_number`. Tables in its subqueries must be named with their catalog
+  and schema (`lake.main.acl`), not in the `temp` or `system` catalogs, so that the search path, `USE` or a temporary
+  table can't change what they refer to. `WITH`, table functions, sampling, parameters, `getvariable` and
+  `current_setting` are refused, also in `AT (...)`.
 - **A filter that reads its own table** (directly or through other filters) is refused, as it would apply to itself.
 
 ## Writes and DDL
@@ -204,8 +208,8 @@ EXPLAIN SELECT email FROM people WHERE id = 1;
 The query fails rather than returning unprotected data when:
 
 - a mask doesn't bind or doesn't cast (for example after the column's type changed), or matches a generated column;
-- a row filter doesn't bind (for example after a column it uses was dropped), uses what it may not use, reads its own
-  table, or fails when it runs;
+- a row filter doesn't bind (for example after a column it uses was dropped), reads its own table, or fails when it
+  runs;
 - two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata at the latest snapshot (for example
   a table created in the current, uncommitted transaction, or time travel to a table or column that was dropped since);
@@ -223,8 +227,8 @@ The query fails rather than returning unprotected data when:
 - **Tables that row filters read should not be writable by the session**: a filter such as
   `id IN (SELECT user_id FROM lake.main.acl ...)` trusts `lake.main.acl`. Protect such tables with a policy of the
   session (protected tables are read-only) or keep them in a catalog the session can't write.
-- **Row filters can't use generated columns** (the scan doesn't read them), `WITH`, or table functions; tables in their
-  subqueries must be fully qualified.
+- **Row filters can't use generated columns** (the scan doesn't read them), `WITH`, table functions or sampling;
+  tables in their subqueries must be fully qualified.
 - **DuckLake tables created or altered in the open transaction** of a session with policies can't be read until the
   transaction commits, since their tags can't be read yet. Time travel to a table or column that no longer exists at the
   latest snapshot is refused.

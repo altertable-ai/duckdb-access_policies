@@ -3,8 +3,7 @@
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "enforcement_context.hpp"
 #include "function_guard.hpp"
-#include "plan_walker.hpp"
-#include "scan_protection.hpp"
+#include "plan_protection.hpp"
 #include "session_state.hpp"
 #include "statement_guard.hpp"
 
@@ -37,22 +36,7 @@ void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &s
 		// the prepared statement is planned (and checked) on its own
 		return;
 	}
-	PlanWalker walker;
-	walker.Walk(root);
-
-	vector<WriteCheck> writes;
-	for (auto &op : walker.operators) {
-		StatementGuard::CheckOperator(*enforcement, op, writes);
-	}
-	ScanProtection protection(*enforcement, input.binder);
-	auto table_scans = protection.AddScans(walker.scans);
-
-	// the tables of all the writes and reads are resolved together, on the first Get, and the writes are refused
-	// before any read is rewritten
-	for (auto &write : writes) {
-		StatementGuard::CheckWrite(*enforcement, write);
-	}
-	protection.Protect(table_scans);
+	PlanProtection(*enforcement, input.binder).Enforce(root);
 
 	if (root->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
 		auto &explain = root->Cast<LogicalExplain>();

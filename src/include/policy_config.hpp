@@ -11,6 +11,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/optional.hpp"
 #include "ducklake_metadata.hpp"
+#include "policy_sql.hpp"
 
 namespace duckdb {
 
@@ -51,22 +52,22 @@ struct Selector {
 struct MaskPolicy {
 	string name;
 	Selector selector;
-	//! SQL expression per type id, in terms of `val`
-	unordered_map<LogicalTypeId, string> by_type;
-	//! SQL expression for JSON columns: JSON is a VARCHAR with an alias, so it has a key of its own
-	optional<string> json;
-	//! SQL expression for the types without a key
-	string default_expression = "NULL";
+	//! Expression per type id, in terms of `val`
+	unordered_map<LogicalTypeId, PolicyExpression> by_type;
+	//! Expression for JSON columns: JSON is a VARCHAR with an alias, so it has a key of its own
+	optional<PolicyExpression> json;
+	//! Expression for the types without a key
+	PolicyExpression default_expression;
 
-	//! The SQL expression of the mask for a column of this type
-	const string &ExpressionFor(const LogicalType &type) const;
+	//! The expression of the mask for a column of this type
+	const PolicyExpression &ExpressionFor(const LogicalType &type) const;
 };
 
 //! Hides the rows of the tables it selects that do not satisfy its condition
 struct RowFilterPolicy {
 	string name;
 	Selector selector;
-	string filter;
+	PolicyExpression filter;
 };
 
 //! The value of the `access_policies` setting

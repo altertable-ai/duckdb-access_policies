@@ -86,8 +86,7 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 	// `val` is bound to a table index of its own, and then replaced by the column
 	auto value_index = binder.GenerateTableIndex();
 	try {
-		auto expression = PolicySQL::Parse(context, mask.ExpressionFor(type));
-		PolicySQL::PrepareMask(*expression, mask.name);
+		auto expression = mask.ExpressionFor(type).expression->Copy();
 		auto mask_binder = Binder::CreateBinder(context);
 		vector<Identifier> names {Identifier(VALUE_NAME)};
 		vector<LogicalType> types {type};
@@ -96,9 +95,8 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 		ExpressionBinder expression_binder(*mask_binder, context);
 		result = expression_binder.Bind(expression);
 	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		throw BinderException("access_policies: cannot apply mask \"%s\" to column %s (%s): %s", mask.name, column,
-		                      type.ToString(), error.RawMessage());
+		PolicySQL::RethrowBindError(
+		    ex, StringUtil::Format("mask \"%s\" to column %s (%s)", mask.name, column, type.ToString()));
 	}
 	bool foreign_reference = false;
 	ExpressionIterator::EnumerateExpression(result, [&](unique_ptr<Expression> &child) {

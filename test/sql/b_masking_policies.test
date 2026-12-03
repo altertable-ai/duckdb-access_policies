@@ -187,21 +187,15 @@ SELECT email FROM memory.people
 ----
 <REGEX>:.*access_policies.*other_column.*
 
-statement ok con_subquery
-SET access_policies = $${"masks": [{"name": "with_subquery", "columns": ["memory.main.people.email"], "default": "(SELECT max(email) FROM memory.people)"}]}$$
-
 statement error con_subquery
-SELECT email FROM memory.people
+SET access_policies = $${"masks": [{"name": "with_subquery", "columns": ["memory.main.people.email"], "default": "(SELECT max(email) FROM memory.people)"}]}$$
 ----
-<REGEX>:.*access_policies.*with_subquery.*subquery.*
-
-statement ok con_variable
-SET access_policies = $${"masks": [{"name": "with_variable", "columns": ["memory.main.people.email"], "default": "CASE WHEN getvariable('role') = 'admin' THEN val ELSE 'hidden' END"}]}$$
+<REGEX>:.*Invalid value.*access_policies.*with_subquery.*subquery.*
 
 statement error con_variable
-SELECT email FROM memory.people
+SET access_policies = $${"masks": [{"name": "with_variable", "columns": ["memory.main.people.email"], "default": "CASE WHEN getvariable('role') = 'admin' THEN val ELSE 'hidden' END"}]}$$
 ----
-<REGEX>:.*access_policies.*with_variable.*getvariable.*
+<REGEX>:.*Invalid value.*access_policies.*with_variable.*getvariable.*
 
 statement ok con_aggregate
 SET access_policies = $${"masks": [{"name": "with_aggregate", "columns": ["memory.main.people.email"], "default": "max(val)"}]}$$
@@ -211,21 +205,15 @@ SELECT email FROM memory.people
 ----
 <REGEX>:.*access_policies.*with_aggregate.*
 
-statement ok con_invalid
-SET access_policies = $${"masks": [{"name": "invalid_sql", "columns": ["memory.main.people.email"], "default": "val +"}]}$$
-
 statement error con_invalid
-SELECT email FROM memory.people
+SET access_policies = $${"masks": [{"name": "invalid_sql", "columns": ["memory.main.people.email"], "default": "val +"}]}$$
 ----
-<REGEX>:.*access_policies.*invalid_sql.*
-
-statement ok con_user_function
-SET access_policies = $${"masks": [{"name": "user_function", "columns": ["memory.main.people.email"], "default": "memory.main.my_mask(val)"}]}$$
+<REGEX>:.*Invalid value.*access_policies.*invalid_sql.*
 
 statement error con_user_function
-SELECT email FROM memory.people
+SET access_policies = $${"masks": [{"name": "user_function", "columns": ["memory.main.people.email"], "default": "memory.main.my_mask(val)"}]}$$
 ----
-<REGEX>:.*access_policies.*user_function.*
+<REGEX>:.*Invalid value.*access_policies.*user_function.*
 
 # a macro the user creates cannot stand in for a function the mask calls
 statement ok con_shadow
