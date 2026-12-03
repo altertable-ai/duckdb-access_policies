@@ -1,0 +1,42 @@
+//===----------------------------------------------------------------------===//
+//                         access_policies
+//
+// statement_guard.hpp
+//
+// Refuses what a connection with policies may not run: statements that are refused outright (ATTACH, LOAD, ...),
+// writes and DDL on the tables that policies protect, access to the metadata catalogs of DuckLake catalogs, and COPY
+// to or from closed paths.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb.hpp"
+
+namespace duckdb {
+
+struct EnforcementContext;
+struct ResolvedTable;
+class TableCatalogEntry;
+
+//! A write or DDL on a table, refused when a policy protects the table
+struct WriteCheck {
+	//! The handle of the table in the resolver
+	idx_t table;
+	string what;
+};
+
+class StatementGuard {
+public:
+	//! Before binding: refuses the statements that are refused outright, and checks the table and the file of COPY
+	//! (COPY FROM reads the file while it binds)
+	static void CheckStatement(EnforcementContext &enforcement, SQLStatement &statement);
+	//! After binding: checks an operator of the plan. Writes and DDL on tables are added to `writes`, to be checked
+	//! with CheckWrite once the tables are resolved
+	static void CheckOperator(EnforcementContext &enforcement, LogicalOperator &op, vector<WriteCheck> &writes);
+	//! Refuses a write or DDL on a table that a policy protects
+	static void CheckWrite(EnforcementContext &enforcement, const WriteCheck &write);
+	//! Refuses any use of a table of the metadata catalog of a DuckLake catalog
+	static void CheckNotMetadata(ClientContext &context, TableCatalogEntry &table, const string &what);
+};
+
+} // namespace duckdb

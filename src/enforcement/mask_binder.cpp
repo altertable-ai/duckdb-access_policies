@@ -1,63 +1,22 @@
-#include "policy_functions.hpp"
+#include "mask_binder.hpp"
 
-#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/function/scalar_function.hpp"
+#include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "session_state.hpp"
+#include "duckdb/planner/expression_binder.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "policy_sql.hpp"
 
 namespace duckdb {
 
-//! The latched policies of the connection running the expression - never anything SQL can set
-static shared_ptr<const AccessPolicies> LatchedPolicies(ExpressionState &state) {
-	auto policies_state = AccessPoliciesState::Get(state.GetContext());
-	if (!policies_state) {
-		return nullptr;
-	}
-	return policies_state->GetPolicies();
-}
-
-static void PrincipalFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto policies = LatchedPolicies(state);
-	if (!policies || !policies->has_principal) {
-		result.SetValue(0, Value(LogicalType::VARCHAR));
-	} else {
-		result.SetValue(0, Value(policies->principal));
-	}
-	result.SetVectorType(VectorType::CONSTANT_VECTOR);
-}
-
-static void AttributeFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto policies = LatchedPolicies(state);
-	UnaryExecutor::Execute<string_t, string_t>(args.data[0], result, args.size(),
-	                                           [&](string_t name) -> optional<string_t> {
-		                                           if (policies) {
-			                                           auto entry = policies->attributes.find(name.GetString());
-			                                           if (entry != policies->attributes.end()) {
-				                                           return StringVector::AddString(result, entry->second);
-			                                           }
-		                                           }
-		                                           return optional<string_t>();
-	                                           });
-}
-
-void RegisterPolicyFunctions(ExtensionLoader &loader) {
-	// The value is fixed for the connection once the setting is latched, but it is read at execution: a statement
-	// may be planned before the host sets it
-	ScalarFunction principal("access_policies_principal", {}, LogicalType::VARCHAR, PrincipalFunction);
-	principal.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
-	loader.RegisterFunction(principal);
-
-	ScalarFunction attribute("access_policies_attribute", {LogicalType::VARCHAR}, LogicalType::VARCHAR,
-	                         AttributeFunction);
-	attribute.SetStability(FunctionStability::CONSISTENT_WITHIN_QUERY);
-	loader.RegisterFunction(attribute);
-}
+static constexpr const char *VALUE_NAME = "val";
 
 //===--------------------------------------------------------------------===//
-// Mask cast
+// Casting the result to the column's type
 //===--------------------------------------------------------------------===//
 struct MaskCastData : public FunctionData {
 	MaskCastData(const LogicalType &target_p, string policy_p, string column_p)
@@ -92,8 +51,9 @@ static void MaskCastFunction(DataChunk &args, ExpressionState &state, Vector &re
 	}
 }
 
-unique_ptr<Expression> CastMaskResult(ClientContext &context, unique_ptr<Expression> mask, const LogicalType &target,
-                                      const string &policy, const string &column) {
+//! Wraps the mask in access_policies_mask(), which casts it to the column's type
+static unique_ptr<Expression> CastMaskResult(ClientContext &context, unique_ptr<Expression> mask,
+                                             const LogicalType &target, const string &policy, const string &column) {
 	auto source = mask->GetReturnType();
 	if (source.id() == LogicalTypeId::SQLNULL) {
 		mask = BoundCastExpression::AddCastToType(context, std::move(mask), target);
@@ -114,6 +74,48 @@ unique_ptr<Expression> CastMaskResult(ClientContext &context, unique_ptr<Express
 	children.push_back(std::move(mask));
 	return make_uniq<BoundFunctionExpression>(BoundScalarFunction(function), std::move(children),
 	                                          make_uniq<MaskCastData>(target, policy, column));
+}
+
+//===--------------------------------------------------------------------===//
+// Binding
+//===--------------------------------------------------------------------===//
+unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const MaskPolicy &mask,
+                                const BoundColumnRefExpression &value, const string &column) {
+	auto &type = value.GetReturnType();
+	unique_ptr<Expression> result;
+	// `val` is bound to a table index of its own, and then replaced by the column
+	auto value_index = binder.GenerateTableIndex();
+	try {
+		auto expression = PolicySQL::Parse(context, mask.ExpressionFor(type));
+		PolicySQL::PrepareMask(*expression, mask.name);
+		auto mask_binder = Binder::CreateBinder(context);
+		vector<Identifier> names {Identifier(VALUE_NAME)};
+		vector<LogicalType> types {type};
+		mask_binder->bind_context.AddGenericBinding(value_index, Identifier("access_policies_mask_input"), names,
+		                                            types);
+		ExpressionBinder expression_binder(*mask_binder, context);
+		result = expression_binder.Bind(expression);
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		throw BinderException("access_policies: cannot apply mask \"%s\" to column %s (%s): %s", mask.name, column,
+		                      type.ToString(), error.RawMessage());
+	}
+	bool foreign_reference = false;
+	ExpressionIterator::EnumerateExpression(result, [&](unique_ptr<Expression> &child) {
+		if (child->GetExpressionClass() != ExpressionClass::BOUND_COLUMN_REF) {
+			return;
+		}
+		auto &column_ref = child->Cast<BoundColumnRefExpression>();
+		if (column_ref.Binding().table_index != value_index || column_ref.Depth() != 0) {
+			foreign_reference = true;
+			return;
+		}
+		child = value.Copy();
+	});
+	if (foreign_reference) {
+		throw BinderException("access_policies: mask \"%s\" can only refer to %s", mask.name, VALUE_NAME);
+	}
+	return CastMaskResult(context, std::move(result), type, mask.name, column);
 }
 
 } // namespace duckdb

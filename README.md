@@ -230,8 +230,8 @@ The query fails rather than returning unprotected data when:
   latest snapshot is refused.
 - **Rows inlined by DuckLake** live in the metadata catalog, which is refused; DuckLake still reads them for queries on
   the table.
-- **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks; loading more fails with an
-  error.
+- **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks of each kind. If loading
+  an extension registers more, connections with policies refuse every statement.
 - **Prepared statements** are bound again on every `EXECUTE` while policies are set, so that tag changes apply.
 - Views and view columns have no tags of their own: a view is protected through the tables it reads.
 
@@ -275,4 +275,4 @@ on every connection. To run one file: `./build/release/test/unittest test/sql/b_
 columns by writing to its metadata tables.
 
 Formatting and static checks: `make format-check` and `make tidy-check` (on macOS, pass the SDK to clang-tidy:
-`make tidy-check TIDY_EXTRA_ARGS="-extra-arg=-isysroot$(xcrun --show-sdk-path)"`).
+`SDKROOT=$(xcrun --show-sdk-path) make tidy-check`).

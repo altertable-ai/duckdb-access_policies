@@ -14,37 +14,44 @@
 
 namespace duckdb {
 
-static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
+struct EnforcementContext;
 
 //! Holds the value of the `access_policies` setting of a connection. It is the source of truth for enforcement: the
 //! setting itself is only how the host hands the value over, and the value can be set once.
 class AccessPoliciesState : public ClientContextState {
 public:
-	//! The state of the connection, or nullptr when the extension has not registered one on it yet
-	static optional_ptr<AccessPoliciesState> Get(ClientContext &context);
-	//! Registers the state on the connection (idempotent)
-	static void Register(ClientContext &context);
+	AccessPoliciesState();
+	~AccessPoliciesState() override;
 
-	//! Whether the setting has a value - it cannot change once it does
-	bool IsLatched() const;
-	//! The latched policies, or nullptr when the setting has no value
-	shared_ptr<const AccessPolicies> GetPolicies() const;
-	//! The latched policies, if there is at least one policy
-	shared_ptr<const AccessPolicies> GetActivePolicies() const;
-	//! Latches the value. Throws when it already has one
-	void Latch(shared_ptr<const AccessPolicies> policies);
+	//! The state of the connection, created if it has none yet
+	static AccessPoliciesState &GetOrCreate(ClientContext &context);
+	//! The latched policies of the connection, or nullptr when the setting has no value
+	static shared_ptr<const AccessPolicies> LatchedPolicies(ClientContext &context);
+	//! The enforcement context of the statement being planned, or nullptr when the connection has no policies
+	static optional_ptr<EnforcementContext> Enforcement(ClientContext &context);
 
-	//! A prepared statement is planned again on every execution while policies are active: tags may have changed
-	//! since, and it may have been prepared before the setting was set
+	//! Latches the value of the setting (NULL for RESET). Throws when it already has one
+	void Latch(const Value &value);
+
+	//! The enforcement context lives for one statement
+	void StatementBegin(ClientContext &context) override;
+	void QueryEnd() override;
 	bool CanRequestRebind() override {
 		return false;
 	}
+	//! A prepared statement is planned again on every execution while policies are active: tags may have changed
+	//! since, and it may have been prepared before the setting was set
 	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
 	                                          RebindQueryInfo current_rebind) override;
 
 private:
+	static optional_ptr<AccessPoliciesState> Get(ClientContext &context);
+	shared_ptr<const AccessPolicies> GetPolicies() const;
+
 	mutable mutex lock;
 	shared_ptr<const AccessPolicies> policies;
+	//! Only used by the thread that plans the connection's queries
+	unique_ptr<EnforcementContext> enforcement;
 };
 
 //! The callback of the `access_policies` setting, for SET and RESET in every scope
