@@ -12,10 +12,16 @@ USE_MERGED_VCPKG_MANIFEST:=1
 # Include the Makefile from extension-ci-tools
 include extension-ci-tools/makefiles/duckdb_extension.Makefile
 
-# The tidy build configures DuckLake too, which needs the merged vcpkg manifest (for `roaring`).
+# The tidy build configures DuckLake too, which needs the merged vcpkg manifest (for `roaring`). The manifest is made
+# by a make of its own: a target-specific variable is inherited by prerequisites, and the step that makes the manifest
+# must not look for it.
 # On macOS, give clang-tidy the SDK: SDKROOT=$(xcrun --show-sdk-path) make tidy-check
-tidy-check: $(EXTENSION_CONFIG_STEP)
+tidy-check: tidy-manifest
 tidy-check: BUILD_FLAGS += $(VCPKG_MANIFEST_FLAGS)
+
+.PHONY: tidy-manifest
+tidy-manifest:
+	$(MAKE) $(EXTENSION_CONFIG_STEP)
 
 # `make test` runs the whole suite twice: as is, then with the optimizer turned off on every connection
 OPTIMIZER_OFF_CONFIG := $(PROJ_DIR)test/configs/optimizer_off.json
