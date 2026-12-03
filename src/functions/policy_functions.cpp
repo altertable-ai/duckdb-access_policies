@@ -9,11 +9,14 @@ namespace duckdb {
 static void PrincipalFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 	// the latched policies of the connection running the expression - never anything SQL can set
 	auto policies = AccessPoliciesState::LatchedPolicies(state.GetContext());
-	if (!policies || !policies->principal) {
-		result.SetValue(0, Value(LogicalType::VARCHAR));
-	} else {
-		result.SetValue(0, Value(*policies->principal));
+	Value principal(LogicalType::VARCHAR);
+	if (policies) {
+		auto &name = policies->principal;
+		if (name) {
+			principal = Value(*name);
+		}
 	}
+	result.SetValue(0, principal);
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
 }
 
