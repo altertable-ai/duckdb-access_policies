@@ -1,5 +1,9 @@
 #
-# This workflow calls the main distribution pipeline from DuckDB to build, test and (optionally) release the extension
+# Builds the extension against the pinned submodules (DuckDB, DuckLake, extension-ci-tools), runs the tests with the
+# optimizer on and off, and runs the format and tidy checks.
+#
+# The reusable workflows of extension-ci-tools build DuckDB from duckdb/duckdb at a release tag, so they can't build
+# against the DuckDB fork that the `duckdb` submodule pins: this workflow builds from the submodules instead.
 #
 name: Main Extension Distribution Pipeline
 on:
@@ -11,20 +15,96 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.head_ref || '' }}-${{ github.base_ref || '' }}-${{ github.ref != 'refs/heads/main' && github.sha || '' }}
   cancel-in-progress: true
 
-jobs:
-  duckdb-stable-build:
-    name: Build extension binaries
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_distribution.yml@v2.0-cyanoptera
-    with:
-      duckdb_version: v2.0.1
-      ci_tools_version: v2.0-cyanoptera
-      extension_name: waddle
+env:
+  # vcpkg release used by extension-ci-tools for this version of DuckDB
+  VCPKG_COMMIT: cd61e1e26a038e82d6550a3ebbe0fbbfe7da78e3
+  VCPKG_TOOLCHAIN_PATH: ${{ github.workspace }}/vcpkg/scripts/buildsystems/vcpkg.cmake
+  GEN: ninja
 
-  code-quality-check:
-    name: Code Quality Check
-    uses: duckdb/extension-ci-tools/.github/workflows/_extension_code_quality.yml@v2.0-cyanoptera
-    with:
-      duckdb_version: v2.0.1
-      ci_tools_version: v2.0-cyanoptera
-      extension_name: waddle
-      format_checks: 'format;tidy'
+jobs:
+  build-and-test:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          submodules: 'recursive'
+
+      - name: Install (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -y -qq && sudo apt-get install -y -qq ninja-build ccache
+
+      - name: Install (macOS)
+        if: runner.os == 'macOS'
+        run: brew install ninja ccache
+
+      - name: Setup ccache
+        uses: hendrikmuhs/ccache-action@d62db5f07c26379fc4b4e0916f098a92573c3b03 # v1.2.23
+        with:
+          key: ${{ github.job }}-${{ matrix.os }}
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT }}
+          vcpkgDirectory: ${{ github.workspace }}/vcpkg
+
+      - name: Build
+        run: make
+
+      - name: Test (optimizer on and off)
+        run: make test
+
+      - name: Upload the loadable extension
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: access_policies-${{ matrix.os }}
+          path: build/release/extension/access_policies/access_policies.duckdb_extension
+          if-no-files-found: error
+
+  format-check:
+    name: Format check
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          submodules: 'recursive'
+
+      - name: Format check
+        run: make format-check
+
+  tidy-check:
+    name: Tidy check
+    runs-on: ubuntu-24.04
+    env:
+      CC: gcc
+      CXX: g++
+      TIDY_THREADS: 4
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          fetch-depth: 0
+          submodules: 'recursive'
+
+      - name: Install
+        run: sudo apt-get update -y -qq && sudo apt-get install -y -qq ninja-build clang-tidy
+
+      - name: Setup vcpkg
+        uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11.6
+        with:
+          vcpkgGitCommitId: ${{ env.VCPKG_COMMIT }}
+          vcpkgDirectory: ${{ github.workspace }}/vcpkg
+
+      - name: Tidy check
+        run: make tidy-check
