@@ -141,7 +141,7 @@ static bool IsMaskableTypeId(LogicalTypeId id) {
 	}
 }
 
-const string &MaskPolicy::ExpressionFor(const LogicalType &type) const {
+const PolicyExpression &MaskPolicy::ExpressionFor(const LogicalType &type) const {
 	if (json && type.IsJSONType()) {
 		return *json;
 	}
@@ -293,7 +293,8 @@ static MaskPolicy ParseMask(const JSONValue &value, idx_t index) {
 		auto types_what = StringUtil::Format("\"by_type\" of mask \"%s\"", mask.name);
 		RequireObject(*by_type, types_what);
 		by_type->IterateObject([&](const string &key, JSONValue expression_value) {
-			auto expression = GetNonEmptyString(expression_value, "the expression for " + key + " in " + types_what);
+			auto expression = PolicySQL::PrepareMask(
+			    GetNonEmptyString(expression_value, "the expression for " + key + " in " + types_what), mask.name);
 			bool added;
 			string type_name;
 			if (StringUtil::CIEquals(key, JSON_TYPE_KEY)) {
@@ -311,9 +312,10 @@ static MaskPolicy ParseMask(const JSONValue &value, idx_t index) {
 		});
 	}
 	auto default_expression = members.Get("default");
-	if (default_expression) {
-		mask.default_expression = GetNonEmptyString(*default_expression, "\"default\" of mask \"" + mask.name + "\"");
-	}
+	auto default_sql = default_expression
+	                       ? GetNonEmptyString(*default_expression, "\"default\" of mask \"" + mask.name + "\"")
+	                       : string("NULL");
+	mask.default_expression = PolicySQL::PrepareMask(default_sql, mask.name);
 	return mask;
 }
 
@@ -323,7 +325,8 @@ static RowFilterPolicy ParseRowFilter(const JSONValue &value, idx_t index) {
 	RowFilterPolicy filter;
 	filter.name = GetNonEmptyString(members.Require("name"), "the name of " + what);
 	filter.selector = ParseSelector(members, "tables", 3, filter.name);
-	filter.filter = GetNonEmptyString(members.Require("filter"), "\"filter\" of row filter \"" + filter.name + "\"");
+	filter.filter = PolicySQL::PrepareFilter(
+	    GetNonEmptyString(members.Require("filter"), "\"filter\" of row filter \"" + filter.name + "\""), filter.name);
 	return filter;
 }
 

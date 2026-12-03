@@ -4,54 +4,16 @@
 #include "duckdb/common/vector_operations/vector_operations.hpp"
 #include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/function/scalar_function.hpp"
-#include "duckdb/parser/expression/function_expression.hpp"
-#include "duckdb/parser/parsed_expression_iterator.hpp"
-#include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "policy_sql.hpp"
 
 namespace duckdb {
 
 static constexpr const char *VALUE_NAME = "val";
-
-//! Refuses what a mask may not contain, and resolves its functions in the system catalog only, so that a macro the
-//! user creates cannot stand in for a function the mask calls
-static void PrepareMaskExpression(ParsedExpression &expr, const string &policy) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::SUBQUERY:
-		throw BinderException("access_policies: mask \"%s\" cannot contain a subquery", policy);
-	case ExpressionClass::PARAMETER:
-		throw BinderException("access_policies: mask \"%s\" cannot contain a parameter", policy);
-	case ExpressionClass::FUNCTION: {
-		auto &function = expr.Cast<FunctionExpression>();
-		auto &name = function.GetQualifiedName();
-		auto function_name = StringUtil::Lower(name.Name().GetIdentifierName());
-		if (function_name == "getvariable" || function_name == "current_setting") {
-			throw BinderException("access_policies: mask \"%s\" cannot call %s: its value can be changed by the "
-			                      "user of the connection",
-			                      policy, function_name);
-		}
-		auto catalog = name.Catalog().GetIdentifierName();
-		auto schema = name.Schema().GetIdentifierName();
-		auto built_in_schema = schema.empty() || StringUtil::CIEquals(schema, DEFAULT_SCHEMA) ||
-		                       StringUtil::CIEquals(schema, "pg_catalog");
-		if (catalog.empty() ? !built_in_schema : !StringUtil::CIEquals(catalog, SYSTEM_CATALOG)) {
-			throw BinderException("access_policies: mask \"%s\" can only call built-in functions, not %s", policy,
-			                      name.ToString());
-		}
-		function.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(schema.empty() ? DEFAULT_SCHEMA : schema),
-		                          name.Name());
-		break;
-	}
-	default:
-		break;
-	}
-	ParsedExpressionIterator::EnumerateChildren(expr,
-	                                            [&](ParsedExpression &child) { PrepareMaskExpression(child, policy); });
-}
 
 //===--------------------------------------------------------------------===//
 // Casting the result to the column's type
@@ -124,23 +86,17 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 	// `val` is bound to a table index of its own, and then replaced by the column
 	auto value_index = binder.GenerateTableIndex();
 	try {
-		Parser parser(context);
-		auto expressions = parser.ParseExpressionList(mask.ExpressionFor(type));
-		if (expressions.size() != 1) {
-			throw ParserException("expected a single expression");
-		}
-		PrepareMaskExpression(*expressions[0], mask.name);
+		auto expression = mask.ExpressionFor(type).expression->Copy();
 		auto mask_binder = Binder::CreateBinder(context);
 		vector<Identifier> names {Identifier(VALUE_NAME)};
 		vector<LogicalType> types {type};
 		mask_binder->bind_context.AddGenericBinding(value_index, Identifier("access_policies_mask_input"), names,
 		                                            types);
 		ExpressionBinder expression_binder(*mask_binder, context);
-		result = expression_binder.Bind(expressions[0]);
+		result = expression_binder.Bind(expression);
 	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		throw BinderException("access_policies: cannot apply mask \"%s\" to column %s (%s): %s", mask.name, column,
-		                      type.ToString(), error.RawMessage());
+		PolicySQL::RethrowBindError(
+		    ex, StringUtil::Format("mask \"%s\" to column %s (%s)", mask.name, column, type.ToString()));
 	}
 	bool foreign_reference = false;
 	ExpressionIterator::EnumerateExpression(result, [&](unique_ptr<Expression> &child) {

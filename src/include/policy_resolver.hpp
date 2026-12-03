@@ -4,8 +4,9 @@
 // policy_resolver.hpp
 //
 // Finds the policies that apply to a table and to each of its columns. Names in policies refer to the latest
-// snapshot of DuckLake catalogs, and tags are read from their metadata, once per catalog for all the tables a query
-// uses.
+// snapshot of DuckLake catalogs, and tags are read from their metadata in one query per catalog for all the tables
+// added since the last read: once for the tables of a statement, and once per level of the row filters that read
+// other tables.
 //===----------------------------------------------------------------------===//
 
 #pragma once

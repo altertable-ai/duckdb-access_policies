@@ -17,12 +17,13 @@ include_directories(src/include)
 
 set(EXTENSION_SOURCES
     src/config/policy_config.cpp
+    src/config/policy_sql.cpp
     src/config/session_state.cpp
     src/ducklake/ducklake_metadata.cpp
     src/enforcement/mask_binder.cpp
+    src/enforcement/plan_protection.cpp
     src/enforcement/policy_enforcement.cpp
     src/enforcement/policy_resolver.cpp
-    src/enforcement/scan_protection.cpp
     src/extension/access_policies_extension.cpp
     src/functions/policy_functions.cpp
     src/guards/function_guard.cpp

@@ -1,11 +1,11 @@
 # access_policies
 
-A DuckDB extension that enforces column masks on the connections of a host that runs untrusted SQL, one connection per
+A DuckDB extension that enforces column masks and row filters on the connections of a host that runs untrusted SQL, one connection per
 principal. The host decides which policies apply to the principal and sets them on the connection; the extension
 enforces them. It knows nothing about users, roles or where policies come from.
 
-Policies select columns through tags stored in the metadata of [DuckLake](https://github.com/altertable-ai/ducklake)
-catalogs, or by name in any catalog:
+Policies select columns and tables through tags stored in the metadata of
+[DuckLake](https://github.com/altertable-ai/ducklake) catalogs, or by name in any catalog:
 
 ```sql
 LOAD access_policies;
@@ -17,11 +17,17 @@ SET access_policies = $${
     {"name": "pii", "tag": {"name": "pii", "value": "true"},
      "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}, "default": "NULL"},
     {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}
+  ],
+  "row_filters": [
+    {"name": "own_country", "tag": {"name": "scope", "value": "country"},
+     "filter": "country = access_policies_attribute('country')"},
+    {"name": "growth_orders", "tables": ["lake.sales.orders"], "filter": "team = access_policies_attribute('team')"}
   ]
 }$$;
 
-SELECT id, email, age FROM lake.users;
--- 1  PII_MASKED  NULL
+SELECT id, email, age, country FROM lake.users;
+-- 1  PII_MASKED  NULL  FR
+-- 3  PII_MASKED  NULL  FR
 ```
 
 While a connection hasn't set `access_policies`, the extension has no effect on it.
@@ -30,28 +36,31 @@ While a connection hasn't set `access_policies`, the extension has no effect on 
 
 - **Session only.** `SET access_policies = '<json>'` (or `SET SESSION`). `SET GLOBAL access_policies` is refused.
 - **Validated at `SET` time.** Invalid JSON, unknown or missing fields, fields of the wrong type, duplicate policy names
-  and a policy with zero or several selectors (`tag`, `columns`) are errors, and the setting stays unset. The SQL inside
-  policies is checked when a query uses it (see "Failing closed").
+  and a policy with zero or several selectors (`tag`, `columns`, `tables`) are errors, and the setting stays unset. So
+  is SQL in a policy that doesn't parse or uses what it may not use (see "What a mask can use" and "The filter is bound
+  on its own"). What depends on the table, such as its columns and their types, is checked when a query uses the
+  policy (see "Failing closed").
 - **Latched.** Once a connection has a value, every later `SET`, `SET SESSION` or `RESET` of `access_policies` fails,
   and so does `RESET ALL`. `{}` is valid: it means no policies, and it latches the setting too.
-- **Fields.** `principal` (string, optional), `attributes` (object of strings, optional), `masks` (list, optional).
+- **Fields.** `principal` (string, optional), `attributes` (object of strings, optional), `masks` and `row_filters`
+  (lists, optional).
   A mask has a `name`, one selector, and optional `by_type` (object of SQL expressions keyed by type id) and `default`
   (SQL expression, `NULL` when missing). A `tag` selector is `{"name": n}` or `{"name": n, "value": v}`; a `columns`
-  selector is a list of `catalog.schema.table.column` names, quoted like SQL identifiers when needed.
-- **Row filters** (`row_filters`, with a `tag` or `tables` selector and a `filter`) are validated, but not applied
-  yet: a table that a row filter matches can't be read or written in the session, so that it fails closed.
+  selector is a list of `catalog.schema.table.column` names, quoted like SQL identifiers when needed. A row filter has
+  a `name`, a `tag` selector or a `tables` selector (a list of `catalog.schema.table` names), and a `filter` (SQL
+  condition).
 
 Two functions read the latched setting, so nothing in SQL can change what they return (`SET VARIABLE` has no effect):
 
 - `access_policies_principal()` returns the `principal` field, or `NULL`.
 - `access_policies_attribute(name)` returns that attribute, or `NULL`.
 
-## Which columns a mask matches
+## Which columns and tables a policy matches
 
-- **Tag selector**: a column whose DuckLake tag `name` has exactly the value `value` (any value without `value`). Names
-  and values are compared exactly. A tag on a table never masks its columns. A tag on a field of a `STRUCT` column masks
-  the whole column.
-- **Columns selector**: columns by name, in any catalog. Names are matched like DuckDB names (case-insensitively) against
+- **Tag selector**: a mask matches a column, and a row filter a table, whose DuckLake tag `name` has exactly the value
+  `value` (any value without `value`). Names and values are compared exactly. A tag on a table never masks its columns.
+  A tag on a field of a `STRUCT` column masks the whole column.
+- **Columns and tables selectors**: columns or tables by name, in any catalog. Names are matched like DuckDB names (case-insensitively) against
   the table the query resolved, so `USE`, the search path, aliases, quoting and case don't matter.
 - **Tags come from DuckLake's metadata tables**, `ducklake_tag` and `ducklake_column_tag` in
   `__ducklake_metadata_<catalog>`, read for the catalog's latest snapshot on every query (one metadata query per DuckLake
@@ -61,7 +70,7 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   of the latest snapshot, so going back to before a column was tagged doesn't show it in clear.
 - **Changes from other connections apply to the next query**, including `EXECUTE` of a statement prepared before the
   change: while policies are set, prepared statements are bound again every time they run.
-- Catalogs that aren't DuckLake have no tags: only the `columns` selector works there.
+- Catalogs that aren't DuckLake have no tags: only the `columns` and `tables` selectors work there.
 
 ## Masks
 
@@ -73,19 +82,39 @@ Two functions read the latched setting, so nothing in SQL can change what they r
 - **What a mask can use**: constants, the column's real value as `val` (`left(val, 2) || '***'`, `sha256(val)`), the two
   `access_policies_*` functions and built-in scalar functions. It can't reference other columns or tables, subqueries,
   parameters, aggregates or window functions, `getvariable` or `current_setting`, macros or functions of other catalogs.
-  Function names always resolve to the built-in functions, so a macro created by the user can't stand in for one.
+  Function and type names always resolve to built-in ones, so a macro or type created by the user can't stand in for
+  one.
 - **Two masks on one column** is an error that names both policies, for any query on that table.
 - **The query behaves as if the table stored the masked values**: projections, `*`, `* EXCLUDE`, `COLUMNS(...)`, the
   row as a struct (`SELECT u FROM t u`, `to_json(u)`), `WHERE`, joins, `GROUP BY`, `ORDER BY`, aggregates, window
   functions, subqueries, CTEs, views (whoever created them), `query()` and `query_table()`, `CREATE TABLE AS`,
   `INSERT ... SELECT`, `COPY ... TO`, `SUMMARIZE` and `stats()`. Nested types and `JSON` are masked as a whole.
 
+## Row filters
+
+- **A filter is a SQL condition over the table's real values** (not the masked ones), which can call the
+  `access_policies_*` functions and built-in functions, name the table's columns with or without the table's name, and
+  use subqueries (also correlated) over other tables. Those tables get their own policies inside the subquery.
+- **Several filters on one table are combined with `AND`.**
+- **Filter first, then mask**: the filters decide which rows exist, the masks apply to what is returned.
+- **Hidden rows never affect results**: counts, aggregates, `GROUP BY`, window functions, joins, `EXISTS`, `IN`,
+  views, CTEs, copies, `SUMMARIZE` and `stats()` only see the rows the filters let through. Errors raised by the
+  user's own expressions (`error()`, a failing `CAST`, a division by zero) can't fire on hidden rows: DuckDB's secure
+  view only pushes expressions that can throw past the filters once they are fenced, so they run after them.
+- **The filter is bound on its own**: it sees the table's columns, not the columns, CTEs or parameters of the query.
+  Functions (window functions included) and types resolve to built-in ones only, so a macro the user creates can't
+  stand in for `access_policies_attribute` or `row_number`. Tables in its subqueries must be named with their catalog
+  and schema (`lake.main.acl`), not in the `temp` or `system` catalogs, so that the search path, `USE` or a temporary
+  table can't change what they refer to. `WITH`, table functions, sampling, parameters, `getvariable` and
+  `current_setting` are refused, also in `AT (...)`.
+- **A filter that reads its own table** (directly or through other filters) is refused, as it would apply to itself.
+
 ## Writes and DDL
 
-A table that a mask of the session matches is read-only for that session. Refused on it: `INSERT` (also `BY NAME` and
+A table that a mask or row filter of the session matches is read-only for that session. Refused on it: `INSERT` (also `BY NAME` and
 `ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`, every `ALTER TABLE` (renames included),
 `COMMENT ON`, `CREATE INDEX`, `DROP` (also `IF EXISTS`, and `DROP SCHEMA ... CASCADE` of its schema) and
-`CREATE OR REPLACE`. Tables no mask matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
+`CREATE OR REPLACE`. Tables no policy matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
 works, and the copy holds masked values.
 
 Errors look like:
@@ -148,34 +177,39 @@ check after binding catches any table function scan the wrapping missed.
 
 ## EXPLAIN
 
-A protected table shows up as a secure-view boundary named after the table and the masks applied, with the filters
-pushed into it. It shows neither the plan inside the boundary nor the mask expressions:
+A protected table shows up as a secure-view boundary named after the table, its row filters and the masks applied,
+with the filters of the query pushed into it. It shows neither the plan inside the boundary nor the SQL of the
+policies:
 
 ```
 EXPLAIN SELECT email FROM people WHERE id = 1;
-╭─ Secure View ─────────────────────────────────────────────────────╮
-│ View:                                                             │
-│ access_policies: ex.main.people (masks: "people_emails" on email) │
-│ Filters: id = 1                                                   │
-│ ~1 row                                                            │
-╰───────────────────────────────────────────────────────────────────╯
+╭─ Secure View ─────────────────────────────────────────────────────────────────────────────────╮
+│ View:                                                                                         │
+│ access_policies: ex.main.people (row filters: "own_country"; masks: "people_emails" on email) │
+│ Filters: id = 1                                                                               │
+│ ~1 row                                                                                        │
+╰───────────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
 ## Performance
 
-- **No overhead when nothing matches.** A session without policies, a table no mask matches, and a query that reads
-  no masked column of a protected table get the same plan as without the extension.
+- **No overhead when nothing matches.** A session without policies, a table no policy matches, and a query that reads
+  no masked column of a table that only masks protect get the same plan as without the extension.
 - **Pushdown still works.** The boundary is DuckDB's secure view: filters of the query that can't throw are pushed
   through it to the scan (`WHERE id = 1` still uses the scan's filters and zone maps); filters that could throw stay
   above it, so they never see rows or values they shouldn't. Since EXPLAIN hides what is inside the boundary, the pushed
   filters show on the boundary.
-- Statistics of masked columns don't reach the optimizer, so they can't leak through `stats()` or through plans.
+- Statistics of protected tables don't cross the boundary, so they can't leak through `stats()` or through plans.
+- A filtered table's scan is given every column, so that filters can use any of them; the optimizer removes the ones
+  that neither the filters nor the query use (with the optimizer off, every column is read).
 
 ## Failing closed
 
 The query fails rather than returning unprotected data when:
 
 - a mask doesn't bind or doesn't cast (for example after the column's type changed), or matches a generated column;
+- a row filter doesn't bind (for example after a column it uses was dropped), reads its own table, or fails when it
+  runs;
 - two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata at the latest snapshot (for example
   a table created in the current, uncommitted transaction, or time travel to a table or column that was dropped since);
@@ -188,8 +222,13 @@ The query fails rather than returning unprotected data when:
   mask expressions. Don't put secrets in them.
 - **Only the data files and database files are closed.** Other files stay readable and writable; use
   `enable_external_access`, `allowed_directories` and `lock_configuration` on the host side for those.
-- **Masks can only call built-in functions**, not macros or functions of other catalogs, and not `getvariable` or
-  `current_setting`. Use `access_policies_attribute` to make a mask depend on the principal.
+- **Masks and filters can only call built-in functions**, not macros or functions of other catalogs, and not
+  `getvariable` or `current_setting`. Use `access_policies_attribute` to make them depend on the principal.
+- **Tables that row filters read should not be writable by the session**: a filter such as
+  `id IN (SELECT user_id FROM lake.main.acl ...)` trusts `lake.main.acl`. Protect such tables with a policy of the
+  session (protected tables are read-only) or keep them in a catalog the session can't write.
+- **Row filters can't use generated columns** (the scan doesn't read them), `WITH`, table functions or sampling;
+  tables in their subqueries must be fully qualified.
 - **DuckLake tables created or altered in the open transaction** of a session with policies can't be read until the
   transaction commits, since their tags can't be read yet. Time travel to a table or column that no longer exists at the
   latest snapshot is refused.
@@ -230,10 +269,11 @@ on every connection. To run one file: `./build/release/test/unittest test/sql/b_
 |---|---|
 | `a_configuration.test` | the setting: validation, latching, scopes, the functions |
 | `b_masking.test`, `b_masking_policies.test` | masks: tags, selectors, types, query shapes, time travel, renames, refusals |
+| `c_row_filters.test`, `c_row_filters_policies.test` | row filters: tags, selectors, AND, filter before mask, hidden rows, subqueries, refusals |
 | `d_writes.test` | writes and DDL on protected and unprotected tables |
 | `e_closed_paths.test` | DuckLake functions, metadata catalogs, data files, statements, optimizer settings |
 | `f_performance.test` | plain plans when nothing matches, EXPLAIN, pushdown |
-| `g_concurrency.test` | connections with different policies, and tag changes, at the same time |
+| `g_concurrency.test` | connections with different policies (masked, filtered, unrestricted), and tag changes, at the same time |
 
 `test/sql/setup/ducklake_users.test_template` attaches a DuckLake catalog and prepares statements that tag and untag
 columns by writing to its metadata tables.
