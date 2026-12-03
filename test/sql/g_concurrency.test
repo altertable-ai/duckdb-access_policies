@@ -5,13 +5,19 @@
 include test/sql/setup/ducklake_users.test_template
 
 # G1: connections with different policies query the same table at the same time
-concurrentforeach thread masked unrestricted
+concurrentforeach thread masked filtered unrestricted
 
 onlyif thread=masked
 statement ok
 SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
   "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
              "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+
+onlyif thread=filtered
+statement ok
+SET access_policies = $${"attributes": {"country": "US"},
+  "row_filters": [{"name": "own_country", "tables": ["lake.main.users"],
+                   "filter": "country = access_policies_attribute('country')"}]}$$
 
 loop i 0 100
 
@@ -20,6 +26,12 @@ query III
 SELECT string_agg(email, ',' ORDER BY id), count(age), count(*) FROM lake.users
 ----
 PII_MASKED,PII_MASKED,PII_MASKED	0	3
+
+onlyif thread=filtered
+query III
+SELECT string_agg(email, ',' ORDER BY id), count(age), count(*) FROM lake.users
+----
+bob@x.io	1	1
 
 onlyif thread=unrestricted
 query III
@@ -59,6 +71,38 @@ WHERE g.table_id = c.table_id AND g.column_id = c.column_id AND c.column_name = 
 onlyif thread=reader
 query I
 SELECT string_agg(country, ',' ORDER BY id) IN ('PII_MASKED,PII_MASKED,PII_MASKED', 'FR,US,FR') FROM lake.users
+----
+true
+
+endloop
+
+endloop
+
+# the same with a table tag that a row filter selects: every result has either the filtered rows or all of them
+concurrentforeach thread tagger reader
+
+onlyif thread=reader
+statement ok
+SET access_policies = $${"attributes": {"country": "FR"},
+  "row_filters": [{"name": "own_country", "tag": {"name": "scope", "value": "country"},
+                   "filter": "country = access_policies_attribute('country')"}]}$$
+
+loop i 0 100
+
+onlyif thread=tagger
+statement ok
+INSERT INTO __ducklake_metadata_lake.ducklake_tag
+SELECT t.table_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, 'scope', 'country'
+FROM __ducklake_metadata_lake.ducklake_table t
+WHERE t.table_name = 'users' AND t.end_snapshot IS NULL
+
+onlyif thread=tagger
+statement ok
+DELETE FROM __ducklake_metadata_lake.ducklake_tag WHERE key = 'scope'
+
+onlyif thread=reader
+query I
+SELECT string_agg(id::VARCHAR, ',' ORDER BY id) IN ('1,3', '1,2,3') FROM lake.users
 ----
 true
 

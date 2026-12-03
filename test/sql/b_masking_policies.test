@@ -274,22 +274,3 @@ statement error con_type_change
 SELECT id FROM memory.people
 ----
 <REGEX>:.*access_policies.*string_mask.*
-
-# row filters are not applied yet: a table that one matches can't be read or written, other tables can
-statement ok con_row_filter
-SET access_policies = $${"row_filters": [{"name": "own_country", "tables": ["lake.main.users"], "filter": "country = 'FR'"}]}$$
-
-statement error con_row_filter
-SELECT id FROM lake.users
-----
-<REGEX>:.*access_policies.*lake.main.users.*own_country.*not supported.*
-
-statement error con_row_filter
-INSERT INTO lake.users (id) VALUES (9)
-----
-<REGEX>:.*access_policies.*own_country.*
-
-query I con_row_filter
-SELECT count(*) FROM lake.other
-----
-0

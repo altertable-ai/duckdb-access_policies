@@ -7,13 +7,18 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/expression/conjunction_expression.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
+#include "duckdb/parser/expression/star_expression.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
 #include "duckdb/parser/parser.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/tableref/bound_ref_wrapper.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
@@ -43,6 +48,7 @@
 #include "function_guard.hpp"
 #include "path_guard.hpp"
 #include "policy_functions.hpp"
+#include "policy_sql.hpp"
 #include "session_state.hpp"
 
 namespace duckdb {
@@ -331,45 +337,6 @@ private:
 //===--------------------------------------------------------------------===//
 static constexpr const char *VALUE_NAME = "val";
 
-//! Refuses what a mask may not contain, and resolves its functions in the system catalog only, so that a macro the
-//! user creates cannot stand in for a function the mask calls
-static void PrepareMaskExpression(ParsedExpression &expr, const string &policy) {
-	switch (expr.GetExpressionClass()) {
-	case ExpressionClass::SUBQUERY:
-		throw BinderException("access_policies: mask \"%s\" cannot contain a subquery", policy);
-	case ExpressionClass::PARAMETER:
-		throw BinderException("access_policies: mask \"%s\" cannot contain a parameter", policy);
-	case ExpressionClass::FUNCTION: {
-		auto &function = expr.Cast<FunctionExpression>();
-		auto &name = function.GetQualifiedName();
-		auto function_name = StringUtil::Lower(name.Name().GetIdentifierName());
-		if (function_name == "getvariable" || function_name == "current_setting") {
-			throw BinderException("access_policies: mask \"%s\" cannot call %s: its value can be changed by the "
-			                      "user of the connection",
-			                      policy, function_name);
-		}
-		auto catalog = name.Catalog().GetIdentifierName();
-		auto schema = name.Schema().GetIdentifierName();
-		if (!catalog.empty() && !StringUtil::CIEquals(catalog, SYSTEM_CATALOG)) {
-			throw BinderException("access_policies: mask \"%s\" can only call built-in functions, not %s", policy,
-			                      name.ToString());
-		}
-		if (catalog.empty() && !schema.empty() && !StringUtil::CIEquals(schema, DEFAULT_SCHEMA) &&
-		    !StringUtil::CIEquals(schema, "pg_catalog")) {
-			throw BinderException("access_policies: mask \"%s\" can only call built-in functions, not %s", policy,
-			                      name.ToString());
-		}
-		function.SetQualifiedName(Identifier(SYSTEM_CATALOG), Identifier(schema.empty() ? DEFAULT_SCHEMA : schema),
-		                          name.Name());
-		break;
-	}
-	default:
-		break;
-	}
-	ParsedExpressionIterator::EnumerateChildren(expr,
-	                                            [&](ParsedExpression &child) { PrepareMaskExpression(child, policy); });
-}
-
 static unique_ptr<Expression> BindMask(ClientContext &context, Binder &parent_binder, const Policy &policy,
                                        const LogicalType &type, const BoundColumnRefExpression &value,
                                        const string &column) {
@@ -377,18 +344,14 @@ static unique_ptr<Expression> BindMask(ClientContext &context, Binder &parent_bi
 	unique_ptr<Expression> result;
 	auto dummy_index = parent_binder.GenerateTableIndex();
 	try {
-		Parser parser(context);
-		auto expressions = parser.ParseExpressionList(sql);
-		if (expressions.size() != 1) {
-			throw ParserException("expected a single expression");
-		}
-		PrepareMaskExpression(*expressions[0], policy.name);
+		auto expression = PolicySQL::Parse(context, sql);
+		PolicySQL::PrepareMask(*expression, policy.name);
 		auto binder = Binder::CreateBinder(context);
 		vector<Identifier> names {Identifier(VALUE_NAME)};
 		vector<LogicalType> types {type};
 		binder->bind_context.AddGenericBinding(dummy_index, Identifier("access_policies_mask_input"), names, types);
 		ExpressionBinder expression_binder(*binder, context);
-		result = expression_binder.Bind(expressions[0]);
+		result = expression_binder.Bind(expression);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
 		throw BinderException("access_policies: cannot apply mask \"%s\" to column %s (%s): %s", policy.name, column,
@@ -410,65 +373,6 @@ static unique_ptr<Expression> BindMask(ClientContext &context, Binder &parent_bi
 		throw BinderException("access_policies: mask \"%s\" can only refer to %s", policy.name, VALUE_NAME);
 	}
 	return CastMaskResult(context, std::move(result), type, policy.name, column);
-}
-
-static void ProtectGet(ClientContext &context, Binder &binder, unique_ptr<LogicalOperator> &op_ref,
-                       const ResolvedTable &table) {
-	auto &get = op_ref->Cast<LogicalGet>();
-	auto &column_ids = get.GetColumnIds();
-	vector<optional_ptr<const Policy>> masks(column_ids.size());
-	bool any_mask = false;
-	for (idx_t i = 0; i < column_ids.size(); i++) {
-		auto &column = column_ids[i];
-		if (column.IsVirtualColumn()) {
-			continue;
-		}
-		auto index = column.GetPrimaryIndex();
-		if (index >= table.column_masks.size() || !table.column_masks[index]) {
-			continue;
-		}
-		if (column.HasChildren()) {
-			throw NotImplementedException("access_policies: cannot apply mask \"%s\" to a part of column %s.%s",
-			                              table.column_masks[index]->name, table.name, table.column_names[index]);
-		}
-		masks[i] = table.column_masks[index];
-		any_mask = true;
-	}
-	if (!table.row_filters.empty()) {
-		vector<string> names;
-		for (auto &filter : table.row_filters) {
-			names.push_back(Quote(filter.get().name));
-		}
-		throw NotImplementedException("access_policies: cannot read table %s: row filters (%s) are not supported yet",
-		                              table.name, StringUtil::Join(names, ", "));
-	}
-	if (!any_mask) {
-		return;
-	}
-	get.ResolveOperatorTypes();
-	auto types = get.types;
-	auto original_index = get.table_index;
-	get.table_index = binder.GenerateTableIndex();
-	auto bindings = get.GetColumnBindings();
-	D_ASSERT(bindings.size() == types.size());
-
-	vector<unique_ptr<Expression>> expressions;
-	vector<string> applied;
-	for (idx_t i = 0; i < bindings.size(); i++) {
-		BoundColumnRefExpression value(types[i], bindings[i]);
-		if (i < masks.size() && masks[i]) {
-			auto index = column_ids[i].GetPrimaryIndex();
-			auto column = table.name + "." + table.column_names[index];
-			expressions.push_back(BindMask(context, binder, *masks[i], types[i], value, column));
-			applied.push_back(StringUtil::Format("%s on %s", Quote(masks[i]->name), table.column_names[index]));
-		} else {
-			expressions.push_back(value.Copy());
-		}
-	}
-	auto projection = make_uniq<LogicalProjection>(original_index, std::move(expressions));
-	projection->children.push_back(std::move(op_ref));
-	auto label = StringUtil::Format("access_policies: %s (masks: %s)", table.name, StringUtil::Join(applied, ", "));
-	op_ref = make_uniq<LogicalSecureView>(label, std::move(projection));
 }
 
 //===--------------------------------------------------------------------===//
@@ -541,6 +445,247 @@ static string CatalogOf(ClientContext &context, const QualifiedName &name_p) {
 	auto name = name_p;
 	Binder::BindSchemaOrCatalog(context, name);
 	return name.Catalog().GetIdentifierName();
+}
+
+//===--------------------------------------------------------------------===//
+// Protecting reads
+//===--------------------------------------------------------------------===//
+struct ProtectionState {
+	ProtectionState(ClientContext &context_p, Binder &binder_p, const AccessPolicies &policies_p)
+	    : context(context_p), binder(binder_p), policies(policies_p) {
+	}
+
+	ClientContext &context;
+	Binder &binder;
+	const AccessPolicies &policies;
+	//! The tables whose row filters are being applied, to refuse a row filter that reads its own table
+	vector<string> filtering;
+};
+
+static void ProtectReads(ProtectionState &state, PolicyResolver &resolver,
+                         const vector<reference<unique_ptr<LogicalOperator>>> &gets);
+
+static string FilterNames(const ResolvedTable &table) {
+	vector<string> names;
+	for (auto &filter : table.row_filters) {
+		names.push_back(filter.get().name);
+	}
+	return QuoteList(names);
+}
+
+//! Adds every column of the table to the scan, so that row filters can use any of them, and returns the names of
+//! the columns of the scan
+static vector<Identifier> ScanAllColumns(LogicalGet &get, TableCatalogEntry &table) {
+	unordered_set<column_t> present;
+	for (auto &column_id : get.GetColumnIds()) {
+		present.insert(column_id.GetPrimaryIndex());
+	}
+	for (auto &column : table.GetColumns().Logical()) {
+		if (column.Generated()) {
+			continue;
+		}
+		auto index = column.Logical().index;
+		if (!present.count(index)) {
+			get.AddColumnId(index);
+			present.insert(index);
+		}
+	}
+	vector<Identifier> names;
+	auto &column_ids = get.GetColumnIds();
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		auto index = column_ids[i].GetPrimaryIndex();
+		if (column_ids[i].IsVirtualColumn() || index >= table.GetColumns().LogicalColumnCount()) {
+			names.emplace_back("__access_policies_column_" + std::to_string(i));
+		} else {
+			names.push_back(table.GetColumns().GetColumn(LogicalIndex(index)).GetName());
+		}
+	}
+	return names;
+}
+
+//! Puts the row filters of the table on top of its scan: SELECT * FROM <scan> WHERE <filter> AND ..., bound by a
+//! binder that sees neither the CTEs nor the columns of the query
+static unique_ptr<LogicalOperator> ApplyRowFilters(ProtectionState &state, unique_ptr<LogicalOperator> scan,
+                                                   const ResolvedTable &table) {
+	auto &context = state.context;
+	auto &get = scan->Cast<LogicalGet>();
+	auto entry = get.GetTable();
+	if (!entry) {
+		throw InternalException("access_policies: row filters on a scan without a table");
+	}
+	if (std::find(state.filtering.begin(), state.filtering.end(), table.name) != state.filtering.end()) {
+		throw PermissionException("access_policies: row filter %s of table %s reads the table itself, so the query "
+		                          "is refused",
+		                          FilterNames(table), table.name);
+	}
+	if (!get.projection_ids.empty()) {
+		throw NotImplementedException("access_policies: cannot apply row filter %s to table %s: the scan projects "
+		                              "its columns",
+		                              FilterNames(table), table.name);
+	}
+	auto names = ScanAllColumns(get, *entry);
+	get.ResolveOperatorTypes();
+	auto types = get.types;
+	auto &original_get = get;
+
+	unique_ptr<LogicalOperator> result;
+	try {
+		unique_ptr<ParsedExpression> condition;
+		for (auto &filter_ref : table.row_filters) {
+			auto &filter = filter_ref.get();
+			auto expression = PolicySQL::Parse(context, filter.filter);
+			PolicySQL::PrepareFilter(*expression, filter.name);
+			condition = condition ? make_uniq<ConjunctionExpression>(ExpressionType::CONJUNCTION_AND,
+			                                                         std::move(condition), std::move(expression))
+			                      : std::move(expression);
+		}
+
+		auto input_binder = Binder::CreateBinder(context, &state.binder, BinderType::VIEW_BINDER);
+		input_binder->bind_context.AddGenericBinding(get.table_index, entry->name, names, types);
+		BoundStatement input;
+		input.plan = std::move(scan);
+		input.names = names;
+		input.types = types;
+
+		auto node = make_uniq<SelectNode>();
+		node->select_list.push_back(make_uniq<StarExpression>());
+		node->from_table = make_uniq<BoundRefWrapper>(std::move(input), std::move(input_binder));
+		node->where_clause = std::move(condition);
+		SelectStatement select;
+		select.node = std::move(node);
+
+		auto filter_binder = Binder::CreateBinder(context, &state.binder, BinderType::VIEW_BINDER);
+		auto bound = filter_binder->Bind(select.Cast<SQLStatement>());
+		result = std::move(bound.plan);
+	} catch (std::exception &ex) {
+		ErrorData error(ex);
+		if (error.Type() == ExceptionType::PERMISSION || error.Type() == ExceptionType::INTERRUPT) {
+			throw;
+		}
+		throw BinderException("access_policies: cannot apply row filter %s to table %s: %s", FilterNames(table),
+		                      table.name, error.RawMessage());
+	}
+
+	// the tables that the filters read get their own policies
+	PlanWalker walker;
+	walker.Walk(result);
+	vector<reference<unique_ptr<LogicalOperator>>> gets;
+	for (auto &get_ref : walker.gets) {
+		if (get_ref.get().get() != &original_get) {
+			gets.push_back(get_ref);
+		}
+	}
+	if (!gets.empty()) {
+		state.filtering.push_back(table.name);
+		PolicyResolver resolver(context, state.policies);
+		ProtectReads(state, resolver, gets);
+		state.filtering.pop_back();
+	}
+	return result;
+}
+
+static void ProtectGet(ProtectionState &state, unique_ptr<LogicalOperator> &op_ref, const ResolvedTable &table) {
+	auto &context = state.context;
+	auto &get = op_ref->Cast<LogicalGet>();
+	auto &column_ids = get.GetColumnIds();
+	vector<optional_ptr<const Policy>> masks(column_ids.size());
+	bool any_mask = false;
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		auto &column = column_ids[i];
+		if (column.IsVirtualColumn()) {
+			continue;
+		}
+		auto index = column.GetPrimaryIndex();
+		if (index >= table.column_masks.size() || !table.column_masks[index]) {
+			continue;
+		}
+		if (column.HasChildren()) {
+			throw NotImplementedException("access_policies: cannot apply mask \"%s\" to a part of column %s.%s",
+			                              table.column_masks[index]->name, table.name, table.column_names[index]);
+		}
+		masks[i] = table.column_masks[index];
+		any_mask = true;
+	}
+	if (!any_mask && table.row_filters.empty()) {
+		return;
+	}
+	if (get.GetColumnIds().empty()) {
+		// a scan that reads no column (count(*)) still emits rows, which the projection has to carry
+		get.AddColumnId(get.GetAnyColumn());
+		masks.emplace_back();
+	}
+	get.ResolveOperatorTypes();
+	auto types = get.types;
+	auto original_index = get.table_index;
+	get.table_index = state.binder.GenerateTableIndex();
+	auto bindings = get.GetColumnBindings();
+	D_ASSERT(bindings.size() == types.size());
+	auto column_count = bindings.size();
+
+	unique_ptr<LogicalOperator> source = std::move(op_ref);
+	vector<string> applied;
+	if (!table.row_filters.empty()) {
+		source = ApplyRowFilters(state, std::move(source), table);
+		source->ResolveOperatorTypes();
+		auto filtered = source->GetColumnBindings();
+		if (filtered.size() < column_count) {
+			throw InternalException("access_policies: the row filters of table %s lost columns", table.name);
+		}
+		bindings.assign(filtered.begin(), filtered.begin() + static_cast<int64_t>(column_count));
+		applied.push_back("row filters: " + FilterNames(table));
+	}
+
+	vector<unique_ptr<Expression>> expressions;
+	vector<string> masked;
+	for (idx_t i = 0; i < column_count; i++) {
+		BoundColumnRefExpression value(types[i], bindings[i]);
+		if (masks[i]) {
+			auto index = column_ids[i].GetPrimaryIndex();
+			auto column = table.name + "." + table.column_names[index];
+			expressions.push_back(BindMask(context, state.binder, *masks[i], types[i], value, column));
+			masked.push_back(StringUtil::Format("%s on %s", Quote(masks[i]->name), table.column_names[index]));
+		} else {
+			expressions.push_back(value.Copy());
+		}
+	}
+	if (!masked.empty()) {
+		applied.push_back("masks: " + StringUtil::Join(masked, ", "));
+	}
+	auto projection = make_uniq<LogicalProjection>(original_index, std::move(expressions));
+	projection->children.push_back(std::move(source));
+	auto label = StringUtil::Format("access_policies: %s (%s)", table.name, StringUtil::Join(applied, "; "));
+	op_ref = make_uniq<LogicalSecureView>(label, std::move(projection));
+}
+
+//! Checks the scans of table functions, and applies the policies to the scans of tables
+static void ProtectReads(ProtectionState &state, PolicyResolver &resolver,
+                         const vector<reference<unique_ptr<LogicalOperator>>> &gets) {
+	auto &context = state.context;
+	vector<unique_ptr<TableTarget>> targets;
+	for (auto &get_ref : gets) {
+		auto &get = get_ref.get()->Cast<LogicalGet>();
+		auto table = get.GetTable();
+		if (!table) {
+			auto name = get.function.GetName().GetIdentifierName();
+			FunctionGuard::CheckCall(context, name, get.parameters, get.named_parameters);
+			targets.push_back(nullptr);
+			continue;
+		}
+		CheckTableNotMetadata(context, *table, "reading table " + table->name.GetIdentifierName());
+		TableTarget target(*table);
+		if (get.at_clause) {
+			target.at_unit = get.at_clause->Unit().GetIdentifierName();
+			target.at_value = get.at_clause->GetValue();
+		}
+		resolver.Add(target);
+		targets.push_back(make_uniq<TableTarget>(target));
+	}
+	resolver.Resolve();
+	for (idx_t i = 0; i < gets.size(); i++) {
+		if (targets[i]) {
+			ProtectGet(state, gets[i].get(), resolver.Get(*targets[i]));
+		}
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -766,37 +911,13 @@ void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &s
 		}
 	}
 
-	// reads
-	vector<unique_ptr<TableTarget>> read_targets;
-	for (auto &get_ref : walker.gets) {
-		auto &get = get_ref.get()->Cast<LogicalGet>();
-		auto table = get.GetTable();
-		if (!table) {
-			auto name = get.function.GetName().GetIdentifierName();
-			FunctionGuard::CheckCall(context, name, get.parameters, get.named_parameters);
-			read_targets.push_back(nullptr);
-			continue;
-		}
-		CheckTableNotMetadata(context, *table, "reading table " + table->name.GetIdentifierName());
-		TableTarget target(*table);
-		if (get.at_clause) {
-			target.at_unit = get.at_clause->Unit().GetIdentifierName();
-			target.at_value = get.at_clause->GetValue();
-		}
-		resolver.Add(target);
-		read_targets.push_back(make_uniq<TableTarget>(target));
-	}
+	// refusals are decided on the policies of the tables before any read is rewritten
 	resolver.Resolve();
-
 	for (auto &check : checks) {
 		RefuseProtected(resolver.Get(check.target), check.what);
 	}
-	for (idx_t i = 0; i < walker.gets.size(); i++) {
-		if (!read_targets[i]) {
-			continue;
-		}
-		ProtectGet(context, input.binder, walker.gets[i].get(), resolver.Get(*read_targets[i]));
-	}
+	ProtectionState state(context, input.binder, *policies);
+	ProtectReads(state, resolver, walker.gets);
 
 	if (root->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
 		auto &explain = root->Cast<LogicalExplain>();

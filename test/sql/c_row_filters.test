@@ -1,0 +1,293 @@
+# name: test/sql/c_row_filters.test
+# description: C. Row filters, with the PII masks, selected by a table tag
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+# create a later snapshot before tagging, so that version 2 holds the rows (time travel below)
+statement ok
+INSERT INTO lake.other VALUES (1)
+
+statement ok con2
+EXECUTE tag_table('users', 'scope', 'country')
+
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}],
+  "row_filters": [{"name": "own_country", "tag": {"name": "scope", "value": "country"},
+                   "filter": "country = access_policies_attribute('country')"}]}$$
+
+# C1: only matching rows exist
+query II
+SELECT id, country FROM lake.users ORDER BY id
+----
+1	FR
+3	FR
+
+query I
+SELECT count(*) FROM lake.users
+----
+2
+
+# filter first, then mask
+query III
+SELECT id, email, age FROM lake.users ORDER BY id
+----
+1	PII_MASKED	NULL
+3	PII_MASKED	NULL
+
+# hidden rows never affect results
+query IIII
+SELECT sum(id), max(id), count(DISTINCT country), string_agg(country, ',' ORDER BY id) FROM lake.users
+----
+4	3	1	FR,FR
+
+query II
+SELECT country, count(*) FROM lake.users GROUP BY ALL ORDER BY ALL
+----
+FR	2
+
+query II
+SELECT id, row_number() OVER (ORDER BY id) FROM lake.users ORDER BY id
+----
+1	1
+3	2
+
+query I
+SELECT count(*) FROM lake.users WHERE id = 2
+----
+0
+
+query I
+SELECT count(*) FROM lake.users WHERE country = 'US'
+----
+0
+
+query I
+SELECT DISTINCT coalesce(stats(country)::VARCHAR, '') LIKE '%US%' FROM lake.users
+----
+false
+
+query III
+SELECT column_name, min, max FROM (SUMMARIZE lake.users) WHERE column_name IN ('id', 'country') ORDER BY 1
+----
+country	FR	FR
+id	1	3
+
+query I
+SELECT count(*) FROM lake.users u WHERE (u).country = 'US'
+----
+0
+
+# through views, CTEs, subqueries, set operations and query()
+statement ok con2
+CREATE VIEW memory.all_users AS SELECT * FROM lake.users
+
+query I
+SELECT count(*) FROM memory.all_users
+----
+2
+
+query I con2
+SELECT count(*) FROM memory.all_users
+----
+3
+
+query I
+WITH c AS MATERIALIZED (SELECT * FROM lake.users) SELECT count(*) FROM c
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id FROM lake.users UNION ALL SELECT id FROM lake.users)
+----
+4
+
+query I
+SELECT count(*) FROM query_table('lake.users')
+----
+2
+
+query I
+SELECT (SELECT count(*) FROM lake.users)
+----
+2
+
+# copies hold only the visible rows
+statement ok
+CREATE TABLE memory.copy AS SELECT * FROM lake.users
+
+query I
+SELECT count(*) FROM memory.copy
+----
+2
+
+statement ok
+COPY (SELECT id FROM lake.users) TO '{TEST_DIR}/c_row_filters_out.csv'
+
+query I
+SELECT count(*) FROM read_csv('{TEST_DIR}/c_row_filters_out.csv')
+----
+2
+
+# time travel uses the tags and filters of the latest snapshot
+query I
+SELECT count(*) FROM lake.users AT (VERSION => 2)
+----
+2
+
+# C5: errors in the user's own expressions don't reveal hidden rows
+query I
+SELECT id FROM lake.users WHERE CASE WHEN country = 'US' THEN error('leak') END IS NULL ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM lake.users WHERE CASE WHEN id = 2 THEN CAST('x' AS INTEGER) END IS NULL ORDER BY id
+----
+1
+3
+
+query I
+SELECT id FROM lake.users WHERE CAST(CASE WHEN id = 2 THEN 'x' ELSE '1' END AS INTEGER) = 1 ORDER BY id
+----
+1
+3
+
+query I
+SELECT count(*) FROM lake.users WHERE 1 / (id - 2) IS NOT NULL
+----
+2
+
+# C6: hidden rows don't take part in joins or EXISTS
+statement ok
+CREATE TABLE memory.ids AS SELECT * FROM range(1, 4) t(id)
+
+query I
+SELECT count(*) FROM memory.ids JOIN lake.users USING (id)
+----
+2
+
+query I
+SELECT count(*) FROM memory.ids LEFT JOIN lake.users u USING (id) WHERE u.id IS NULL
+----
+1
+
+query I
+SELECT EXISTS (SELECT 1 FROM lake.users WHERE id = 2)
+----
+false
+
+query I
+SELECT count(*) FROM memory.ids i WHERE NOT EXISTS (SELECT 1 FROM lake.users u WHERE u.id = i.id)
+----
+1
+
+query I
+SELECT count(*) FROM memory.ids WHERE id IN (SELECT id FROM lake.users)
+----
+2
+
+# the columns of the query are not visible to the filter
+query I
+SELECT count(*) FROM (SELECT 'US' AS country) x, lake.users u WHERE u.country = 'FR'
+----
+2
+
+# a macro the user creates cannot stand in for a function the filter calls
+statement ok
+CREATE TEMP MACRO access_policies_attribute(x) AS 'US'
+
+query I
+SELECT count(*) FROM lake.users
+----
+2
+
+# tag changes apply to the next query, prepared statements included
+statement ok
+PREPARE count_users AS SELECT count(*) FROM lake.users
+
+query I
+EXECUTE count_users
+----
+2
+
+statement ok con2
+EXECUTE untag_table('users', 'scope')
+
+query I
+EXECUTE count_users
+----
+3
+
+statement ok con2
+EXECUTE tag_table('users', 'scope', 'country')
+
+query I
+EXECUTE count_users
+----
+2
+
+# a filtered table is read-only for the session
+statement error
+DELETE FROM lake.users WHERE id = 2
+----
+<REGEX>:.*access_policies.*DELETE.*own_country.*
+
+statement error
+UPDATE lake.users SET country = 'FR'
+----
+<REGEX>:.*access_policies.*UPDATE.*own_country.*
+
+# tables without policies are not affected
+query I
+SELECT count(*) FROM lake.other
+----
+1
+
+# C9: EXPLAIN shows the boundary and the policy names, not the plan inside
+query II
+EXPLAIN SELECT * FROM lake.users
+----
+physical_plan	<REGEX>:.*Secure View.*own_country.*pii.*
+
+query II
+EXPLAIN SELECT * FROM lake.users
+----
+physical_plan	<!REGEX>:.*(access_policies_attribute|FILTER|DUCKLAKE_SCAN|Ducklake Scan).*
+
+# a table that only a row filter matches is protected even when no masked column is read
+query II
+EXPLAIN SELECT id FROM lake.users
+----
+physical_plan	<REGEX>:.*Secure View.*own_country.*
+
+# filters of the query that can't throw are pushed into the boundary (and below to the scan)
+statement ok
+SET enable_optimizer = true
+
+query II
+EXPLAIN SELECT id FROM lake.users WHERE id = 3
+----
+physical_plan	<REGEX>:.*Secure View.*own_country.*Filters:.*id ?= ?3.*
+
+query I
+SELECT id FROM lake.users WHERE id = 3
+----
+3
+
+# C8: a filter that no longer binds fails the query
+statement ok con2
+ALTER TABLE lake.users DROP COLUMN country
+
+statement error
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*own_country.*
+
+statement error
+SELECT count(*) FROM lake.users
+----
+<REGEX>:.*access_policies.*own_country.*

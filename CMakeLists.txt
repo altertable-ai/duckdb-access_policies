@@ -23,6 +23,7 @@ set(EXTENSION_SOURCES
     src/policy_config.cpp
     src/policy_enforcement.cpp
     src/policy_functions.cpp
+    src/policy_sql.cpp
     src/session_state.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
