@@ -1,0 +1,67 @@
+# name: test/sql/h_snapshots.test
+# description: H. Tables are resolved at the snapshot that the transaction reads
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok con2
+EXECUTE tag_column('users', 'email', 'pii', 'true')
+
+statement ok con1
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+# H1: another connection renames the table and creates an untagged one under its name while con1 reads in a
+# transaction: con1 still reads the old table, which is still masked
+statement ok con1
+BEGIN
+
+query I con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+statement ok con2
+ALTER TABLE lake.users RENAME TO users_old
+
+statement ok con2
+CREATE TABLE lake.users AS SELECT * REPLACE ('public' AS email) FROM lake.users_old
+
+query I con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+statement ok con1
+COMMIT
+
+# once the transaction ends, con1 reads the new table, which has no tag
+query I con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+public
+
+query I con1
+SELECT email FROM lake.users_old ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+# H2: a transaction that changes the schema of the catalog cannot read its protected tables until it commits
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE lake.scratch(i INTEGER)
+
+statement error con1
+SELECT email FROM lake.users_old
+----
+<REGEX>:.*access_policies.*changes the schema of DuckLake catalog "lake".*
+
+statement ok con1
+ROLLBACK
+
+query I con1
+SELECT email FROM lake.users_old ORDER BY id LIMIT 1
+----
+PII_MASKED

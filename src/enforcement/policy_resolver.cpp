@@ -103,12 +103,17 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 	ResolvedTable result;
 	result.name = StringUtil::Join(table_path, ".");
 	if (tags) {
+		if (!tags->snapshot_found) {
+			throw PermissionException(PolicyError::Format(
+			    "cannot find the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot "
+			    "be checked (a transaction that changes the schema of DuckLake catalog \"%s\" can read its tables "
+			    "once it commits)",
+			    table_path[0], result.name, table_path[0]));
+		}
 		if (!tags->found) {
-			throw PermissionException(
-			    PolicyError::Format("cannot find table %s in the metadata of its DuckLake "
-			                        "catalog, so its policies cannot be checked (tables created in an open "
-			                        "transaction can be used once it commits)",
-			                        result.name));
+			throw PermissionException(PolicyError::Format("cannot find table %s in the metadata of its DuckLake "
+			                                              "catalog, so its policies cannot be checked",
+			                                              result.name));
 		}
 		if (tags->latest_table.empty()) {
 			throw PermissionException(PolicyError::Format("table %s no longer exists at the latest snapshot of its "

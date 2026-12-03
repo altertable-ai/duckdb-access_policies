@@ -174,7 +174,12 @@ void PlanProtection::Collect(unique_ptr<LogicalOperator> &plan, optional_ptr<Log
 		                                 "reading table " + table->name.GetIdentifierName());
 		optional<TableVersion> version;
 		if (get.at_clause) {
-			version = TableVersion {get.at_clause->Unit().GetIdentifierName(), get.at_clause->GetValue()};
+			auto table_name = StringUtil::Join(vector<string> {table->ParentCatalog().GetName().GetIdentifierName(),
+			                                                   table->ParentSchema().name.GetIdentifierName(),
+			                                                   table->name.GetIdentifierName()},
+			                                   ".");
+			version = TableVersion::Parse(get.at_clause->Unit().GetIdentifierName(), get.at_clause->GetValue(),
+			                              table_name);
 		}
 		auto handle = enforcement.resolver.Add(*table, std::move(version));
 		level.push_back(PendingScan {slot, *table, handle, filtered_by});
