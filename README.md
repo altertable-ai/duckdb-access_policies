@@ -1,0 +1,242 @@
+# access_policies
+
+A DuckDB extension that enforces column masks on the connections of a host that runs untrusted SQL, one connection per
+principal. The host decides which policies apply to the principal and sets them on the connection; the extension
+enforces them. It knows nothing about users, roles or where policies come from.
+
+Policies select columns through tags stored in the metadata of [DuckLake](https://github.com/altertable-ai/ducklake)
+catalogs, or by name in any catalog:
+
+```sql
+LOAD access_policies;
+
+SET access_policies = $${
+  "principal": "svc_mcp",
+  "attributes": {"country": "FR", "team": "growth"},
+  "masks": [
+    {"name": "pii", "tag": {"name": "pii", "value": "true"},
+     "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}, "default": "NULL"},
+    {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}
+  ]
+}$$;
+
+SELECT id, email, age FROM lake.users;
+-- 1  PII_MASKED  NULL
+```
+
+While a connection hasn't set `access_policies`, the extension has no effect on it.
+
+## The setting
+
+- **Session only.** `SET access_policies = '<json>'` (or `SET SESSION`). `SET GLOBAL access_policies` is refused.
+- **Validated at `SET` time.** Invalid JSON, unknown or missing fields, fields of the wrong type, duplicate policy names
+  and a policy with zero or several selectors (`tag`, `columns`) are errors, and the setting stays unset. The SQL inside
+  policies is checked when a query uses it (see "Failing closed").
+- **Latched.** Once a connection has a value, every later `SET`, `SET SESSION` or `RESET` of `access_policies` fails,
+  and so does `RESET ALL`. `{}` is valid: it means no policies, and it latches the setting too.
+- **Fields.** `principal` (string, optional), `attributes` (object of strings, optional), `masks` (list, optional).
+  A mask has a `name`, one selector, and optional `by_type` (object of SQL expressions keyed by type id) and `default`
+  (SQL expression, `NULL` when missing). A `tag` selector is `{"name": n}` or `{"name": n, "value": v}`; a `columns`
+  selector is a list of `catalog.schema.table.column` names, quoted like SQL identifiers when needed.
+- **Row filters** (`row_filters`, with a `tag` or `tables` selector and a `filter`) are validated, but not applied
+  yet: a table that a row filter matches can't be read or written in the session, so that it fails closed.
+
+Two functions read the latched setting, so nothing in SQL can change what they return (`SET VARIABLE` has no effect):
+
+- `access_policies_principal()` returns the `principal` field, or `NULL`.
+- `access_policies_attribute(name)` returns that attribute, or `NULL`.
+
+## Which columns a mask matches
+
+- **Tag selector**: a column whose DuckLake tag `name` has exactly the value `value` (any value without `value`). Names
+  and values are compared exactly. A tag on a table never masks its columns. A tag on a field of a `STRUCT` column masks
+  the whole column.
+- **Columns selector**: columns by name, in any catalog. Names are matched like DuckDB names (case-insensitively) against
+  the table the query resolved, so `USE`, the search path, aliases, quoting and case don't matter.
+- **Tags come from DuckLake's metadata tables**, `ducklake_tag` and `ducklake_column_tag` in
+  `__ducklake_metadata_<catalog>`, read for the catalog's latest snapshot on every query (one metadata query per DuckLake
+  catalog the query reads, and only when a policy could match a table of that catalog). A key named `comment` is a
+  DuckLake comment, not a tag. Column tags are keyed by column id, so a tag follows a renamed column and a renamed table.
+- **Time travel uses the latest tags.** `AT (VERSION => n)` and `AT (TIMESTAMP => ...)` read old rows with the tags
+  of the latest snapshot, so going back to before a column was tagged doesn't show it in clear.
+- **Changes from other connections apply to the next query**, including `EXECUTE` of a statement prepared before the
+  change: while policies are set, prepared statements are bound again every time they run.
+- Catalogs that aren't DuckLake have no tags: only the `columns` selector works there.
+
+## Masks
+
+- **Name and type don't change.** The mask's result is cast to the column's type. When that cast fails, the query fails
+  with an error that names the policy and the column.
+- **`by_type` keys are DuckDB type ids** (`VARCHAR`, `JSON`, `INTEGER`, `DECIMAL`, `TIMESTAMP WITH TIME ZONE`, `LIST`,
+  `STRUCT`, `MAP`, ...), case-insensitive. Parameterized types match by id: `DECIMAL(18,2)` uses `DECIMAL` and
+  `INTEGER[]` uses `LIST`. A `JSON` column uses its `JSON` key, or else its `VARCHAR` key. Other types use `default`.
+- **What a mask can use**: constants, the column's real value as `val` (`left(val, 2) || '***'`, `sha256(val)`), the two
+  `access_policies_*` functions and built-in scalar functions. It can't reference other columns or tables, subqueries,
+  parameters, aggregates or window functions, `getvariable` or `current_setting`, macros or functions of other catalogs.
+  Function names always resolve to the built-in functions, so a macro created by the user can't stand in for one.
+- **Two masks on one column** is an error that names both policies, for any query on that table.
+- **The query behaves as if the table stored the masked values**: projections, `*`, `* EXCLUDE`, `COLUMNS(...)`, the
+  row as a struct (`SELECT u FROM t u`, `to_json(u)`), `WHERE`, joins, `GROUP BY`, `ORDER BY`, aggregates, window
+  functions, subqueries, CTEs, views (whoever created them), `query()` and `query_table()`, `CREATE TABLE AS`,
+  `INSERT ... SELECT`, `COPY ... TO`, `SUMMARIZE` and `stats()`. Nested types and `JSON` are masked as a whole.
+
+## Writes and DDL
+
+A table that a mask of the session matches is read-only for that session. Refused on it: `INSERT` (also `BY NAME` and
+`ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`, every `ALTER TABLE` (renames included),
+`COMMENT ON`, `CREATE INDEX`, `DROP` (also `IF EXISTS`, and `DROP SCHEMA ... CASCADE` of its schema) and
+`CREATE OR REPLACE`. Tables no mask matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
+works, and the copy holds masked values.
+
+Errors look like:
+
+```
+Permission Error: access_policies: INSERT on table lake.main.users is refused: the table is protected by "pii"
+```
+
+## Closing the other paths to the data
+
+In a session with at least one policy (a session with `{}` is not restricted):
+
+- **DuckLake functions** that return rows, change history, data files or statistics of tables, or that change data, are
+  refused (table below).
+- **The metadata catalogs** `__ducklake_metadata_*` are refused, for reads and writes, however they are named
+  (qualified, through `USE`, `query_table()`). They hold column statistics, inlined rows and the tags themselves.
+  The extension and DuckLake read them through connections of their own, so DuckLake tables keep working.
+- **Files of attached databases.** File-reading table functions (`read_parquet`, `parquet_scan`, `read_csv*`,
+  `read_json*`, `read_blob`, `read_text`, `glob`, `parquet_metadata`, `parquet_schema`, `sniff_csv`, `read_duckdb`,
+  replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM` are
+  refused on a path under the data path of an attached DuckLake catalog, and on the file (and WAL) of any attached
+  database. Paths are normalized before the check: `file://`, relative paths (also against `file_search_path`), `./`,
+  `..`, doubled slashes, case and symbolic links. A glob is refused when it could match a closed path. A path computed
+  at run time (not a constant) is refused for `COPY`; for table functions DuckDB folds it before the bind.
+- **Statements**: `ATTACH`, `DETACH`, `INSTALL`, `LOAD`, `UPDATE EXTENSIONS`, `ALTER DATABASE`, `EXPORT DATABASE`,
+  `COPY FROM DATABASE`, `VACUUM`, `ANALYZE` and `CREATE TRIGGER` (trigger bodies run with the privileges of other
+  connections), and statements added by parser extensions.
+- **Core functions** that read storage directly: `pragma_storage_info` / `PRAGMA storage_info` (minimum and maximum of
+  every segment), `duckdb_table_sample` and `seq_scan`.
+- **Turning optimizers off** (`enable_optimizer`, `disabled_optimizers`) changes nothing: the policies are applied when
+  the query is planned, before the optimizer runs.
+
+### DuckLake functions
+
+Every function that DuckLake registers, and how the extension handles it:
+
+| Function | Kind | Handling |
+|---|---|---|
+| `ducklake_snapshots` | table | allowed: snapshot ids, times, authors and the names of changed objects |
+| `ducklake_current_snapshot`, `ducklake_last_committed_snapshot` | table | allowed: a snapshot id |
+| `ducklake_settings` | table | allowed: catalog type and data path (the data path itself stays closed) |
+| `ducklake_options` | table | allowed: the catalog's options |
+| `ducklake_set_commit_message` | table | allowed: sets the message of the transaction's next commit |
+| `ducklake_scan` | table | refused: reads table rows without the policies |
+| `ducklake_table_insertions`, `ducklake_table_deletions` | table | refused: rows of the table's change history |
+| `ducklake_table_changes` | table macro | refused through the two functions above, which it expands to |
+| `ducklake_list_files`, `ducklake_table_info` | table | refused: data files of tables |
+| `ducklake_add_data_files` | table | refused: adds files to a table |
+| `ducklake_merge_adjacent_files`, `ducklake_rewrite_data_files`, `ducklake_cleanup_old_files`, `ducklake_delete_orphaned_files`, `ducklake_expire_snapshots`, `ducklake_flush_inlined_data` | table | refused: rewrite or remove data |
+| `ducklake_set_option` | table | refused: can change the data path |
+| `ducklake_commit` | table | refused: commits to the metadata directly |
+| any other `ducklake_*` table function | table | refused: not known to be safe (forks and later versions) |
+| `murmur3_32` | scalar | allowed: a hash of its argument, which goes through the masks |
+| `ducklake_unreadable_macro_default` | scalar | allowed: raises an error about a macro default |
+| `ducklake` secret type | secret | allowed: `ATTACH`, the only statement that uses it, is refused |
+
+Table functions are guarded by wrapping their bind callbacks in the catalog when the extension loads, and again when any
+other extension loads, so functions copied by other extensions (DuckLake copies `parquet_scan`) are guarded too. A
+check after binding catches any table function scan the wrapping missed.
+
+## EXPLAIN
+
+A protected table shows up as a secure-view boundary named after the table and the masks applied, with the filters
+pushed into it. It shows neither the plan inside the boundary nor the mask expressions:
+
+```
+EXPLAIN SELECT email FROM people WHERE id = 1;
+╭─ Secure View ─────────────────────────────────────────────────────╮
+│ View:                                                             │
+│ access_policies: ex.main.people (masks: "people_emails" on email) │
+│ Filters: id = 1                                                   │
+│ ~1 row                                                            │
+╰───────────────────────────────────────────────────────────────────╯
+```
+
+## Performance
+
+- **No overhead when nothing matches.** A session without policies, a table no mask matches, and a query that reads
+  no masked column of a protected table get the same plan as without the extension.
+- **Pushdown still works.** The boundary is DuckDB's secure view: filters of the query that can't throw are pushed
+  through it to the scan (`WHERE id = 1` still uses the scan's filters and zone maps); filters that could throw stay
+  above it, so they never see rows or values they shouldn't. Since EXPLAIN hides what is inside the boundary, the pushed
+  filters show on the boundary.
+- Statistics of masked columns don't reach the optimizer, so they can't leak through `stats()` or through plans.
+
+## Failing closed
+
+The query fails rather than returning unprotected data when:
+
+- a mask doesn't bind or doesn't cast (for example after the column's type changed), or matches a generated column;
+- two masks match one column;
+- tags can't be read, or a DuckLake table or column can't be found in the metadata at the latest snapshot (for example
+  a table created in the current, uncommitted transaction, or time travel to a table or column that was dropped since);
+- a query shape can't be checked (a `COPY` path that isn't constant, a `DROP SCHEMA ... CASCADE` whose schema can't be
+  found).
+
+## Limitations
+
+- **The policies are visible to the session**: `current_setting('access_policies')` returns the JSON, including the
+  mask expressions. Don't put secrets in them.
+- **Only the data files and database files are closed.** Other files stay readable and writable; use
+  `enable_external_access`, `allowed_directories` and `lock_configuration` on the host side for those.
+- **Masks can only call built-in functions**, not macros or functions of other catalogs, and not `getvariable` or
+  `current_setting`. Use `access_policies_attribute` to make a mask depend on the principal.
+- **DuckLake tables created or altered in the open transaction** of a session with policies can't be read until the
+  transaction commits, since their tags can't be read yet. Time travel to a table or column that no longer exists at the
+  latest snapshot is refused.
+- **Rows inlined by DuckLake** live in the metadata catalog, which is refused; DuckLake still reads them for queries on
+  the table.
+- **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks; loading more fails with an
+  error.
+- **Prepared statements** are bound again on every `EXECUTE` while policies are set, so that tag changes apply.
+- Views and view columns have no tags of their own: a view is protected through the tables it reads.
+
+## Building
+
+```sh
+git submodule update --init --recursive
+export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake   # DuckLake depends on roaring
+GEN=ninja make
+```
+
+The `duckdb` submodule is pinned to the `altertable-v2.0-cyanoptera` branch of
+[altertable-ai/duckdb](https://github.com/altertable-ai/duckdb), `extension-ci-tools` to a commit that builds it, and
+`ducklake` to a commit of [altertable-ai/ducklake](https://github.com/altertable-ai/ducklake) that builds against it.
+`extension_config.cmake` builds DuckLake (and `parquet`, `json`) with the extension, so tests can `require ducklake`.
+
+This builds `./build/release/duckdb` and `./build/release/test/unittest` with the extension linked in, and the loadable
+`./build/release/extension/access_policies/access_policies.duckdb_extension`.
+
+## Testing
+
+```sh
+make test
+```
+
+runs every test in `test/sql` twice: as is, then with `test/configs/optimizer_off.json`, which turns the optimizer off
+on every connection. To run one file: `./build/release/test/unittest test/sql/b_masking.test` (add
+`--test-config test/configs/optimizer_off.json` for the second mode).
+
+| File | Covers |
+|---|---|
+| `a_configuration.test` | the setting: validation, latching, scopes, the functions |
+| `b_masking.test`, `b_masking_policies.test` | masks: tags, selectors, types, query shapes, time travel, renames, refusals |
+| `d_writes.test` | writes and DDL on protected and unprotected tables |
+| `e_closed_paths.test` | DuckLake functions, metadata catalogs, data files, statements, optimizer settings |
+| `f_performance.test` | plain plans when nothing matches, EXPLAIN, pushdown |
+| `g_concurrency.test` | connections with different policies, and tag changes, at the same time |
+
+`test/sql/setup/ducklake_users.test_template` attaches a DuckLake catalog and prepares statements that tag and untag
+columns by writing to its metadata tables.
+
+Formatting and static checks: `make format-check` and `make tidy-check` (on macOS, pass the SDK to clang-tidy:
+`make tidy-check TIDY_EXTRA_ARGS="-extra-arg=-isysroot$(xcrun --show-sdk-path)"`).
