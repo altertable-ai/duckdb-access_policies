@@ -109,14 +109,16 @@ vector<string> PolicyResolver::LatestTablePath(const string &display_name, vecto
 		    catalog, display_name, catalog));
 	}
 	if (!tags.found) {
-		throw PermissionException(PolicyError::Format("cannot find table %s in the metadata of its DuckLake catalog, so "
-		                                              "its policies cannot be checked",
-		                                              display_name));
+		throw PermissionException(
+		    PolicyError::Format("cannot find table %s in the metadata of its DuckLake catalog, so "
+		                        "its policies cannot be checked",
+		                        display_name));
 	}
 	if (tags.latest_table.empty()) {
-		throw PermissionException(PolicyError::Format("table %s no longer exists at the latest snapshot of its DuckLake "
-		                                              "catalog, so its policies cannot be checked",
-		                                              display_name));
+		throw PermissionException(
+		    PolicyError::Format("table %s no longer exists at the latest snapshot of its DuckLake "
+		                        "catalog, so its policies cannot be checked",
+		                        display_name));
 	}
 	// names in policies refer to the latest snapshot: the table may have been renamed since
 	table_path[1] = tags.latest_schema;
@@ -158,7 +160,8 @@ optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &c
 		if (mask) {
 			throw PermissionException(PolicyError::Format("column %s is matched by more than one mask (%s), so the "
 			                                              "query is refused",
-			                                              display_name, PolicyError::Names({mask->name, candidate.name})));
+			                                              display_name,
+			                                              PolicyError::Names({mask->name, candidate.name})));
 		}
 		mask = &candidate;
 	}

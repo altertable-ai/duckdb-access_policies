@@ -42,14 +42,61 @@ string Describe(PolicySQLKind kind, const string &policy) {
 //! the policy functions, and date and time functions, which depend on the time of the query and on TimeZone and
 //! Calendar (settings that a connection with policies cannot change)
 const case_insensitive_set_t &SessionFunctionsAllowed() {
-	static const case_insensitive_set_t functions {
-	    "+", "-", "access_policies_attribute", "access_policies_principal", "age", "century", "current_date",
-	    "current_localtime", "current_localtimestamp", "date_diff", "date_part", "date_sub", "date_trunc", "datediff",
-	    "datepart", "datesub", "datetrunc", "day", "dayname", "dayofmonth", "dayofweek", "dayofyear", "decade", "era",
-	    "generate_series", "get_current_time", "get_current_timestamp", "hour", "isodow", "isoyear", "julian",
-	    "last_day", "make_timestamptz", "microsecond", "millennium", "millisecond", "minute", "month", "monthname",
-	    "now", "quarter", "range", "second", "strftime", "time_bucket", "timezone", "timezone_hour",
-	    "timezone_minute", "today", "transaction_timestamp", "week", "weekday", "weekofyear", "year", "yearweek"};
+	static const case_insensitive_set_t functions {"+",
+	                                               "-",
+	                                               "access_policies_attribute",
+	                                               "access_policies_principal",
+	                                               "age",
+	                                               "century",
+	                                               "current_date",
+	                                               "current_localtime",
+	                                               "current_localtimestamp",
+	                                               "date_diff",
+	                                               "date_part",
+	                                               "date_sub",
+	                                               "date_trunc",
+	                                               "datediff",
+	                                               "datepart",
+	                                               "datesub",
+	                                               "datetrunc",
+	                                               "day",
+	                                               "dayname",
+	                                               "dayofmonth",
+	                                               "dayofweek",
+	                                               "dayofyear",
+	                                               "decade",
+	                                               "era",
+	                                               "generate_series",
+	                                               "get_current_time",
+	                                               "get_current_timestamp",
+	                                               "hour",
+	                                               "isodow",
+	                                               "isoyear",
+	                                               "julian",
+	                                               "last_day",
+	                                               "make_timestamptz",
+	                                               "microsecond",
+	                                               "millennium",
+	                                               "millisecond",
+	                                               "minute",
+	                                               "month",
+	                                               "monthname",
+	                                               "now",
+	                                               "quarter",
+	                                               "range",
+	                                               "second",
+	                                               "strftime",
+	                                               "time_bucket",
+	                                               "timezone",
+	                                               "timezone_hour",
+	                                               "timezone_minute",
+	                                               "today",
+	                                               "transaction_timestamp",
+	                                               "week",
+	                                               "weekday",
+	                                               "weekofyear",
+	                                               "year",
+	                                               "yearweek"};
 	return functions;
 }
 
@@ -153,8 +200,8 @@ private:
 		}
 		auto &system = Catalog::GetSystemCatalog(context);
 		// functions and macros of a kind share a catalog set: the entry found is checked by its type
-		for (auto type : {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::AGGREGATE_FUNCTION_ENTRY,
-		                  CatalogType::MACRO_ENTRY}) {
+		for (auto type :
+		     {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::AGGREGATE_FUNCTION_ENTRY, CatalogType::MACRO_ENTRY}) {
 			auto entry = system.GetEntry(context, type, schema, name, OnEntryNotFound::RETURN_NULL);
 			if (!entry) {
 				continue;

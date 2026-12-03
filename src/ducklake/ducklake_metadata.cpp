@@ -83,7 +83,8 @@ public:
 	}
 
 	static Connection &Get(ClientContext &context) {
-		return context.registered_state->GetOrCreate<InternalConnection>("access_policies_internal_connection", *context.db)
+		return context.registered_state
+		    ->GetOrCreate<InternalConnection>("access_policies_internal_connection", *context.db)
 		    ->connection;
 	}
 
@@ -349,10 +350,9 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	}
 	// the transaction's schema version: one it made itself is not in the metadata, so nothing is found at it
 	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
-	vector<Value> parameters {
-	    schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
-	                             : Value(LogicalType::BIGINT),
-	    Value::LIST(RequestType(), std::move(requests))};
+	vector<Value> parameters {schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
+	                                                   : Value(LogicalType::BIGINT),
+	                          Value::LIST(RequestType(), std::move(requests))};
 
 	auto sql = "WITH RECURSIVE\n" + ReadTagsInputs(context, ducklake) + READ_TAGS_SQL;
 	auto catalog_name = ducklake.GetName().GetIdentifierName();

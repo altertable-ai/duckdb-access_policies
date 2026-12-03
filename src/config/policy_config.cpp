@@ -289,7 +289,8 @@ static MaskPolicy ParseMask(ClientContext &context, const JSONValue &value, idx_
 		RequireObject(*by_type, types_what);
 		by_type->IterateObject([&](const string &key, JSONValue expression_value) {
 			auto expression = PolicySQL::PrepareMask(
-			    context, GetNonEmptyString(expression_value, "the expression for " + key + " in " + types_what), mask.name);
+			    context, GetNonEmptyString(expression_value, "the expression for " + key + " in " + types_what),
+			    mask.name);
 			bool added;
 			string type_name;
 			if (StringUtil::CIEquals(key, JSON_TYPE_KEY)) {
@@ -322,7 +323,8 @@ static RowFilterPolicy ParseRowFilter(ClientContext &context, const JSONValue &v
 	filter.name = GetNonEmptyString(members.Require("name"), "the name of " + what);
 	filter.selector = ParseSelector(members, "tables", 3, filter.name);
 	filter.filter = PolicySQL::PrepareFilter(
-	    context, GetNonEmptyString(members.Require("filter"), "\"filter\" of row filter \"" + filter.name + "\""), filter.name);
+	    context, GetNonEmptyString(members.Require("filter"), "\"filter\" of row filter \"" + filter.name + "\""),
+	    filter.name);
 	return filter;
 }
 

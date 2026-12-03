@@ -159,8 +159,8 @@ void PlanProtection::Enforce(unique_ptr<LogicalOperator> &plan) {
 }
 
 vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOperator> &plan,
-                                                           optional_ptr<LogicalOperator> skip,
-                                                           const vector<string> &filtered_by) {
+                                                            optional_ptr<LogicalOperator> skip,
+                                                            const vector<string> &filtered_by) {
 	vector<PendingScan> scans;
 	PlanWalker walker;
 	walker.Walk(plan);
@@ -186,8 +186,8 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 			                                                   table->ParentSchema().name.GetIdentifierName(),
 			                                                   table->name.GetIdentifierName()},
 			                                   ".");
-			version = TableVersion::Parse(get.at_clause->Unit().GetIdentifierName(), get.at_clause->GetValue(),
-			                              table_name);
+			version =
+			    TableVersion::Parse(get.at_clause->Unit().GetIdentifierName(), get.at_clause->GetValue(), table_name);
 		}
 		auto handle = enforcement.resolver.Add(*table, std::move(version));
 		scans.push_back(PendingScan {slot, *table, handle, filtered_by});
@@ -204,8 +204,8 @@ void PlanProtection::ProtectScan(const PendingScan &pending, vector<PendingScan>
 	for (auto &column : get.GetColumnIds()) {
 		masks.push_back(MaskOf(column, table));
 	}
-	auto any_mask = std::any_of(masks.begin(), masks.end(),
-	                            [](optional_ptr<const MaskPolicy> mask) { return mask != nullptr; });
+	auto any_mask =
+	    std::any_of(masks.begin(), masks.end(), [](optional_ptr<const MaskPolicy> mask) { return mask != nullptr; });
 	if (!any_mask && table.row_filters.empty()) {
 		return;
 	}

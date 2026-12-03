@@ -19,7 +19,7 @@ static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
 struct PolicyError {
 	//! The message of an error of enforcement: "access_policies: <message>"
 	template <typename... ARGS>
-	static string Format(const string &format, ARGS... params) {
+	static string Format(const string &format, const ARGS &...params) {
 		return StringUtil::Format("%s: %s", ACCESS_POLICIES_SETTING, StringUtil::Format(format, params...));
 	}
 	//! Refuses something a connection with policies may not do
