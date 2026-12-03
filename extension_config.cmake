@@ -1,9 +1,15 @@
-# This file is included by DuckDB's build system. It specifies which extension to load
+# This file is included by DuckDB's build system. It specifies which extensions to load.
 
-# Extension from this repo
-duckdb_extension_load(waddle
+# The extension from this repository
+duckdb_extension_load(access_policies
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}
 )
 
-# Any extra extensions that should be built
-# e.g.: duckdb_extension_load(json)
+# DuckLake, vendored as a submodule so that tests can `require ducklake`
+duckdb_extension_load(ducklake
+    SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/ducklake
+)
+
+# Used by the tests
+duckdb_extension_load(parquet)
+duckdb_extension_load(json)
