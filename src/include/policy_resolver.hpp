@@ -34,9 +34,6 @@ struct ResolvedTable {
 	vector<string> PolicyNames() const;
 };
 
-//! Policy names for error messages: "a", "b"
-string DisplayNames(const vector<string> &names);
-
 class PolicyResolver {
 public:
 	PolicyResolver(ClientContext &context, const AccessPolicies &policies);

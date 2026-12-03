@@ -27,9 +27,6 @@ public:
 	static PolicyExpression PrepareMask(const string &sql, const string &policy);
 	//! A row filter may also use subqueries over tables named with their catalog and schema
 	static PolicyExpression PrepareFilter(const string &sql, const string &policy);
-	//! Rethrows an error from binding the SQL of a policy, naming what it was applied to (`mask "m" to column t.c`).
-	//! Refusals and interruptions are rethrown as they are
-	[[noreturn]] static void RethrowBindError(std::exception &ex, const string &what);
 };
 
 } // namespace duckdb

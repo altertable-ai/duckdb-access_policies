@@ -5,6 +5,7 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -62,9 +63,9 @@ static MetadataLocation GetMetadataLocation(ClientContext &context, AttachedData
 	}
 	auto metadata_catalog = Catalog::GetCatalogEntry(context, Identifier(location.catalog));
 	if (!metadata_catalog) {
-		throw InvalidInputException("access_policies: cannot find the metadata catalog \"%s\" of DuckLake catalog "
-		                            "\"%s\"",
-		                            location.catalog, ducklake.GetName().GetIdentifierName());
+		throw InvalidInputException(PolicyError::Format("cannot find the metadata catalog \"%s\" of DuckLake catalog "
+		                                                "\"%s\"",
+		                                                location.catalog, ducklake.GetName().GetIdentifierName()));
 	}
 	auto default_schema = metadata_catalog->GetDefaultSchema();
 	location.schema = default_schema ? default_schema->GetIdentifierName() : string(DEFAULT_SCHEMA);
@@ -86,8 +87,8 @@ static void InternalQuery(ClientContext &context, const string &sql, const strin
 			row(*chunk, i);
 		}
 	}
-	throw InvalidInputException("access_policies: cannot read %s, so the query is refused: %s", what,
-	                            result->GetError());
+	throw InvalidInputException(
+	    PolicyError::Format("cannot read %s, so the query is refused: %s", what, result->GetError()));
 }
 
 vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDatabase &ducklake) {
@@ -195,9 +196,9 @@ static string RequestRow(AttachedDatabase &ducklake, idx_t index, const DuckLake
 		} else if (StringUtil::CIEquals(version.unit, "timestamp")) {
 			at_time = version.value.DefaultCastAs(LogicalType::TIMESTAMP_TZ).ToSQLString();
 		} else {
-			throw NotImplementedException("access_policies: cannot enforce policies on a read of %s.%s.%s AT (%s)",
-			                              ducklake.GetName().GetIdentifierName(), request.schema, request.table,
-			                              version.unit);
+			throw NotImplementedException(PolicyError::Format("cannot enforce policies on a read of %s.%s.%s AT (%s)",
+			                                                  ducklake.GetName().GetIdentifierName(), request.schema,
+			                                                  request.table, version.unit));
 		}
 	}
 	return StringUtil::Format("(%llu, %s, %s, %s, %s)", static_cast<uint64_t>(index),
@@ -206,9 +207,9 @@ static string RequestRow(AttachedDatabase &ducklake, idx_t index, const DuckLake
 }
 
 //! A tag from a {key, value, ...} struct
-static DuckLakeTag DecodeTag(const Value &entry) {
+static MetadataTag DecodeTag(const Value &entry) {
 	auto &fields = StructValue::GetChildren(entry);
-	DuckLakeTag tag;
+	MetadataTag tag;
 	tag.key = fields[0].ToString();
 	if (!fields[1].IsNull()) {
 		tag.value = fields[1].ToString();
@@ -273,9 +274,9 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	              [&](DataChunk &chunk, idx_t row) {
 		              auto request = chunk.GetValue(0, row).GetValue<idx_t>();
 		              if (request >= tables.size()) {
-			              throw InternalException("access_policies: unexpected row in the tags of DuckLake catalog "
-			                                      "\"%s\"",
-			                                      catalog_name);
+			              throw InternalException(PolicyError::Format("unexpected row in the tags of DuckLake catalog "
+			                                                          "\"%s\"",
+			                                                          catalog_name));
 		              }
 		              result[request] = DecodeTable(chunk, row);
 	              });

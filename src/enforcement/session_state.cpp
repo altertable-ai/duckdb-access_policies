@@ -1,7 +1,9 @@
 #include "session_state.hpp"
 
 #include "duckdb/main/client_context.hpp"
+#include "bind_wrappers.hpp"
 #include "enforcement_context.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -37,6 +39,10 @@ optional_ptr<EnforcementContext> AccessPoliciesState::Enforcement(ClientContext 
 		auto latched = state->GetPolicies();
 		if (!latched || !latched->HasPolicies()) {
 			return nullptr;
+		}
+		if (!BindWrappers::IsComplete()) {
+			PolicyError::Refuse("every statement", "some table functions could not be guarded (too many distinct "
+			                                       "table functions are registered)");
 		}
 		state->enforcement = make_uniq<EnforcementContext>(context, std::move(latched));
 	}

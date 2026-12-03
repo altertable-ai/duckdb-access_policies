@@ -16,8 +16,9 @@
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "enforcement_context.hpp"
-#include "function_guard.hpp"
+#include "function_rules.hpp"
 #include "mask_binder.hpp"
+#include "policy_errors.hpp"
 #include "policy_sql.hpp"
 
 namespace duckdb {
@@ -60,7 +61,7 @@ string FilterNames(const ResolvedTable &table) {
 	for (auto &filter : table.row_filters) {
 		names.push_back(filter.get().name);
 	}
-	return DisplayNames(names);
+	return PolicyError::Names(names);
 }
 
 //! The mask that applies to a column of a scan, if any
@@ -73,8 +74,9 @@ optional_ptr<const MaskPolicy> MaskOf(const ColumnIndex &column, const ResolvedT
 		return nullptr;
 	}
 	if (column.HasChildren()) {
-		throw NotImplementedException("access_policies: cannot apply mask \"%s\" to a part of column %s.%s",
-		                              table.column_masks[index]->name, table.name, table.column_names[index]);
+		throw NotImplementedException(PolicyError::Format("cannot apply mask \"%s\" to a part of column %s.%s",
+		                                                  table.column_masks[index]->name, table.name,
+		                                                  table.column_names[index]));
 	}
 	return table.column_masks[index];
 }
@@ -164,8 +166,8 @@ void PlanProtection::Collect(unique_ptr<LogicalOperator> &plan, optional_ptr<Log
 		}
 		auto table = get.GetTable();
 		if (!table) {
-			FunctionGuard::CheckCall(enforcement, get.function.GetName().GetIdentifierName(), get.parameters,
-			                         get.named_parameters);
+			FunctionRules::Check(FunctionKind::TABLE, enforcement.paths, get.function.GetName().GetIdentifierName(),
+			                     get.parameters, get.named_parameters);
 			continue;
 		}
 		StatementGuard::CheckNotMetadata(enforcement.context, *table,
@@ -225,7 +227,7 @@ void PlanProtection::ProtectScan(const PendingScan &pending, vector<PendingScan>
 		auto column_name = column.name.GetIdentifierName();
 		expressions.push_back(
 		    BindMask(enforcement.context, binder, *column.mask, value, table.name + "." + column_name));
-		masked.push_back(StringUtil::Format("%s on %s", DisplayNames({column.mask->name}), column_name));
+		masked.push_back(StringUtil::Format("%s on %s", PolicyError::Names({column.mask->name}), column_name));
 	}
 	if (!masked.empty()) {
 		applied.push_back("masks: " + StringUtil::Join(masked, ", "));
@@ -242,16 +244,16 @@ unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOp
                                                             vector<PendingScan> &next_level) {
 	auto &filtered_by = pending.filtered_by;
 	if (std::find(filtered_by.begin(), filtered_by.end(), table.name) != filtered_by.end()) {
-		throw PermissionException("access_policies: row filter %s of table %s reads the table itself, directly or "
-		                          "through other row filters, so the query is refused",
-		                          FilterNames(table), table.name);
+		throw PermissionException(PolicyError::Format("row filter %s of table %s reads the table itself, directly or "
+		                                              "through other row filters, so the query is refused",
+		                                              FilterNames(table), table.name));
 	}
 	auto &get = scan->Cast<LogicalGet>();
 	if (!get.projection_ids.empty()) {
 		// the optimizer sets projection ids, and runs after this: refuse a scan that has them rather than misread it
-		throw NotImplementedException("access_policies: cannot apply row filter %s to table %s: the scan projects "
-		                              "its columns",
-		                              FilterNames(table), table.name);
+		throw NotImplementedException(PolicyError::Format("cannot apply row filter %s to table %s: the scan projects "
+		                                                  "its columns",
+		                                                  FilterNames(table), table.name));
 	}
 	auto &entry = pending.table.get();
 	ScanAllColumns(get, entry);
@@ -286,8 +288,7 @@ unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOp
 		auto filter_binder = Binder::CreateBinder(enforcement.context, &binder, BinderType::VIEW_BINDER);
 		result = filter_binder->Bind(select.Cast<SQLStatement>()).plan;
 	} catch (std::exception &ex) {
-		PolicySQL::RethrowBindError(ex,
-		                            StringUtil::Format("row filter %s to table %s", FilterNames(table), table.name));
+		PolicyError::RethrowBind(ex, StringUtil::Format("row filter %s to table %s", FilterNames(table), table.name));
 	}
 	result->ResolveOperatorTypes();
 	auto bindings = result->GetColumnBindings();

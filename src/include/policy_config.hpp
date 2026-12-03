@@ -10,19 +10,18 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/optional.hpp"
-#include "ducklake_metadata.hpp"
+#include "metadata_tag.hpp"
+#include "policy_errors.hpp"
 #include "policy_sql.hpp"
 
 namespace duckdb {
-
-static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
 
 //! Selects DuckLake tables or columns by tag, compared exactly. Without a value, any value matches
 struct TagSelector {
 	string name;
 	optional<string> value;
 
-	bool Matches(const vector<DuckLakeTag> &tags) const;
+	bool Matches(const vector<MetadataTag> &tags) const;
 };
 
 //! A `catalog.schema.table` or `catalog.schema.table.column` name. Compared case-insensitively, like DuckDB
@@ -43,7 +42,7 @@ struct Selector {
 
 	//! Whether the selector matches the object, given as its name parts and its tags (nullptr for objects outside
 	//! DuckLake, which have no tags)
-	bool Matches(const vector<string> &object, optional_ptr<const vector<DuckLakeTag>> tags) const;
+	bool Matches(const vector<string> &object, optional_ptr<const vector<MetadataTag>> tags) const;
 	//! Whether the selector could match an object of the catalog
 	bool CouldMatchCatalog(const string &catalog) const;
 };

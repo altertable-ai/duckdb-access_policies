@@ -16,7 +16,7 @@
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
-#include "policy_config.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -29,8 +29,7 @@ string Describe(PolicySQLKind kind, const string &policy) {
 }
 
 [[noreturn]] void ThrowInvalid(PolicySQLKind kind, const string &policy, const string &reason) {
-	throw InvalidInputException("Invalid value for \"%s\": %s %s", ACCESS_POLICIES_SETTING, Describe(kind, policy),
-	                            reason);
+	PolicyError::InvalidSetting(Describe(kind, policy) + " " + reason);
 }
 
 class PolicySQLChecker {
@@ -259,14 +258,6 @@ PolicyExpression PolicySQL::PrepareMask(const string &sql, const string &policy)
 
 PolicyExpression PolicySQL::PrepareFilter(const string &sql, const string &policy) {
 	return Prepare(PolicySQLKind::FILTER, sql, policy);
-}
-
-void PolicySQL::RethrowBindError(std::exception &ex, const string &what) {
-	ErrorData error(ex);
-	if (error.Type() == ExceptionType::PERMISSION || error.Type() == ExceptionType::INTERRUPT) {
-		throw;
-	}
-	throw BinderException("access_policies: cannot apply %s: %s", what, error.RawMessage());
 }
 
 } // namespace duckdb

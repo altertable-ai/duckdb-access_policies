@@ -6,14 +6,10 @@
 
 namespace duckdb {
 
-[[noreturn]] static void ThrowConfigError(const string &message) {
-	throw InvalidInputException("Invalid value for \"%s\": %s", ACCESS_POLICIES_SETTING, message);
-}
-
 //===--------------------------------------------------------------------===//
 // Selectors
 //===--------------------------------------------------------------------===//
-bool TagSelector::Matches(const vector<DuckLakeTag> &tags) const {
+bool TagSelector::Matches(const vector<MetadataTag> &tags) const {
 	for (auto &tag : tags) {
 		if (tag.key == name && (!value || tag.value == value)) {
 			return true;
@@ -24,7 +20,7 @@ bool TagSelector::Matches(const vector<DuckLakeTag> &tags) const {
 
 QualifiedObjectName QualifiedObjectName::Parse(const string &text, idx_t expected_parts, const string &policy_name) {
 	auto invalid = [&]() {
-		ThrowConfigError(StringUtil::Format("policy \"%s\": invalid name \"%s\"", policy_name, text));
+		PolicyError::InvalidSetting(StringUtil::Format("policy \"%s\": invalid name \"%s\"", policy_name, text));
 	};
 	QualifiedObjectName result;
 	string current;
@@ -63,7 +59,7 @@ QualifiedObjectName QualifiedObjectName::Parse(const string &text, idx_t expecte
 	}
 	result.parts.push_back(current);
 	if (result.parts.size() != expected_parts) {
-		ThrowConfigError(
+		PolicyError::InvalidSetting(
 		    StringUtil::Format("policy \"%s\": \"%s\" must have the form %s", policy_name, text,
 		                       expected_parts == 4 ? "catalog.schema.table.column" : "catalog.schema.table"));
 	}
@@ -82,7 +78,7 @@ bool QualifiedObjectName::Matches(const vector<string> &object) const {
 	return true;
 }
 
-bool Selector::Matches(const vector<string> &object, optional_ptr<const vector<DuckLakeTag>> tags) const {
+bool Selector::Matches(const vector<string> &object, optional_ptr<const vector<MetadataTag>> tags) const {
 	if (tag) {
 		return tags && tag->Matches(*tags);
 	}
@@ -176,7 +172,7 @@ static string JSONTypeName(const JSONValue &value) {
 
 static string GetString(const JSONValue &value, const string &what) {
 	if (!value.IsString()) {
-		ThrowConfigError(StringUtil::Format("%s must be a string, not %s", what, JSONTypeName(value)));
+		PolicyError::InvalidSetting(StringUtil::Format("%s must be a string, not %s", what, JSONTypeName(value)));
 	}
 	return value.GetString();
 }
@@ -184,14 +180,14 @@ static string GetString(const JSONValue &value, const string &what) {
 static string GetNonEmptyString(const JSONValue &value, const string &what) {
 	auto result = GetString(value, what);
 	if (result.empty()) {
-		ThrowConfigError(StringUtil::Format("%s cannot be empty", what));
+		PolicyError::InvalidSetting(StringUtil::Format("%s cannot be empty", what));
 	}
 	return result;
 }
 
 static void RequireObject(const JSONValue &value, const string &what) {
 	if (!value.IsObject()) {
-		ThrowConfigError(StringUtil::Format("%s must be an object, not %s", what, JSONTypeName(value)));
+		PolicyError::InvalidSetting(StringUtil::Format("%s must be an object, not %s", what, JSONTypeName(value)));
 	}
 }
 
@@ -202,10 +198,10 @@ public:
 		RequireObject(object, what);
 		object.IterateObject([&](const string &key, JSONValue value) {
 			if (allowed.find(key) == allowed.end()) {
-				ThrowConfigError(StringUtil::Format("unknown field \"%s\" in %s", key, what));
+				PolicyError::InvalidSetting(StringUtil::Format("unknown field \"%s\" in %s", key, what));
 			}
 			if (!members.emplace(key, value).second) {
-				ThrowConfigError(StringUtil::Format("duplicate field \"%s\" in %s", key, what));
+				PolicyError::InvalidSetting(StringUtil::Format("duplicate field \"%s\" in %s", key, what));
 			}
 		});
 	}
@@ -218,7 +214,7 @@ public:
 	const JSONValue &Require(const string &field) const {
 		auto value = Get(field);
 		if (!value) {
-			ThrowConfigError(StringUtil::Format("missing field \"%s\" in %s", field, what));
+			PolicyError::InvalidSetting(StringUtil::Format("missing field \"%s\" in %s", field, what));
 		}
 		return *value;
 	}
@@ -244,11 +240,11 @@ static Selector ParseSelector(const JSONObject &members, const string &objects_f
 	auto tag = members.Get("tag");
 	auto objects = members.Get(objects_field);
 	if (!tag && !objects) {
-		ThrowConfigError(StringUtil::Format("policy \"%s\" has no selector: give either \"tag\" or \"%s\"", policy_name,
-		                                    objects_field));
+		PolicyError::InvalidSetting(StringUtil::Format("policy \"%s\" has no selector: give either \"tag\" or \"%s\"",
+		                                               policy_name, objects_field));
 	}
 	if (tag && objects) {
-		ThrowConfigError(
+		PolicyError::InvalidSetting(
 		    StringUtil::Format("policy \"%s\" has more than one selector: give either \"tag\" or \"%s\", not both",
 		                       policy_name, objects_field));
 	}
@@ -258,15 +254,15 @@ static Selector ParseSelector(const JSONObject &members, const string &objects_f
 		return selector;
 	}
 	if (!objects->IsArray()) {
-		ThrowConfigError(StringUtil::Format("\"%s\" of policy \"%s\" must be an array of names, not %s", objects_field,
-		                                    policy_name, JSONTypeName(*objects)));
+		PolicyError::InvalidSetting(StringUtil::Format("\"%s\" of policy \"%s\" must be an array of names, not %s",
+		                                               objects_field, policy_name, JSONTypeName(*objects)));
 	}
 	objects->IterateArray([&](JSONValue entry) {
 		auto text = GetNonEmptyString(entry, "a name in \"" + objects_field + "\" of policy \"" + policy_name + "\"");
 		selector.objects.push_back(QualifiedObjectName::Parse(text, parts, policy_name));
 	});
 	if (selector.objects.empty()) {
-		ThrowConfigError(
+		PolicyError::InvalidSetting(
 		    StringUtil::Format("\"%s\" of policy \"%s\" cannot be empty: give a selector", objects_field, policy_name));
 	}
 	return selector;
@@ -276,7 +272,8 @@ static Selector ParseSelector(const JSONObject &members, const string &objects_f
 static LogicalTypeId ParseTypeKey(const string &key, const string &policy_name) {
 	auto id = DefaultTypeGenerator::GetDefaultType(Identifier(key));
 	if (!IsMaskableTypeId(id)) {
-		ThrowConfigError(StringUtil::Format("mask \"%s\": unknown type \"%s\" in \"by_type\"", policy_name, key));
+		PolicyError::InvalidSetting(
+		    StringUtil::Format("mask \"%s\": unknown type \"%s\" in \"by_type\"", policy_name, key));
 	}
 	return id;
 }
@@ -307,7 +304,8 @@ static MaskPolicy ParseMask(const JSONValue &value, idx_t index) {
 				type_name = LogicalTypeIdToString(id);
 			}
 			if (!added) {
-				ThrowConfigError(StringUtil::Format("%s has more than one key for type %s", types_what, type_name));
+				PolicyError::InvalidSetting(
+				    StringUtil::Format("%s has more than one key for type %s", types_what, type_name));
 			}
 		});
 	}
@@ -334,7 +332,7 @@ template <class POLICY>
 static vector<POLICY> ParseList(const JSONValue &value, const string &list,
                                 POLICY (*parse)(const JSONValue &value, idx_t index)) {
 	if (!value.IsArray()) {
-		ThrowConfigError(StringUtil::Format("\"%s\" must be an array, not %s", list, JSONTypeName(value)));
+		PolicyError::InvalidSetting(StringUtil::Format("\"%s\" must be an array, not %s", list, JSONTypeName(value)));
 	}
 	vector<POLICY> result;
 	value.IterateArray([&](JSONValue entry) { result.push_back(parse(entry, result.size())); });
@@ -345,8 +343,8 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(const string &json) {
 	JSONParseError error;
 	auto document = JSONDocument::TryParse(json.c_str(), json.size(), error);
 	if (!document) {
-		ThrowConfigError(StringUtil::Format("not valid JSON (%s at position %llu)", error.message,
-		                                    static_cast<uint64_t>(error.position)));
+		PolicyError::InvalidSetting(StringUtil::Format("not valid JSON (%s at position %llu)", error.message,
+		                                               static_cast<uint64_t>(error.position)));
 	}
 	JSONObject members(document->GetRoot(), "the value", {"principal", "attributes", "masks", "row_filters"});
 
@@ -360,7 +358,7 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(const string &json) {
 		RequireObject(*attributes, "\"attributes\"");
 		attributes->IterateObject([&](const string &key, JSONValue value) {
 			if (result->attributes.find(key) != result->attributes.end()) {
-				ThrowConfigError(StringUtil::Format("duplicate attribute \"%s\"", key));
+				PolicyError::InvalidSetting(StringUtil::Format("duplicate attribute \"%s\"", key));
 			}
 			if (value.IsNull()) {
 				// a NULL attribute is the same as a missing one
@@ -381,7 +379,7 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(const string &json) {
 	unordered_set<string> names;
 	auto check_name = [&](const string &name) {
 		if (!names.insert(name).second) {
-			ThrowConfigError(StringUtil::Format("duplicate policy name \"%s\"", name));
+			PolicyError::InvalidSetting(StringUtil::Format("duplicate policy name \"%s\"", name));
 		}
 	};
 	for (auto &mask : result->masks) {

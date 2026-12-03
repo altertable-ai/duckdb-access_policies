@@ -9,6 +9,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "policy_errors.hpp"
 #include "policy_sql.hpp"
 
 namespace duckdb {
@@ -45,9 +46,9 @@ static void MaskCastFunction(DataChunk &args, ExpressionState &state, Vector &re
 	}
 	string error;
 	if (!VectorOperations::TryCast(state.GetContext(), args.data[0], result, args.size(), &error)) {
-		throw InvalidInputException("access_policies: the value of mask \"%s\" cannot be cast to the type of column "
-		                            "%s (%s): %s",
-		                            data.policy, data.column, data.target.ToString(), error);
+		throw InvalidInputException(PolicyError::Format("the value of mask \"%s\" cannot be cast to the type of column "
+		                                                "%s (%s): %s",
+		                                                data.policy, data.column, data.target.ToString(), error));
 	}
 }
 
@@ -95,7 +96,7 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 		ExpressionBinder expression_binder(*mask_binder, context);
 		result = expression_binder.Bind(expression);
 	} catch (std::exception &ex) {
-		PolicySQL::RethrowBindError(
+		PolicyError::RethrowBind(
 		    ex, StringUtil::Format("mask \"%s\" to column %s (%s)", mask.name, column, type.ToString()));
 	}
 	bool foreign_reference = false;
@@ -111,7 +112,7 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 		child = value.Copy();
 	});
 	if (foreign_reference) {
-		throw BinderException("access_policies: mask \"%s\" can only refer to %s", mask.name, VALUE_NAME);
+		throw BinderException(PolicyError::Format("mask \"%s\" can only refer to %s", mask.name, VALUE_NAME));
 	}
 	return CastMaskResult(context, std::move(result), type, mask.name, column);
 }

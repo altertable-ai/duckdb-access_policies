@@ -27,7 +27,8 @@ public:
 	static AccessPoliciesState &GetOrCreate(ClientContext &context);
 	//! The latched policies of the connection, or nullptr when the setting has no value
 	static shared_ptr<const AccessPolicies> LatchedPolicies(ClientContext &context);
-	//! The enforcement context of the statement being planned, or nullptr when the connection has no policies
+	//! The enforcement context of the statement being planned, or nullptr when the connection has no policies. The
+	//! one way to it: it refuses the statement when some table functions could not be guarded
 	static optional_ptr<EnforcementContext> Enforcement(ClientContext &context);
 
 	//! Latches the value of the setting (NULL for RESET). Throws when it already has one

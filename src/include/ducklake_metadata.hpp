@@ -14,6 +14,7 @@
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "metadata_tag.hpp"
 
 namespace duckdb {
 
@@ -22,12 +23,6 @@ class Catalog;
 
 static constexpr const char *DUCKLAKE_CATALOG_TYPE = "ducklake";
 static constexpr const char *DUCKLAKE_METADATA_PREFIX = "__ducklake_metadata_";
-
-//! A tag on a DuckLake table or column
-struct DuckLakeTag {
-	string key;
-	optional<string> value;
-};
 
 //! The AT clause a table is read with
 struct TableVersion {
@@ -54,13 +49,13 @@ struct DuckLakeTableTags {
 	//! The name of the table at the latest snapshot (empty when it no longer exists)
 	string latest_schema;
 	string latest_table;
-	vector<DuckLakeTag> table_tags;
+	vector<MetadataTag> table_tags;
 	//! Top-level column name, at the snapshot the query reads -> column id
 	case_insensitive_map_t<idx_t> column_ids;
 	//! Top-level column id -> its name at the latest snapshot
 	unordered_map<idx_t, string> latest_column_names;
 	//! Top-level column id -> the tags on it or on one of its nested fields
-	unordered_map<idx_t, vector<DuckLakeTag>> column_tags;
+	unordered_map<idx_t, vector<MetadataTag>> column_tags;
 };
 
 class DuckLakeMetadata {

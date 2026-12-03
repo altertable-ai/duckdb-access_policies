@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -31,14 +32,6 @@ vector<string> ResolvedTable::PolicyNames() const {
 		result.push_back(filter.get().name);
 	}
 	return result;
-}
-
-string DisplayNames(const vector<string> &names) {
-	vector<string> quoted;
-	for (auto &name : names) {
-		quoted.push_back("\"" + name + "\"");
-	}
-	return StringUtil::Join(quoted, ", ");
 }
 
 PolicyResolver::PolicyResolver(ClientContext &context_p, const AccessPolicies &policies_p)
@@ -111,15 +104,16 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 	result.name = StringUtil::Join(table_path, ".");
 	if (tags) {
 		if (!tags->found) {
-			throw PermissionException("access_policies: cannot find table %s in the metadata of its DuckLake "
-			                          "catalog, so its policies cannot be checked (tables created in an open "
-			                          "transaction can be used once it commits)",
-			                          result.name);
+			throw PermissionException(
+			    PolicyError::Format("cannot find table %s in the metadata of its DuckLake "
+			                        "catalog, so its policies cannot be checked (tables created in an open "
+			                        "transaction can be used once it commits)",
+			                        result.name));
 		}
 		if (tags->latest_table.empty()) {
-			throw PermissionException("access_policies: table %s no longer exists at the latest snapshot of its "
-			                          "DuckLake catalog, so its policies cannot be checked",
-			                          result.name);
+			throw PermissionException(PolicyError::Format("table %s no longer exists at the latest snapshot of its "
+			                                              "DuckLake catalog, so its policies cannot be checked",
+			                                              result.name));
 		}
 		// names in policies refer to the latest snapshot: the table may have been renamed since
 		table_path[1] = tags->latest_schema;
@@ -130,19 +124,20 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 		auto column_name = column.Name().GetIdentifierName();
 		auto column_path = table_path;
 		column_path.push_back(column_name);
-		optional_ptr<const vector<DuckLakeTag>> column_tags;
+		optional_ptr<const vector<MetadataTag>> column_tags;
 		if (tags) {
 			auto id = tags->column_ids.find(column_name);
 			if (id == tags->column_ids.end()) {
-				throw PermissionException("access_policies: cannot find column %s of table %s in the metadata of "
-				                          "its DuckLake catalog, so its policies cannot be checked",
-				                          column_name, result.name);
+				throw PermissionException(PolicyError::Format("cannot find column %s of table %s in the metadata of "
+				                                              "its DuckLake catalog, so its policies cannot be checked",
+				                                              column_name, result.name));
 			}
 			auto latest = tags->latest_column_names.find(id->second);
 			if (latest == tags->latest_column_names.end()) {
-				throw PermissionException("access_policies: column %s of table %s no longer exists at the latest "
-				                          "snapshot of its DuckLake catalog, so its policies cannot be checked",
-				                          column_name, result.name);
+				throw PermissionException(
+				    PolicyError::Format("column %s of table %s no longer exists at the latest "
+				                        "snapshot of its DuckLake catalog, so its policies cannot be checked",
+				                        column_name, result.name));
 			}
 			column_path.back() = latest->second;
 			auto entry = tags->column_tags.find(id->second);
@@ -160,14 +155,14 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 		}
 		auto display = result.name + "." + column_name;
 		if (matches.size() > 1) {
-			throw PermissionException("access_policies: column %s is matched by more than one mask (%s), so the "
-			                          "query is refused",
-			                          display, DisplayNames({matches[0], matches[1]}));
+			throw PermissionException(PolicyError::Format("column %s is matched by more than one mask (%s), so the "
+			                                              "query is refused",
+			                                              display, PolicyError::Names({matches[0], matches[1]})));
 		}
 		if (mask && column.Generated()) {
-			throw NotImplementedException("access_policies: mask \"%s\" matches generated column %s, which "
-			                              "cannot be masked",
-			                              mask->name, display);
+			throw NotImplementedException(PolicyError::Format("mask \"%s\" matches generated column %s, which "
+			                                                  "cannot be masked",
+			                                                  mask->name, display));
 		}
 		result.column_names.push_back(column_name);
 		result.column_masks.push_back(mask);
