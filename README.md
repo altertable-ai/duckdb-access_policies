@@ -63,7 +63,10 @@ LOAD './build/release/extension/access_policies/access_policies.duckdb_extension
 
 ATTACH 'ducklake:lake.ducklake' AS lake (DATA_PATH 'lake_data/');
 
-CREATE TABLE lake.customers(id INTEGER, name VARCHAR, email VARCHAR, phone VARCHAR, country VARCHAR, plan VARCHAR);
+CREATE TABLE lake.customers(
+  id INTEGER, name VARCHAR, email VARCHAR,
+  phone VARCHAR, country VARCHAR, plan VARCHAR
+);
 INSERT INTO lake.customers VALUES
   (1, 'Alice Martin', 'alice@acme.fr',  '+33 6 12 34 56 78', 'FR', 'pro'),
   (2, 'Bob Smith',    'bob@corp.com',   '+1 415 555 0100',   'US', 'free'),
@@ -76,15 +79,29 @@ Tags live in DuckLake's metadata tables, and whatever manages the catalog writes
 
 ```sql
 INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
-SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot),
-       NULL, 'pii', 'true'
-FROM __ducklake_metadata_lake.ducklake_column c JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
-WHERE t.table_name = 'customers' AND c.column_name IN ('email', 'phone') AND c.end_snapshot IS NULL;
+SELECT c.table_id,
+       c.column_id,
+       (SELECT max(snapshot_id)
+        FROM __ducklake_metadata_lake.ducklake_snapshot),
+       NULL,
+       'pii',
+       'true'
+FROM __ducklake_metadata_lake.ducklake_column c
+JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
+WHERE t.table_name = 'customers'
+  AND c.column_name IN ('email', 'phone')
+  AND c.end_snapshot IS NULL;
 
 INSERT INTO __ducklake_metadata_lake.ducklake_tag
-SELECT t.table_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot),
-       NULL, 'scope', 'country'
-FROM __ducklake_metadata_lake.ducklake_table t WHERE t.table_name = 'customers' AND t.end_snapshot IS NULL;
+SELECT t.table_id,
+       (SELECT max(snapshot_id)
+        FROM __ducklake_metadata_lake.ducklake_snapshot),
+       NULL,
+       'scope',
+       'country'
+FROM __ducklake_metadata_lake.ducklake_table t
+WHERE t.table_name = 'customers'
+  AND t.end_snapshot IS NULL;
 ```
 
 Now set the policies of a French support agent on the connection. Every column tagged `pii` is masked, and every
@@ -93,14 +110,31 @@ table tagged `scope = country` only shows the agent's country:
 ```sql
 SET access_policies = $${
   "principal": "support_fr",
-  "attributes": {"country": "FR"},
+  "attributes": {
+    "country": "FR"
+  },
   "masks": [
-    {"name": "pii", "tag": {"name": "pii", "value": "true"},
-     "by_type": {"VARCHAR": "'***'"}, "default": "NULL"}
+    {
+      "name": "pii",
+      "tag": {
+        "name": "pii",
+        "value": "true"
+      },
+      "by_type": {
+        "VARCHAR": "'***'"
+      },
+      "default": "NULL"
+    }
   ],
   "row_filters": [
-    {"name": "own_country", "tag": {"name": "scope", "value": "country"},
-     "filter": "country = access_policies_attribute('country')"}
+    {
+      "name": "own_country",
+      "tag": {
+        "name": "scope",
+        "value": "country"
+      },
+      "filter": "country = access_policies_attribute('country')"
+    }
   ]
 }$$;
 
@@ -121,56 +155,82 @@ The query behaves as if the table only held those values. Filtering, grouping an
 more:
 
 ```sql
-SELECT count(*) FROM lake.customers WHERE email LIKE '%@corp.com';   -- 0
-SELECT plan, count(*) FROM lake.customers GROUP BY plan;             -- enterprise 1, pro 1
+SELECT count(*) FROM lake.customers WHERE email LIKE '%@corp.com';
+-- 0
+
+SELECT plan, count(*) FROM lake.customers GROUP BY plan;
+-- enterprise 1, pro 1
 ```
 
 And the paths around the policies are closed:
 
 ```sql
 SET access_policies = '{}';
--- Permission Error: "access_policies" is already set for this connection and cannot be changed or reset
+-- Permission Error: "access_policies" is already set for this connection and
+-- cannot be changed or reset
 
 UPDATE lake.customers SET email = 'x' WHERE id = 1;
--- Permission Error: access_policies: UPDATE on table lake.main.customers is refused: the table is protected by
--- "pii", "own_country"
+-- Permission Error: access_policies: UPDATE on table lake.main.customers is
+-- refused: the table is protected by "pii", "own_country"
 
 SELECT * FROM ducklake_table_insertions('lake', 'main', 'customers', 0, 10);
--- Permission Error: access_policies: table function ducklake_table_insertions is refused while policies are set:
--- it returns rows of tables without applying the policies
+-- Permission Error: access_policies: table function ducklake_table_insertions
+-- is refused while policies are set: it returns rows of tables without
+-- applying the policies
 
 SELECT * FROM read_parquet('lake_data/**/*.parquet');
--- Permission Error: access_policies: table function read_parquet is refused: "lake_data/**/*.parquet" is in the
--- data of DuckLake catalog "lake", which cannot be read or written directly while policies are set
+-- Permission Error: access_policies: table function read_parquet is refused:
+-- "lake_data/**/*.parquet" is in the data of DuckLake catalog "lake", which
+-- cannot be read or written directly while policies are set
 
 SET TimeZone = 'UTC';
--- Permission Error: access_policies: SET TimeZone is refused while policies are set: the setting is not known to
--- leave the policies unchanged (access_policies_setting_rules() lists the settings that can be changed)
+-- Permission Error: access_policies: SET TimeZone is refused while policies
+-- are set: the setting is not known to leave the policies unchanged
+-- (access_policies_setting_rules() lists the settings that can be changed)
 ```
 
-Policies don't need DuckLake: the `columns` and `tables` selectors name columns and tables in any catalog. Here a
-manager sees the employees of their own teams, looked up in a membership table, with emails reduced to their domain
-and salaries rounded:
+Policies don't need DuckLake: the `columns` and `tables` selectors name columns and tables in any catalog. In a new
+connection (the first one's policies are latched), a manager sees the employees of the teams they lead, looked up in a
+`teams` table, with emails reduced to their domain and salaries rounded:
 
 ```sql
-CREATE TABLE employees(id INTEGER, name VARCHAR, email VARCHAR, salary DECIMAL(10,2), team VARCHAR);
+CREATE TABLE employees(
+  id INTEGER, name VARCHAR, email VARCHAR,
+  salary DECIMAL(10,2), team VARCHAR
+);
 INSERT INTO employees VALUES
   (1, 'Alice', 'alice@acme.com', 98000, 'growth'),
   (2, 'Bob',   'bob@acme.com',   87000, 'platform'),
   (3, 'Chloé', 'chloe@acme.com', 105000, 'growth');
-CREATE TABLE team_members(principal VARCHAR, team VARCHAR);
-INSERT INTO team_members VALUES ('manager_42', 'growth');
+CREATE TABLE teams(lead VARCHAR, team VARCHAR);
+INSERT INTO teams VALUES ('ann', 'growth');
 
 SET access_policies = $${
-  "principal": "manager_42",
+  "principal": "ann",
   "masks": [
-    {"name": "email_domain", "columns": ["memory.main.employees.email"],
-     "default": "'***@' || split_part(val, '@', 2)"},
-    {"name": "salary_band", "columns": ["memory.main.employees.salary"], "default": "round(val, -4)"}
+    {
+      "name": "email_domain",
+      "columns": [
+        "memory.main.employees.email"
+      ],
+      "default": "'***@' || split_part(val, '@', 2)"
+    },
+    {
+      "name": "salary_band",
+      "columns": [
+        "memory.main.employees.salary"
+      ],
+      "default": "round(val, -4)"
+    }
   ],
   "row_filters": [
-    {"name": "my_teams", "tables": ["memory.main.employees"],
-     "filter": "team IN (SELECT team FROM memory.main.team_members WHERE principal = access_policies_principal())"}
+    {
+      "name": "my_teams",
+      "tables": [
+        "memory.main.employees"
+      ],
+      "filter": "team IN (SELECT team FROM memory.main.teams WHERE lead = 'ann')"
+    }
   ]
 }$$;
 
@@ -200,7 +260,8 @@ not distributed as a community extension: build it from source.
 ```bash
 git clone --recurse-submodules https://github.com/altertable-ai/duckdb-access_policies.git
 cd duckdb-access_policies
-export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake   # DuckLake depends on roaring
+# DuckLake depends on roaring, installed through vcpkg
+export VCPKG_TOOLCHAIN_PATH=<vcpkg>/scripts/buildsystems/vcpkg.cmake
 GEN=ninja make
 ```
 
@@ -248,16 +309,47 @@ with `enable_external_access`, `allowed_directories` and `lock_configuration`.
 ```json
 {
   "principal": "svc_mcp",
-  "attributes": {"country": "FR", "team": "growth"},
+  "attributes": {
+    "country": "FR",
+    "team": "growth"
+  },
   "masks": [
-    {"name": "pii", "tag": {"name": "pii", "value": "true"},
-     "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}, "default": "NULL"},
-    {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}
+    {
+      "name": "pii",
+      "tag": {
+        "name": "pii",
+        "value": "true"
+      },
+      "by_type": {
+        "VARCHAR": "'PII_MASKED'",
+        "JSON": "'\"PII_MASKED\"'"
+      },
+      "default": "NULL"
+    },
+    {
+      "name": "people_emails",
+      "columns": [
+        "memory.main.people.email"
+      ],
+      "default": "'hidden'"
+    }
   ],
   "row_filters": [
-    {"name": "own_country", "tag": {"name": "scope", "value": "country"},
-     "filter": "country = access_policies_attribute('country')"},
-    {"name": "growth_orders", "tables": ["lake.sales.orders"], "filter": "team = access_policies_attribute('team')"}
+    {
+      "name": "own_country",
+      "tag": {
+        "name": "scope",
+        "value": "country"
+      },
+      "filter": "country = access_policies_attribute('country')"
+    },
+    {
+      "name": "growth_orders",
+      "tables": [
+        "lake.sales.orders"
+      ],
+      "filter": "team = access_policies_attribute('team')"
+    }
   ]
 }
 ```
@@ -284,9 +376,19 @@ Names in `columns` and `tables` are quoted like SQL identifiers when needed.
   [the filter is bound on its own](#the-filter-is-bound-on-its-own)):
 
   ```sql
-  SET access_policies = '{"masks": [{"name": "m", "columns": ["memory.main.t.email"], "default": "random()::VARCHAR"}]}';
-  -- Invalid Input Error: Invalid value for "access_policies": mask "m" cannot call random: its value can change
-  -- from one call to the next
+  SET access_policies = $${
+    "masks": [
+      {
+        "name": "m",
+        "columns": [
+          "memory.main.t.email"
+        ],
+        "default": "random()::VARCHAR"
+      }
+    ]
+  }$$;
+  -- Invalid Input Error: Invalid value for "access_policies": mask "m"
+  -- cannot call random: its value can change from one call to the next
   ```
 
   What depends on the table, such as its columns and their types, is checked when a query uses the policy (see
@@ -327,9 +429,19 @@ Two functions read the latched setting, so nothing in SQL can change what they r
 ## Masks
 
 ```json
-{"name": "pii", "tag": {"name": "pii", "value": "true"},
- "by_type": {"VARCHAR": "left(val, 2) || '***'", "JSON": "'\"***\"'", "DECIMAL": "round(val, -3)"},
- "default": "NULL"}
+{
+  "name": "pii",
+  "tag": {
+    "name": "pii",
+    "value": "true"
+  },
+  "by_type": {
+    "VARCHAR": "left(val, 2) || '***'",
+    "JSON": "'\"***\"'",
+    "DECIMAL": "round(val, -3)"
+  },
+  "default": "NULL"
+}
 ```
 
 - **Name and type don't change.** The mask's result is cast to the column's type. When that cast fails, the query
@@ -356,9 +468,16 @@ or type created by the user can't stand in for one.
 
 ## Row filters
 
-```json
-{"name": "acl", "tables": ["lake.main.documents"],
- "filter": "owner = access_policies_principal() OR id IN (SELECT doc_id FROM lake.main.acl WHERE principal = access_policies_principal())"}
+A row filter's `filter` is one SQL condition. JSON strings can't span lines, so it is written on one line in the
+setting. Formatted, a filter that shows the documents the principal owns or that an ACL table shares with them reads:
+
+```sql
+owner = access_policies_principal()
+OR id IN (
+  SELECT doc_id
+  FROM lake.main.acl
+  WHERE reader = access_policies_principal()
+)
 ```
 
 - **A filter is a SQL condition over the table's real values** (not the masked ones), which can call the
@@ -408,9 +527,10 @@ change them.
 A table that a mask or row filter of the session matches is read-only for that session:
 
 ```sql
-INSERT INTO lake.customers VALUES (5, 'Eve Moreau', 'eve@mail.fr', NULL, 'FR', 'free');
--- Permission Error: access_policies: INSERT on table lake.main.customers is refused: the table is protected by
--- "pii", "own_country"
+INSERT INTO lake.customers
+VALUES (5, 'Eve Moreau', 'eve@mail.fr', NULL, 'FR', 'free');
+-- Permission Error: access_policies: INSERT on table lake.main.customers is
+-- refused: the table is protected by "pii", "own_country"
 ```
 
 Refused on it: `INSERT` (also `BY NAME` and `ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`,
@@ -583,12 +703,22 @@ The query fails rather than returning unprotected data when:
 ## Development
 
 ```bash
-GEN=ninja make                                              # release build
-make test                                                   # every SQL test, with the optimizer on and off
-./build/release/test/unittest test/sql/b_masking.test       # a single test file
-./build/release/test/unittest test/sql/b_masking.test --test-config test/configs/optimizer_off.json
-make format-check                                           # DuckDB code style (make format-fix to apply)
-SDKROOT=$(xcrun --show-sdk-path) make tidy-check            # clang-tidy (SDKROOT only on macOS)
+# release build
+GEN=ninja make
+
+# every SQL test, with the optimizer on and off
+make test
+
+# a single test file, with the optimizer on, then off
+./build/release/test/unittest test/sql/b_masking.test
+./build/release/test/unittest test/sql/b_masking.test \
+  --test-config test/configs/optimizer_off.json
+
+# DuckDB code style (make format-fix to apply it)
+make format-check
+
+# clang-tidy (SDKROOT is only needed on macOS)
+SDKROOT=$(xcrun --show-sdk-path) make tidy-check
 ```
 
 Tests are [sqllogictest](https://duckdb.org/dev/sqllogictest/intro.html) files in `test/sql/`. `make test` runs each
