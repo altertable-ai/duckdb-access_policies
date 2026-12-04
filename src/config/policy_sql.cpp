@@ -117,30 +117,23 @@ private:
 	//! Functions always resolve to built-in functions, so that a macro the user creates cannot stand in for one. A
 	//! function the policy may not call (see policy_catalog.hpp) is refused here, when the policies are set; the
 	//! functions that built-in macros call are checked as the policy is bound
-	void QualifyFunction(FunctionExpression &function) {
+	template <class T>
+	void QualifyFunction(T &function) {
 		QualifyBuiltIn(function, "function");
-		auto entry = LookupBuiltIn(function.GetQualifiedName());
+		auto &name = function.GetQualifiedName();
+		auto entry = LookupBuiltIn(name);
 		if (!entry) {
-			Fail("calls function " + function.GetQualifiedName().Name().GetIdentifierName() +
-			     ", which is not a built-in function");
+			Fail("calls function " + name.Name().GetIdentifierName() + ", which is not a built-in function");
 		}
 		CheckEntry(*entry);
 	}
 
-	void QualifyFunction(WindowExpression &function) {
-		QualifyBuiltIn(function, "function");
-		// window functions such as row_number are not catalog entries of the kinds looked up
-		auto entry = LookupBuiltIn(function.GetQualifiedName());
-		if (entry) {
-			CheckEntry(*entry);
-		}
-	}
-
-	//! The scalar function, macro or aggregate function of the system catalog with this name
+	//! The scalar, aggregate or window function, or macro, of the system catalog with this name
 	optional_ptr<CatalogEntry> LookupBuiltIn(const QualifiedName &name) {
 		auto &system = Catalog::GetSystemCatalog(context);
 		// scalar functions and macros share a catalog set
-		for (auto type : {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::AGGREGATE_FUNCTION_ENTRY}) {
+		for (auto type : {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::AGGREGATE_FUNCTION_ENTRY,
+		                  CatalogType::WINDOW_FUNCTION_ENTRY}) {
 			auto entry = system.GetEntry(context, type, name.Schema(), name.Name(), OnEntryNotFound::RETURN_NULL);
 			if (entry) {
 				return entry;

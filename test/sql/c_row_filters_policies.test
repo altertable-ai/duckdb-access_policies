@@ -362,8 +362,8 @@ SELECT id FROM lake.users WHERE id > 0
 statement ok con_admin
 RESET GLOBAL disabled_optimizers
 
-# a macro the user creates cannot stand in for a function that a built-in macro (list_sum calls list_aggr) or a view
-# that the filter reads calls
+# a macro the user creates cannot stand in for a function that a built-in macro calls (list_sum calls
+# list_aggr)
 statement ok con_shadow
 SET access_policies = $${"row_filters": [{"name": "small_ids", "tables": ["lake.main.users"], "filter": "list_sum([id]) < 2"}]}$$
 
@@ -380,27 +380,41 @@ SELECT id FROM lake.users
 ----
 <REGEX>:.*access_policies.*row filter "small_ids" can only use built-in functions and types, not temp.main.list_aggr.*
 
+# a filter cannot read a view: its body resolves names through the session, where a temporary table or the search path
+# could change what it reads
 statement ok con_admin
 CREATE TABLE memory.allowed(c VARCHAR)
 
 statement ok con_admin
-INSERT INTO memory.allowed VALUES ('ALICE@X.IO')
+INSERT INTO memory.allowed VALUES ('alice@x.io')
 
 statement ok con_admin
-CREATE VIEW memory.allowed_lower AS SELECT lower(c) AS c FROM memory.allowed
+CREATE VIEW memory.allowed_v AS SELECT c FROM allowed
 
 statement ok con_view
-SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed_lower)"}]}$$
-
-query I con_view
-SELECT id FROM lake.users
-----
-1
-
-statement ok con_view
-CREATE TEMP MACRO lower(x) AS 'bob@x.io'
+SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed_v)"}]}$$
 
 statement error con_view
 SELECT id FROM lake.users
 ----
-<REGEX>:.*access_policies.*row filter "allowed" can only use built-in functions and types, not temp.main.lower.*
+<REGEX>:.*access_policies.*row filter "allowed" can only read tables, not view memory.main.allowed_v.*
+
+statement ok con_view
+CREATE TEMP TABLE allowed AS SELECT 'bob@x.io' AS c
+
+statement error con_view
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*row filter "allowed" can only read tables, not view memory.main.allowed_v.*
+
+# a temporary table cannot stand in for a table the filter names in full
+statement ok con_table
+SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed)"}]}$$
+
+statement ok con_table
+CREATE TEMP TABLE allowed AS SELECT 'bob@x.io' AS c
+
+query I con_table
+SELECT id FROM lake.users
+----
+1

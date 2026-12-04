@@ -19,7 +19,8 @@ enum class SettingAccess : uint8_t {
 };
 
 //! The settings that a connection with policies may change for its session, by their canonical name. None of them
-//! changes what the SQL of policies computes: policies name their tables in full, so the search path does not matter
+//! changes what the SQL of policies computes: policies name their tables in full and cannot read views, so the search
+//! path does not matter
 const case_insensitive_map_t<SettingAccess> &Rules() {
 	static const case_insensitive_map_t<SettingAccess> rules {
 	    {"schema", SettingAccess::ALLOWED},

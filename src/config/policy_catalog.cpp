@@ -130,21 +130,23 @@ optional<string> OverloadsRefusal(const string &name, const FUNCTION_SET &set,
 } // namespace
 
 optional<string> PolicyCatalog::Refusal(CatalogEntry &entry) {
+	auto name = entry.name.GetIdentifierName();
+	auto &catalog = entry.ParentCatalog();
+	auto full_name = StringUtil::Format("%s.%s.%s", catalog.GetName().GetIdentifierName(),
+	                                    entry.ParentSchema().name.GetIdentifierName(), name);
 	switch (entry.type) {
 	case CatalogType::TABLE_ENTRY:
-	case CatalogType::VIEW_ENTRY:
 	case CatalogType::SCHEMA_ENTRY:
-		// tables are named in full by the policy, and get their own policies
+		// a policy names its tables in full, and they get their own policies
 		return nullopt;
+	case CatalogType::VIEW_ENTRY:
+		// a view resolves the names in its body through the session (temporary tables, the search path)
+		return StringUtil::Format("can only read tables, not view %s", full_name);
 	default:
 		break;
 	}
-	auto name = entry.name.GetIdentifierName();
-	auto &catalog = entry.ParentCatalog();
 	if (!catalog.IsSystemCatalog()) {
-		return StringUtil::Format("can only use built-in functions and types, not %s.%s.%s",
-		                          catalog.GetName().GetIdentifierName(), entry.ParentSchema().name.GetIdentifierName(),
-		                          name);
+		return StringUtil::Format("can only use built-in functions and types, not %s", full_name);
 	}
 	optional_ptr<const FunctionException> exception;
 	auto found = Exceptions().find(name);
@@ -159,10 +161,15 @@ optional<string> PolicyCatalog::Refusal(CatalogEntry &entry) {
 		return OverloadsRefusal(name, entry.Cast<ScalarFunctionCatalogEntry>().functions, exception);
 	case CatalogType::AGGREGATE_FUNCTION_ENTRY:
 		return OverloadsRefusal(name, entry.Cast<AggregateFunctionCatalogEntry>().functions, exception);
-	default:
-		// macros: the entries their bodies use are checked as they are bound. Types, collations and window functions
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::WINDOW_FUNCTION_ENTRY:
+	case CatalogType::TYPE_ENTRY:
+	case CatalogType::COLLATION_ENTRY:
+		// the entries that macro bodies use are checked as they are bound; window functions, types and collations
 		// compute from their input only
 		return nullopt;
+	default:
+		return StringUtil::Format("cannot use %s", full_name);
 	}
 }
 

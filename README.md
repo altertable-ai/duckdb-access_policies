@@ -94,7 +94,8 @@ Two functions read the latched setting, so nothing in SQL can change what they r
 
 - **A filter is a SQL condition over the table's real values** (not the masked ones), which can call the
   `access_policies_*` functions and built-in functions, name the table's columns with or without the table's name, and
-  use subqueries (also correlated) over other tables. Those tables get their own policies inside the subquery.
+  use subqueries (also correlated) over other tables, but not views. Those tables get their own policies inside the
+  subquery.
 - **Several filters on one table are combined with `AND`.**
 - **Filter first, then mask**: the filters decide which rows exist, the masks apply to what is returned.
 - **Hidden rows never affect results**: counts, aggregates, `GROUP BY`, window functions, joins, `EXISTS`, `IN`,
@@ -115,9 +116,9 @@ A policy must give the same result for the same row whatever the session does, s
 function whose value the session can change or that changes from one call to the next. Every overload of every function
 it calls is checked when the policies are set, and a function the policy calls that isn't a built-in one is refused
 then. Each time a policy is applied, every function, macro and type that binding it resolves is checked again, also in
-the bodies of built-in macros and of the views its subqueries read: it must be a built-in one, so a macro the user
-creates can't stand in for a function they call (a temporary `string_split` for `split_part`, or a temporary `lower` in
-a view).
+the bodies of built-in macros: it must be a built-in one, so a macro the user creates can't stand in for a function
+they call (a temporary `string_split` for `split_part`). For the same reason a row filter can't read views: a view
+resolves the names in its body through the session, where a temporary table or the search path could change them.
 
 - **Volatile functions** are refused (`random`, `uuid`, `nextval`, `current_query`, ...), except `error()`, which is
   volatile because it raises an error, not because its value changes.
@@ -261,7 +262,7 @@ The query fails rather than returning unprotected data when:
 - **Tables that row filters read should not be writable by the session**: a filter such as
   `id IN (SELECT user_id FROM lake.main.acl ...)` trusts `lake.main.acl`. Protect such tables with a policy of the
   session (protected tables are read-only) or keep them in a catalog the session can't write.
-- **Row filters can't use generated columns** (the scan doesn't read them), `WITH`, table functions or sampling;
+- **Row filters can't use generated columns** (the scan doesn't read them), views, `WITH`, table functions or sampling;
   tables in their subqueries must be fully qualified.
 - **A DuckLake table is found by its name at the snapshot the transaction reads**, and its tags and names at the
   latest snapshot: a table renamed or replaced by another connection during the transaction keeps the policies of the
