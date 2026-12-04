@@ -28,8 +28,10 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
   any function the extension doesn't know are refused while policies are set.
 - **Fails closed.** A mask that no longer binds, tags that can't be read, a query shape that can't be checked: the
   query fails rather than returning data in clear. Errors raised by a policy never quote the value it read.
-- **No overhead when nothing matches.** Tables without policies get the plain plan; protected ones go through
-  DuckDB's secure view, so filters still push down to the scan and its zone maps.
+- **Plain plans when nothing matches.** Connections without policies are left alone, and tables without policies get
+  the plain plan; protected ones go through DuckDB's secure view, so filters still push down to the scan and its zone
+  maps. Finding a DuckLake table's tags takes one metadata query per catalog and statement (see
+  [metadata queries](#metadata-queries)).
 - **Policy-agnostic.** The host decides which policies apply to a principal and sets them on its connection. The
   extension knows nothing about users, roles or where policies come from.
 
@@ -412,9 +414,9 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   (case-insensitively) against the table the query resolved, so `USE`, the search path, aliases, quoting and case
   don't matter.
 - **Tags come from DuckLake's metadata tables**, `ducklake_tag` and `ducklake_column_tag` in
-  `__ducklake_metadata_<catalog>`, read for the catalog's latest snapshot on every query (one metadata query per
-  DuckLake catalog the query reads, and only when a policy could match a table of that catalog). A key named `comment`
-  is a DuckLake comment, not a tag. Column tags are keyed by column id, so a tag follows a renamed column and a renamed
+  `__ducklake_metadata_<catalog>`, read for the catalog's latest snapshot on every statement (see
+  [metadata queries](#metadata-queries) for how many queries that takes, and when). A key named `comment` is a
+  DuckLake comment, not a tag. Column tags are keyed by column id, so a tag follows a renamed column and a renamed
   table.
 - **Changes from other connections apply to the next query**, including `EXECUTE` of a statement prepared before the
   change: while policies are set, prepared statements are bound again every time they run.
@@ -646,8 +648,11 @@ EXPLAIN SELECT name, email FROM lake.customers WHERE id = 3;
 
 ## Performance
 
-- **No overhead when nothing matches.** A session without policies, a table no policy matches, and a query that reads
-  no masked column of a table that only masks protect get the same plan as without the extension.
+- **No overhead without policies.** A connection that hasn't set `access_policies`, or set it to `{}`, runs no extra
+  query and gets the same plans as without the extension.
+- **Plain plans when nothing matches.** A table no policy matches, and a query that reads no masked column of a table
+  that only masks protect, get the same plan as without the extension. For a DuckLake table, telling that still takes
+  the [tags query](#metadata-queries).
 - **Pushdown still works.** The boundary is DuckDB's secure view: filters of the query that can't throw are pushed
   through it to the scan (`WHERE id = 1` still uses the scan's filters and zone maps); filters that could throw stay
   above it, so they never see rows or values they shouldn't. Since EXPLAIN hides what is inside the boundary, the
@@ -656,6 +661,36 @@ EXPLAIN SELECT name, email FROM lake.customers WHERE id = 3;
 - **Only the columns used are read.** A filtered table's scan is given every column, so that filters can use any of
   them; the optimizer removes the ones that neither the filters nor the query use (with the optimizer off, every
   column is read).
+
+### Metadata queries
+
+The extension reads DuckLake's metadata through a connection of its own, one per connection with policies. That
+connection is opened the first time it is needed, and pins its settings then (6 `SET SESSION` statements, once). Nothing
+read from the metadata is kept from one statement to the next, so that a tag changed by another connection applies to
+the next statement.
+
+A connection with policies runs, for each statement:
+
+| The statement | Queries to the metadata |
+|---|---|
+| reads or writes no DuckLake table | none |
+| reads DuckLake tables | one **tags query** per DuckLake catalog that a policy can match, for every table the statement reads in it (a table read twice counts once) |
+| has row filters whose subqueries read DuckLake tables | one more tags query per catalog for each level: the tables the statement reads first, then the tables their filters read, and so on |
+| writes to a DuckLake table (`INSERT`, `UPDATE`, DDL, ...) | the tags query, to tell whether the table is protected (and the tables that foreign keys link to it) |
+| `PREPARE`, then `EXECUTE` | `PREPARE` as above, and every `EXECUTE` again, since prepared statements are bound again each time they run |
+| gives a path to a file function, `COPY` or `profiling_output` | two **path queries** per attached DuckLake catalog, once per statement however many paths it gives: the catalog's data path (`ducklake_settings`), and the absolute paths its metadata records |
+
+A policy can match a catalog when it has a `tag` selector (any DuckLake catalog), or when its `columns` or `tables`
+selector names that catalog. With only `columns` and `tables` selectors, catalogs they don't name are never queried.
+
+The tags query is one SQL statement over the metadata tables of the catalog (`ducklake_snapshot`, `ducklake_schema`,
+`ducklake_table`, `ducklake_column`, `ducklake_tag` and `ducklake_column_tag`). On a metadata catalog stored in a local
+DuckDB file, it adds about 13 ms to each statement that reads a DuckLake table, whether a tag matches or not. That
+barely changes with the size of the catalog (measured from 2 to 6,000 snapshots and 20,000 columns). With a metadata
+catalog on a remote database (PostgreSQL, MySQL), each query is also a round trip to it.
+
+DuckLake's own metadata reads don't change, except for the tables that row filters read, which DuckLake reads like any
+other table.
 
 ## Failing closed
 
