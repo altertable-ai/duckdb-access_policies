@@ -179,8 +179,10 @@ In a session with at least one policy (a session with `{}` is not restricted):
   lead (`file_search_path`, `home_directory`), and global ones change other connections. Variables (`SET VARIABLE`)
   can be set, since policies can't read them.
 - **Statements**: `ATTACH`, `DETACH`, `INSTALL`, `LOAD`, `UPDATE EXTENSIONS`, `ALTER DATABASE`, `EXPORT DATABASE`,
-  `COPY FROM DATABASE`, `VACUUM`, `ANALYZE` and `CREATE TRIGGER` (trigger bodies run with the privileges of other
-  connections), and statements added by parser extensions.
+  `COPY FROM DATABASE`, `VACUUM`, `ANALYZE`, `CREATE TRIGGER` (trigger bodies run with the privileges of other
+  connections), `CREATE SECRET` and `DROP SECRET` (secrets are shared by every connection, and decide where and with
+  which credentials files are read and written), and statements added by parser extensions. `DROP` of an entry kind
+  the extension doesn't know is refused.
 - **Core functions** that read storage directly: `pragma_storage_info` / `PRAGMA storage_info` (minimum and maximum of
   every segment), `duckdb_table_sample` and `seq_scan`.
 - **`PRAGMA disable_checkpoint_on_shutdown` and `PRAGMA enable_checkpoint_on_shutdown`**: they change the configuration
@@ -210,7 +212,7 @@ Every function that DuckLake registers, and how the extension handles it:
 | any other `ducklake_*` table function | table | refused: not known to be safe (forks and later versions) |
 | `murmur3_32` | scalar | allowed: a hash of its argument, which goes through the masks |
 | `ducklake_unreadable_macro_default` | scalar | allowed: raises an error about a macro default |
-| `ducklake` secret type | secret | allowed: `ATTACH`, the only statement that uses it, is refused |
+| `ducklake` secret type | secret | refused through `CREATE SECRET`; `ATTACH`, the only statement that uses it, is refused |
 
 Table functions are guarded by wrapping their bind callbacks in the catalog when the extension loads, and again when any
 other extension loads, so functions copied by other extensions (DuckLake copies `parquet_scan`) are guarded too. A

@@ -262,6 +262,11 @@ static void CheckDropSchema(EnforcementContext &enforcement, DropInfo &info, vec
 	             [&](CatalogEntry &entry) { AddWrite(enforcement, entry.Cast<TableCatalogEntry>(), what, writes); });
 }
 
+//! Secrets are shared by every connection of the database, and decide where and with which credentials files are read
+//! and written
+constexpr const char *SECRETS_REASON = "secrets are shared by every connection of the database, and decide where and "
+                                       "with which credentials files are read and written";
+
 static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector<WriteCheck> &writes) {
 	auto &info = *drop.info;
 	switch (info.type) {
@@ -270,9 +275,23 @@ static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector
 	case CatalogType::SCHEMA_ENTRY:
 		CheckDropSchema(enforcement, info, writes);
 		break;
-	default:
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+	case CatalogType::INDEX_ENTRY:
+	case CatalogType::SEQUENCE_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+	case CatalogType::TYPE_ENTRY:
 		AddWriteByName(enforcement, info.GetQualifiedName(), "DROP", writes);
 		break;
+	case CatalogType::PREPARED_STATEMENT:
+		// DEALLOCATE: prepared statements belong to the connection
+		break;
+	case CatalogType::SECRET_ENTRY:
+		PolicyError::Refuse("DROP SECRET", SECRETS_REASON);
+	default:
+		PolicyError::Refuse("DROP " + CatalogTypeToString(info.type),
+		                    "it is not known to leave the policies unchanged");
 	}
 }
 
@@ -317,7 +336,6 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 	case LogicalOperatorType::LOGICAL_EXPLAIN:
 	case LogicalOperatorType::LOGICAL_PREPARE:
 	case LogicalOperatorType::LOGICAL_EXECUTE:
-	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
 		break;
 	case LogicalOperatorType::LOGICAL_SET: {
 		auto &set = op.Cast<LogicalSet>();
@@ -367,6 +385,8 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 		break;
 	case LogicalOperatorType::LOGICAL_CREATE_TRIGGER:
 		RefuseTrigger();
+	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
+		PolicyError::Refuse("CREATE SECRET", SECRETS_REASON);
 	case LogicalOperatorType::LOGICAL_ALTER:
 		CheckAlter(enforcement, op.Cast<LogicalAlter>(), writes);
 		break;

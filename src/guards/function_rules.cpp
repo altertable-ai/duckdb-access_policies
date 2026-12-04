@@ -188,7 +188,7 @@ const case_insensitive_map_t<FunctionRule> &Rules() {
 	    {"pragma_user_agent", Allowed()},
 	    {"pragma_version", Allowed()},
 	    // pragmas
-	    {"add_parquet_key", Allowed()},
+	    {"add_parquet_key", Refused(SHARED_STATE_REASON)},
 	    {"collations", Allowed()},
 	    {"database_list", Allowed()},
 	    {"database_size", Allowed()},

@@ -419,6 +419,28 @@ DETACH lake
 ----
 access_policies
 
+# secrets are shared by every connection, and decide where files are read and written
+statement error
+CREATE TEMPORARY SECRET shadow (TYPE ducklake, METADATA_PATH '/nonexistent.db')
+----
+<REGEX>:.*access_policies.*CREATE SECRET is refused.*secrets are shared by every connection.*
+
+statement ok con2
+CREATE TEMPORARY SECRET host_secret (TYPE ducklake, METADATA_PATH '/nonexistent.db')
+
+statement error
+DROP SECRET host_secret
+----
+<REGEX>:.*access_policies.*DROP SECRET is refused.*secrets are shared by every connection.*
+
+statement ok con2
+DROP SECRET host_secret
+
+statement error
+PRAGMA add_parquet_key('k', '0123456789112345')
+----
+<REGEX>:.*access_policies.*add_parquet_key.*
+
 statement error
 LOAD json
 ----
