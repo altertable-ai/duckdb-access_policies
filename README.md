@@ -67,7 +67,9 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   catalog the query reads, and only when a policy could match a table of that catalog). A key named `comment` is a
   DuckLake comment, not a tag. Column tags are keyed by column id, so a tag follows a renamed column and a renamed table.
 - **Time travel uses the latest tags.** `AT (VERSION => n)` and `AT (TIMESTAMP => ...)` read old rows with the tags
-  of the latest snapshot, so going back to before a column was tagged doesn't show it in clear.
+  of the latest snapshot, so going back to before a column was tagged doesn't show it in clear. A read
+  `AT (TIMESTAMP => ...)` is refused when the times of the catalog's snapshots don't increase with their ids (clock
+  skew between writers): the snapshot DuckLake reads can't be told then. `AT (VERSION => n)` still works.
 - **Changes from other connections apply to the next query**, including `EXECUTE` of a statement prepared before the
   change: while policies are set, prepared statements are bound again every time they run.
 - Catalogs that aren't DuckLake have no tags: only the `columns` and `tables` selectors work there.

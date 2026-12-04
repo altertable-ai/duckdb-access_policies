@@ -45,21 +45,36 @@ struct DuckLakeTableRequest {
 	optional<TableVersion> version;
 };
 
+//! What the metadata of a DuckLake catalog says about a table that a query reads
+enum class DuckLakeTableStatus : uint8_t {
+	//! The snapshot that the query reads is not in the metadata: the transaction changed the schema of the catalog, or
+	//! an AT clause names no snapshot
+	SNAPSHOT_MISSING,
+	//! The query reads AT a timestamp, and the times of the snapshots do not increase with their ids (clock skew
+	//! between writers), so the snapshot that DuckLake reads cannot be derived
+	SNAPSHOT_AMBIGUOUS,
+	//! The table is not in the metadata at the snapshot the query reads
+	TABLE_MISSING,
+	//! The table no longer exists at the latest snapshot
+	DROPPED_SINCE,
+	FOUND
+};
+
+//! A top-level column at the snapshot that a query reads
+struct DuckLakeReadColumn {
+	idx_t id;
+	string name;
+};
+
 //! The tags of one DuckLake table, as visible at the latest snapshot of its catalog
 struct DuckLakeTableTags {
-	//! Whether the snapshot that the query reads is in the metadata. It is not when the transaction changed the
-	//! schema of the catalog, or when an AT clause names no snapshot
-	bool snapshot_found = false;
-	//! Whether the table exists in the metadata at the snapshot the query reads
-	bool found = false;
-	//! The name of the table at the latest snapshot (empty when it no longer exists)
+	DuckLakeTableStatus status = DuckLakeTableStatus::SNAPSHOT_MISSING;
+	//! The name of the table at the latest snapshot (when FOUND)
 	string latest_schema;
 	string latest_table;
 	vector<MetadataTag> table_tags;
-	//! Top-level column names in order, at the snapshot the query reads
-	vector<string> read_column_names;
-	//! Top-level column name, at the snapshot the query reads -> column id
-	case_insensitive_map_t<idx_t> column_ids;
+	//! Top-level columns in order, at the snapshot the query reads
+	vector<DuckLakeReadColumn> read_columns;
 	//! Top-level column id -> its name at the latest snapshot
 	unordered_map<idx_t, string> latest_column_names;
 	//! Top-level column id -> the tags on it or on one of its nested fields

@@ -100,3 +100,19 @@ query II con_tz
 SELECT a, b FROM lake.swapped AT (TIMESTAMP => getvariable('before_swap'))
 ----
 NULL	public
+
+# H4: when the times of the snapshots do not increase with their ids (clock skew between writers), the snapshot that
+# DuckLake reads AT a timestamp cannot be derived: such reads are refused, other reads are not
+statement ok con2
+UPDATE __ducklake_metadata_lake.ducklake_snapshot SET snapshot_time = snapshot_time - INTERVAL 1 DAY
+WHERE snapshot_id = (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot)
+
+statement error con_tz
+SELECT a, b FROM lake.swapped AT (TIMESTAMP => getvariable('before_swap'))
+----
+<REGEX>:.*access_policies.*cannot tell the snapshot that table lake.main.swapped is read at.*
+
+query II con_tz
+SELECT b, a FROM lake.swapped
+----
+NULL	public
