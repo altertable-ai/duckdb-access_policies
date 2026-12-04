@@ -7,6 +7,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "ducklake_metadata.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -114,7 +115,7 @@ static bool HasGlobCharacters(const string &component) {
 	return component.find_first_of("*?[") != string::npos;
 }
 
-//! Whether a normalized pattern can match the normalized path or a path under it
+//! Whether a normalized pattern can match the normalized path, a path under it, or a directory above it
 static bool PatternReaches(const string &pattern, const string &path) {
 	if (StringUtil::StartsWith(pattern, REMOTE_PREFIX) != StringUtil::StartsWith(path, REMOTE_PREFIX)) {
 		return false;
@@ -123,8 +124,8 @@ static bool PatternReaches(const string &pattern, const string &path) {
 	auto path_components = SplitComponents(path);
 	for (idx_t i = 0; i < path_components.size(); i++) {
 		if (i >= pattern_components.size()) {
-			// the pattern only names paths above the closed path
-			return false;
+			// the pattern names a directory above the closed path, and directories are read and written recursively
+			return true;
 		}
 		auto &component = pattern_components[i];
 		if (component.find("**") != string::npos || component.find('{') != string::npos) {
@@ -191,9 +192,9 @@ void PathGuard::Check(const string &path, const string &what) {
 	for (auto &candidate : Normalize(context, path)) {
 		for (auto &closed_path : closed_paths) {
 			if (PatternReaches(candidate, closed_path.path)) {
-				throw PermissionException("access_policies: %s is refused: \"%s\" is in %s, which cannot be read or "
-				                          "written directly while policies are set",
-				                          what, path, closed_path.description);
+				throw PermissionException(PolicyError::Format("%s is refused: \"%s\" is in %s, which cannot be read or "
+				                                              "written directly while policies are set",
+				                                              what, path, closed_path.description));
 			}
 		}
 	}

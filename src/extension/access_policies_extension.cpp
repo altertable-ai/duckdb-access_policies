@@ -7,7 +7,9 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "duckdb/planner/planner_extension.hpp"
-#include "function_guard.hpp"
+#include "bind_wrappers.hpp"
+#include "function_rules.hpp"
+#include "setting_rules.hpp"
 #include "policy_enforcement.hpp"
 #include "policy_functions.hpp"
 #include "session_state.hpp"
@@ -18,7 +20,7 @@ namespace duckdb {
 class AccessPoliciesExtensionCallback : public ExtensionCallback {
 public:
 	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
-		FunctionGuard::WrapTableFunctions(db);
+		BindWrappers::WrapTableFunctions(db);
 	}
 };
 
@@ -32,6 +34,8 @@ static void LoadInternal(ExtensionLoader &loader) {
 	                          LogicalType::VARCHAR, Value(), SetAccessPolicies, SetScope::SESSION);
 
 	RegisterPolicyFunctions(loader);
+	FunctionRules::Register(loader);
+	SettingRules::Register(loader);
 
 	PlannerExtension planner_extension;
 	planner_extension.pre_bind_function = PolicyEnforcement::PreBind;
@@ -39,7 +43,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension::Register(config, std::move(planner_extension));
 
 	ExtensionCallback::Register(config, make_shared_ptr<AccessPoliciesExtensionCallback>());
-	FunctionGuard::WrapTableFunctions(db);
+	BindWrappers::WrapTableFunctions(db);
 }
 
 void AccessPoliciesExtension::Load(ExtensionLoader &loader) {

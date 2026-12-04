@@ -10,12 +10,5 @@ to newer versions:
   `StatementType` and `LogicalOperatorType`, so a new one is flagged and has to be classified.
 
 # API changes
-DuckDB extensions built with this extension template are built against the internal C++ API of DuckDB. This API is not guaranteed to be stable.
-What this means for extension development is that when updating your extensions DuckDB target version using the above steps, you may run into the fact that your extension no longer builds properly.
-
-Currently, DuckDB does not (yet) provide a specific change log for these API changes, but it is generally not too hard to figure out what has changed.
-
-For figuring out how and why the C++ API changed, we recommend using the following resources:
-- DuckDB's [Release Notes](https://github.com/duckdb/duckdb/releases)
-- DuckDB's history of [Core extension patches](https://github.com/duckdb/duckdb/commits/main/.github/patches/extensions)
-- The git history of the relevant C++ Header file of the API that has changed
+The extension uses DuckDB's internal C++ API, which changes between versions without a change log. When a bump breaks
+the build, the history of the header that changed and DuckDB's release notes usually show what replaced it.

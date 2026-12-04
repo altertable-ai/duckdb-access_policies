@@ -1,5 +1,6 @@
 #include "policy_sql.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
@@ -16,7 +17,8 @@
 #include "duckdb/parser/tableref/expressionlistref.hpp"
 #include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/subqueryref.hpp"
-#include "policy_config.hpp"
+#include "policy_catalog.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -29,13 +31,13 @@ string Describe(PolicySQLKind kind, const string &policy) {
 }
 
 [[noreturn]] void ThrowInvalid(PolicySQLKind kind, const string &policy, const string &reason) {
-	throw InvalidInputException("Invalid value for \"%s\": %s %s", ACCESS_POLICIES_SETTING, Describe(kind, policy),
-	                            reason);
+	PolicyError::InvalidSetting(Describe(kind, policy) + " " + reason);
 }
 
 class PolicySQLChecker {
 public:
-	PolicySQLChecker(PolicySQLKind kind_p, const string &policy_p) : kind(kind_p), policy(policy_p) {
+	PolicySQLChecker(ClientContext &context_p, PolicySQLKind kind_p, const string &policy_p)
+	    : context(context_p), kind(kind_p), policy(policy_p) {
 	}
 
 	//! Fails closed: an expression class that is not known to be safe is refused
@@ -112,14 +114,39 @@ private:
 		ThrowInvalid(kind, policy, reason);
 	}
 
-	//! Functions always resolve to built-in functions, so that a macro the user creates cannot stand in for one
+	//! Functions always resolve to built-in functions, so that a macro the user creates cannot stand in for one. A
+	//! function the policy may not call (see policy_catalog.hpp) is refused here, when the policies are set; the
+	//! functions that built-in macros call are checked as the policy is bound
 	template <class T>
 	void QualifyFunction(T &function) {
-		auto function_name = StringUtil::Lower(function.GetQualifiedName().Name().GetIdentifierName());
-		if (function_name == "getvariable" || function_name == "current_setting") {
-			Fail("cannot call " + function_name + ": its value can be changed by the user of the connection");
-		}
 		QualifyBuiltIn(function, "function");
+		auto &name = function.GetQualifiedName();
+		auto entry = LookupBuiltIn(name);
+		if (!entry) {
+			Fail("calls function " + name.Name().GetIdentifierName() + ", which is not a built-in function");
+		}
+		CheckEntry(*entry);
+	}
+
+	//! The scalar, aggregate or window function, or macro, of the system catalog with this name
+	optional_ptr<CatalogEntry> LookupBuiltIn(const QualifiedName &name) {
+		auto &system = Catalog::GetSystemCatalog(context);
+		// scalar functions and macros share a catalog set
+		for (auto type : {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::AGGREGATE_FUNCTION_ENTRY,
+		                  CatalogType::WINDOW_FUNCTION_ENTRY}) {
+			auto entry = system.GetEntry(context, type, name.Schema(), name.Name(), OnEntryNotFound::RETURN_NULL);
+			if (entry) {
+				return entry;
+			}
+		}
+		return nullptr;
+	}
+
+	void CheckEntry(CatalogEntry &entry) {
+		auto refusal = PolicyCatalog::Refusal(entry);
+		if (refusal) {
+			Fail(*refusal);
+		}
 	}
 
 	//! Pins a function or type name to the system catalog, where only built-in functions and types live
@@ -230,12 +257,13 @@ private:
 		}
 	}
 
+	ClientContext &context;
 	PolicySQLKind kind;
 	const string &policy;
 };
 
 //! Parses with the default parser options, which the session cannot change, and checks the expression
-PolicyExpression Prepare(PolicySQLKind kind, const string &sql, const string &policy) {
+PolicyExpression Prepare(ClientContext &context, PolicySQLKind kind, const string &sql, const string &policy) {
 	vector<unique_ptr<ParsedExpression>> expressions;
 	try {
 		auto parser = Parser::GetBuiltinParser();
@@ -247,26 +275,18 @@ PolicyExpression Prepare(PolicySQLKind kind, const string &sql, const string &po
 	if (expressions.size() != 1) {
 		ThrowInvalid(kind, policy, "must be a single SQL expression");
 	}
-	PolicySQLChecker(kind, policy).CheckExpression(*expressions[0]);
+	PolicySQLChecker(context, kind, policy).CheckExpression(*expressions[0]);
 	return PolicyExpression {shared_ptr<const ParsedExpression>(std::move(expressions[0]))};
 }
 
 } // namespace
 
-PolicyExpression PolicySQL::PrepareMask(const string &sql, const string &policy) {
-	return Prepare(PolicySQLKind::MASK, sql, policy);
+PolicyExpression PolicySQL::PrepareMask(ClientContext &context, const string &sql, const string &policy) {
+	return Prepare(context, PolicySQLKind::MASK, sql, policy);
 }
 
-PolicyExpression PolicySQL::PrepareFilter(const string &sql, const string &policy) {
-	return Prepare(PolicySQLKind::FILTER, sql, policy);
-}
-
-void PolicySQL::RethrowBindError(std::exception &ex, const string &what) {
-	ErrorData error(ex);
-	if (error.Type() == ExceptionType::PERMISSION || error.Type() == ExceptionType::INTERRUPT) {
-		throw;
-	}
-	throw BinderException("access_policies: cannot apply %s: %s", what, error.RawMessage());
+PolicyExpression PolicySQL::PrepareFilter(ClientContext &context, const string &sql, const string &policy) {
+	return Prepare(context, PolicySQLKind::FILTER, sql, policy);
 }
 
 } // namespace duckdb

@@ -6,7 +6,8 @@
 // The SQL of masks and row filters, parsed and checked once, when the policies are set. Checking makes it independent
 // of the session: functions and types resolve to built-in ones only, and tables must be named with their catalog and
 // schema, so that nothing the user of the connection creates (macros, temporary tables, CTEs, the search path) can
-// change what a policy does.
+// change what a policy does. The functions a policy may call are those of policy_catalog.hpp, which also restricts the
+// binders that bind policies.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -24,12 +25,9 @@ struct PolicyExpression {
 class PolicySQL {
 public:
 	//! A mask may use val, constants and built-in scalar functions
-	static PolicyExpression PrepareMask(const string &sql, const string &policy);
+	static PolicyExpression PrepareMask(ClientContext &context, const string &sql, const string &policy);
 	//! A row filter may also use subqueries over tables named with their catalog and schema
-	static PolicyExpression PrepareFilter(const string &sql, const string &policy);
-	//! Rethrows an error from binding the SQL of a policy, naming what it was applied to (`mask "m" to column t.c`).
-	//! Refusals and interruptions are rethrown as they are
-	[[noreturn]] static void RethrowBindError(std::exception &ex, const string &what);
+	static PolicyExpression PrepareFilter(ClientContext &context, const string &sql, const string &policy);
 };
 
 } // namespace duckdb

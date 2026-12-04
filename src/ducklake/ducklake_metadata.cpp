@@ -3,8 +3,12 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/main/client_context_state.hpp"
 #include "duckdb/main/connection.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/prepared_statement.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -27,21 +31,6 @@ static string MetadataCatalogName(AttachedDatabase &ducklake) {
 	return name ? *name : DUCKLAKE_METADATA_PREFIX + ducklake.GetName().GetIdentifierName();
 }
 
-bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &catalog_name) {
-	if (StringUtil::StartsWith(StringUtil::Lower(catalog_name), DUCKLAKE_METADATA_PREFIX)) {
-		return true;
-	}
-	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
-		if (database->IsSystem() || !IsDuckLake(database->GetCatalog())) {
-			continue;
-		}
-		if (StringUtil::CIEquals(MetadataCatalogName(*database), catalog_name)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 //! The catalog and schema that hold the metadata tables of a DuckLake catalog, quoted
 struct MetadataLocation {
 	string catalog;
@@ -52,42 +41,150 @@ struct MetadataLocation {
 	}
 };
 
+static constexpr const char *SNAPSHOT_TABLE = "ducklake_snapshot";
+
+[[noreturn]] static void RefuseMissingMetadata(AttachedDatabase &ducklake, const string &catalog) {
+	throw PermissionException(PolicyError::Format(
+	    "cannot find the metadata of DuckLake catalog \"%s\" in catalog \"%s\", so its policies cannot be checked "
+	    "(give METADATA_CATALOG and METADATA_SCHEMA to ATTACH, not only in a secret)",
+	    ducklake.GetName().GetIdentifierName(), catalog));
+}
+
+//! Where the metadata of a DuckLake catalog is, from its ATTACH options. DuckLake also takes them from a secret, which
+//! is not recorded with the catalog: the location is refused unless it holds DuckLake metadata
 static MetadataLocation GetMetadataLocation(ClientContext &context, AttachedDatabase &ducklake) {
 	MetadataLocation location;
 	location.catalog = MetadataCatalogName(ducklake);
-	auto schema = GetAttachOption(ducklake, "metadata_schema");
-	if (schema) {
-		location.schema = *schema;
-		return location;
-	}
 	auto metadata_catalog = Catalog::GetCatalogEntry(context, Identifier(location.catalog));
 	if (!metadata_catalog) {
-		throw InvalidInputException("access_policies: cannot find the metadata catalog \"%s\" of DuckLake catalog "
-		                            "\"%s\"",
-		                            location.catalog, ducklake.GetName().GetIdentifierName());
+		RefuseMissingMetadata(ducklake, location.catalog);
 	}
+	auto schema = GetAttachOption(ducklake, "metadata_schema");
 	auto default_schema = metadata_catalog->GetDefaultSchema();
-	location.schema = default_schema ? default_schema->GetIdentifierName() : string(DEFAULT_SCHEMA);
+	if (!schema && !default_schema) {
+		RefuseMissingMetadata(ducklake, location.catalog);
+	}
+	location.schema = schema ? *schema : default_schema->GetIdentifierName();
+	QualifiedName snapshot_table(Identifier(location.catalog), Identifier(location.schema), Identifier(SNAPSHOT_TABLE));
+	if (!Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, snapshot_table),
+	                       OnEntryNotFound::RETURN_NULL)) {
+		RefuseMissingMetadata(ducklake, location.catalog);
+	}
 	return location;
 }
 
-//! Runs a query on a connection of the extension's own, and calls `row` for every row of the result. The connection
-//! has no policies, so the refusals that apply to the user's connection do not apply to it
-static void InternalQuery(ClientContext &context, const string &sql, const string &what,
-                          const std::function<void(DataChunk &chunk, idx_t row)> &row) {
-	Connection connection(*context.db);
-	auto result = connection.Query(sql);
+bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &catalog_name) {
+	if (StringUtil::StartsWith(StringUtil::Lower(catalog_name), DUCKLAKE_METADATA_PREFIX)) {
+		return true;
+	}
+	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
+		if (!database->IsSystem() && IsDuckLake(database->GetCatalog()) &&
+		    StringUtil::CIEquals(MetadataCatalogName(*database), catalog_name)) {
+			return true;
+		}
+	}
+	// a metadata catalog named elsewhere (in a secret) is told by what it holds
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(catalog_name));
+	if (!catalog || catalog->IsSystemCatalog() || IsDuckLake(*catalog)) {
+		return false;
+	}
+	// the schemas are listed first: looking an entry up while they are scanned would wait on the scan
+	vector<Identifier> schemas;
+	catalog->ScanSchemas(context, [&](SchemaCatalogEntry &schema) { schemas.push_back(schema.name); });
+	for (auto &schema : schemas) {
+		QualifiedName snapshot_table(Identifier(catalog_name), schema, Identifier(SNAPSHOT_TABLE));
+		if (Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, snapshot_table),
+		                      OnEntryNotFound::RETURN_NULL)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! The connection of the extension's own that reads the metadata for a session. It has no policies, so the refusals
+//! that apply to the session do not apply to it. It is kept with the session, so that reads do not each open one.
+//!
+//! Nothing that a session can create or set reaches its SQL: names resolve to built-in functions before the macros
+//! of the default database (which every connection can create), and the settings that change what the SQL computes
+//! are pinned for the connection, whatever their global values
+class InternalConnection : public ClientContextState {
+public:
+	explicit InternalConnection(DatabaseInstance &db) : connection(db) {
+		for (auto setting :
+		     {"search_path = 'system.main'", "default_order = 'ASC'", "default_null_order = 'NULLS_LAST'",
+		      "default_collation = ''", "integer_division = false", "errors_as_json = false"}) {
+			auto result = connection.Query(StringUtil::Format("SET SESSION %s", setting));
+			if (result->HasError()) {
+				throw InternalException(
+				    PolicyError::Format("cannot set %s on the metadata connection: %s", setting, result->GetError()));
+			}
+		}
+	}
+
+	static Connection &Get(ClientContext &context) {
+		return context.registered_state
+		    ->GetOrCreate<InternalConnection>("access_policies_internal_connection", *context.db)
+		    ->connection;
+	}
+
+private:
+	Connection connection;
+};
+
+//! A row of a query result, whose columns are read by name
+class ResultRow {
+public:
+	ResultRow(const vector<Identifier> &names_p, DataChunk &chunk_p, idx_t row_p)
+	    : names(names_p), chunk(chunk_p), row(row_p) {
+	}
+
+	Value Get(const string &name) const {
+		for (idx_t i = 0; i < names.size(); i++) {
+			if (names[i].GetIdentifierName() == name) {
+				return chunk.GetValue(i, row);
+			}
+		}
+		throw InternalException(PolicyError::Format("unexpected metadata query result: no column \"%s\"", name));
+	}
+
+private:
+	const vector<Identifier> &names;
+	DataChunk &chunk;
+	idx_t row;
+};
+
+//! A field of a struct value, by name
+static const Value &Field(const Value &value, const string &name) {
+	auto &fields = StructType::GetChildTypes(value.type());
+	for (idx_t i = 0; i < fields.size(); i++) {
+		if (fields[i].first == name) {
+			return StructValue::GetChildren(value)[i];
+		}
+	}
+	throw InternalException(PolicyError::Format("unexpected metadata query result: no field \"%s\"", name));
+}
+
+//! Runs a query on the internal connection and calls `row` for every row of the result
+static void InternalQuery(ClientContext &context, const string &sql, vector<Value> parameters, const string &what,
+                          const std::function<void(const ResultRow &row)> &row) {
+	auto refuse = [&](const string &error) {
+		throw InvalidInputException(PolicyError::Format("cannot read %s, so the query is refused: %s", what, error));
+	};
+	auto statement = InternalConnection::Get(context).Prepare(sql);
+	if (statement->HasError()) {
+		refuse(statement->GetError());
+	}
+	auto result = statement->Execute(parameters);
 	while (!result->HasError()) {
 		auto chunk = result->Fetch();
 		if (!chunk || chunk->size() == 0) {
 			return;
 		}
 		for (idx_t i = 0; i < chunk->size(); i++) {
-			row(*chunk, i);
+			row(ResultRow(result->GetNames(), *chunk, i));
 		}
 	}
-	throw InvalidInputException("access_policies: cannot read %s, so the query is refused: %s", what,
-	                            result->GetError());
+	refuse(result->GetError());
 }
 
 vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDatabase &ducklake) {
@@ -98,9 +195,9 @@ vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDa
 	}
 	auto name = ducklake.GetName().GetIdentifierName();
 	auto sql = "SELECT data_path FROM ducklake_settings(" + SQLString::ToString(name) + ")";
-	InternalQuery(context, sql, StringUtil::Format("the data path of DuckLake catalog \"%s\"", name),
-	              [&](DataChunk &chunk, idx_t row) {
-		              auto value = chunk.GetValue(0, row);
+	InternalQuery(context, sql, {}, StringUtil::Format("the data path of DuckLake catalog \"%s\"", name),
+	              [&](const ResultRow &row) {
+		              auto value = row.Get("data_path");
 		              if (!value.IsNull() && !value.ToString().empty()) {
 			              result.push_back(value.ToString());
 		              }
@@ -111,26 +208,101 @@ vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDa
 //===--------------------------------------------------------------------===//
 // Tags
 //===--------------------------------------------------------------------===//
-// One row per request. `{metadata}` is the location of the metadata tables and `{requests}` the requested tables.
+TableVersion TableVersion::Parse(ClientContext &context, const string &unit, const Value &value,
+                                 const string &table_name) {
+	if (StringUtil::CIEquals(unit, "version")) {
+		return {VersionUnit::VERSION, value.DefaultCastAs(LogicalType::BIGINT)};
+	}
+	if (StringUtil::CIEquals(unit, "timestamp")) {
+		return {VersionUnit::TIMESTAMP, value.CastAs(context, LogicalType::TIMESTAMP_TZ)};
+	}
+	throw NotImplementedException(
+	    PolicyError::Format("cannot enforce policies on a read of %s AT (%s)", table_name, unit));
+}
+
+bool TableVersion::operator==(const TableVersion &other) const {
+	return unit == other.unit && Value::NotDistinctFrom(value, other.value);
+}
+
+//! The type of a request, given to READ_TAGS_SQL as a list
+static LogicalType RequestType() {
+	child_list_t<LogicalType> fields {{"request_id", LogicalType::UBIGINT},
+	                                  {"schema_name", LogicalType::VARCHAR},
+	                                  {"table_name", LogicalType::VARCHAR},
+	                                  {"at_version", LogicalType::BIGINT},
+	                                  {"at_time", LogicalType::TIMESTAMP_TZ}};
+	return LogicalType::STRUCT(std::move(fields));
+}
+
+static Value RequestValue(idx_t index, const DuckLakeTableRequest &request) {
+	Value at_version(LogicalType::BIGINT);
+	Value at_time(LogicalType::TIMESTAMP_TZ);
+	if (request.version) {
+		switch (request.version->unit) {
+		case VersionUnit::VERSION:
+			at_version = request.version->value;
+			break;
+		case VersionUnit::TIMESTAMP:
+			at_time = request.version->value;
+			break;
+		}
+	}
+	return Value::STRUCT(RequestType(), {Value::UBIGINT(index), Value(request.schema), Value(request.table),
+	                                     std::move(at_version), std::move(at_time)});
+}
+
+//! The common table expressions that READ_TAGS_SQL reads: the metadata tables of the catalog, and the requests ($2)
+static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake) {
+	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
+	auto table = [&](const char *name, const char *metadata_table, const char *filter) {
+		return StringUtil::Format("%s AS (FROM %s%s%s),\n", name, prefix, metadata_table, filter);
+	};
+	// comments are stored as tags named "comment": they are not tags for the policies
+	return table("snapshots", "ducklake_snapshot", "") + table("schemas", "ducklake_schema", "") +
+	       table("tables", "ducklake_table", "") + table("columns", "ducklake_column", "") +
+	       table("table_tags", "ducklake_tag", " WHERE key <> 'comment'") +
+	       table("column_tags", "ducklake_column_tag", " WHERE key <> 'comment'") +
+	       StringUtil::Format("requests AS (SELECT unnest($2::%s[], recursive := true)),\n", RequestType().ToString());
+}
+
+// One row per request. $1 is the schema version of the transaction: a table read without an AT clause is found by its
+// name at the last snapshot with that schema version.
+//
+// DuckLake reads AT a timestamp the latest snapshot by time at or before it, among the snapshots committed when the
+// transaction started; which those are is not in the metadata. The read is resolved at the last snapshot at or before
+// the timestamp, and only when every snapshot DuckLake could pick has the same tables and columns: snapshot times
+// increase with snapshot ids, $1 is a committed schema version (the transaction changed no schema), and the snapshot
+// has no later schema version than $1. Otherwise the read is refused. AT a version needs none of this: DuckLake reads
+// that snapshot, or fails.
+//
 // A version of an entry is visible at snapshot s when begin_snapshot <= s < end_snapshot (end_snapshot NULL: still
-// current). Comments are stored as tags named "comment": they are not tags for the policies.
+// current).
 static constexpr const char *READ_TAGS_SQL = R"(
-WITH RECURSIVE
-snapshots AS (FROM {metadata}ducklake_snapshot),
-schemas AS (FROM {metadata}ducklake_schema),
-tables AS (FROM {metadata}ducklake_table),
-columns AS (FROM {metadata}ducklake_column),
-table_tags AS (FROM {metadata}ducklake_tag WHERE key <> 'comment'),
-column_tags AS (FROM {metadata}ducklake_column_tag WHERE key <> 'comment'),
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
-requests(request_id, schema_name, table_name, at_version, at_time) AS (VALUES {requests}),
+-- whether snapshot times strictly increase with snapshot ids
+ordered AS (
+	SELECT coalesce(bool_and(snapshot_time > previous), true) AS increasing
+	FROM (SELECT snapshot_time::TIMESTAMPTZ AS snapshot_time,
+	             lag(snapshot_time::TIMESTAMPTZ) OVER (ORDER BY snapshot_id ASC) AS previous
+	      FROM snapshots)
+),
 -- the snapshot that each request reads
-reads AS (
-	SELECT request_id, schema_name, table_name,
+picks AS (
+	SELECT request_id, schema_name, table_name, at_time IS NOT NULL AS by_time,
 		CASE WHEN at_version IS NOT NULL THEN at_version
-		     WHEN at_time IS NOT NULL THEN (SELECT max(snapshot_id) FROM snapshots WHERE snapshot_time <= at_time)
-		     ELSE (SELECT snapshot_id FROM latest) END AS snapshot_id
+		     WHEN at_time IS NOT NULL THEN (SELECT max(snapshot_id) FROM snapshots
+		                                    WHERE snapshot_time::TIMESTAMPTZ <= at_time)
+		     ELSE (SELECT max(snapshot_id) FROM snapshots WHERE schema_version = $1) END AS snapshot_id
 	FROM requests
+),
+reads AS (
+	SELECT p.request_id, p.schema_name, p.table_name, p.snapshot_id,
+		p.by_time AND p.snapshot_id IS NOT NULL AND NOT (
+			(SELECT increasing FROM ordered)
+			AND EXISTS (SELECT 1 FROM snapshots WHERE schema_version = $1)
+			AND (SELECT schema_version FROM snapshots WHERE snapshot_id = p.snapshot_id) <= $1
+		) AS ambiguous
+	FROM picks p
 ),
 -- the table that each request reads, by its name at that snapshot
 read_tables AS (
@@ -153,6 +325,8 @@ column_roots(table_id, column_id, root_id) AS (
 )
 SELECT
 	r.request_id,
+	r.ambiguous AS snapshot_ambiguous,
+	r.snapshot_id IS NOT NULL AS snapshot_found,
 	rt.table_id IS NOT NULL AS found,
 	(SELECT {'schema_name': s.schema_name, 'table_name': t.table_name}
 	 FROM tables t, schemas s, latest
@@ -165,7 +339,7 @@ SELECT
 	 WHERE g.object_id = rt.table_id
 		AND g.begin_snapshot <= latest.snapshot_id AND (g.end_snapshot IS NULL OR latest.snapshot_id < g.end_snapshot)
 	) AS table_tags,
-	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name})
+	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name} ORDER BY c.column_order ASC)
 	 FROM columns c
 	 WHERE c.table_id = rt.table_id AND c.parent_column IS NULL
 		AND c.begin_snapshot <= rt.snapshot_id AND (c.end_snapshot IS NULL OR rt.snapshot_id < c.end_snapshot)
@@ -184,34 +358,13 @@ SELECT
 FROM reads r LEFT JOIN read_tables rt USING (request_id)
 )";
 
-//! A row of VALUES for the request: (request_id, schema_name, table_name, at_version, at_time)
-static string RequestRow(AttachedDatabase &ducklake, idx_t index, const DuckLakeTableRequest &request) {
-	string at_version = "NULL::BIGINT";
-	string at_time = "NULL::TIMESTAMPTZ";
-	if (request.version) {
-		auto &version = *request.version;
-		if (StringUtil::CIEquals(version.unit, "version")) {
-			at_version = version.value.DefaultCastAs(LogicalType::BIGINT).ToSQLString();
-		} else if (StringUtil::CIEquals(version.unit, "timestamp")) {
-			at_time = version.value.DefaultCastAs(LogicalType::TIMESTAMP_TZ).ToSQLString();
-		} else {
-			throw NotImplementedException("access_policies: cannot enforce policies on a read of %s.%s.%s AT (%s)",
-			                              ducklake.GetName().GetIdentifierName(), request.schema, request.table,
-			                              version.unit);
-		}
-	}
-	return StringUtil::Format("(%llu, %s, %s, %s, %s)", static_cast<uint64_t>(index),
-	                          SQLString::ToString(request.schema), SQLString::ToString(request.table), at_version,
-	                          at_time);
-}
-
 //! A tag from a {key, value, ...} struct
-static DuckLakeTag DecodeTag(const Value &entry) {
-	auto &fields = StructValue::GetChildren(entry);
-	DuckLakeTag tag;
-	tag.key = fields[0].ToString();
-	if (!fields[1].IsNull()) {
-		tag.value = fields[1].ToString();
+static MetadataTag DecodeTag(const Value &entry) {
+	MetadataTag tag;
+	tag.key = Field(entry, "key").ToString();
+	auto &value = Field(entry, "value");
+	if (!value.IsNull()) {
+		tag.value = value.ToString();
 	}
 	return tag;
 }
@@ -225,32 +378,38 @@ static const vector<Value> &ListEntries(const Value &list) {
 //! Calls `column` with the id and name of every column in a list of {column_id, column_name}
 static void DecodeColumns(const Value &list, const std::function<void(idx_t id, const string &name)> &column) {
 	for (auto &entry : ListEntries(list)) {
-		auto &fields = StructValue::GetChildren(entry);
-		column(fields[0].GetValue<idx_t>(), fields[1].ToString());
+		column(Field(entry, "column_id").GetValue<idx_t>(), Field(entry, "column_name").ToString());
 	}
 }
 
-static DuckLakeTableTags DecodeTable(DataChunk &chunk, idx_t row) {
+static DuckLakeTableTags DecodeTable(const ResultRow &row) {
 	DuckLakeTableTags table;
-	table.found = chunk.GetValue(1, row).GetValue<bool>();
-	auto latest_name = chunk.GetValue(2, row);
-	if (!latest_name.IsNull()) {
-		auto &fields = StructValue::GetChildren(latest_name);
-		table.latest_schema = fields[0].ToString();
-		table.latest_table = fields[1].ToString();
+	auto latest_name = row.Get("latest_name");
+	if (row.Get("snapshot_ambiguous").GetValue<bool>()) {
+		table.status = DuckLakeTableStatus::SNAPSHOT_AMBIGUOUS;
+	} else if (!row.Get("snapshot_found").GetValue<bool>()) {
+		table.status = DuckLakeTableStatus::SNAPSHOT_MISSING;
+	} else if (!row.Get("found").GetValue<bool>()) {
+		table.status = DuckLakeTableStatus::TABLE_MISSING;
+	} else if (latest_name.IsNull()) {
+		table.status = DuckLakeTableStatus::DROPPED_SINCE;
+	} else {
+		table.status = DuckLakeTableStatus::FOUND;
+		table.latest_schema = Field(latest_name, "schema_name").ToString();
+		table.latest_table = Field(latest_name, "table_name").ToString();
 	}
-	auto table_tags = chunk.GetValue(3, row);
+	auto table_tags = row.Get("table_tags");
 	for (auto &entry : ListEntries(table_tags)) {
 		table.table_tags.push_back(DecodeTag(entry));
 	}
-	auto read_columns = chunk.GetValue(4, row);
-	DecodeColumns(read_columns, [&](idx_t id, const string &name) { table.column_ids[name] = id; });
-	auto latest_columns = chunk.GetValue(5, row);
-	DecodeColumns(latest_columns, [&](idx_t id, const string &name) { table.latest_column_names[id] = name; });
-	auto column_tags = chunk.GetValue(6, row);
+	DecodeColumns(row.Get("read_columns"), [&](idx_t id, const string &name) {
+		table.read_columns.push_back({id, name});
+	});
+	DecodeColumns(row.Get("latest_columns"),
+	              [&](idx_t id, const string &name) { table.latest_column_names[id] = name; });
+	auto column_tags = row.Get("column_tags");
 	for (auto &entry : ListEntries(column_tags)) {
-		auto column_id = StructValue::GetChildren(entry)[2].GetValue<idx_t>();
-		table.column_tags[column_id].push_back(DecodeTag(entry));
+		table.column_tags[Field(entry, "column_id").GetValue<idx_t>()].push_back(DecodeTag(entry));
 	}
 	return table;
 }
@@ -261,23 +420,27 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	if (tables.empty()) {
 		return result;
 	}
-	vector<string> rows;
+	vector<Value> requests;
 	for (idx_t i = 0; i < tables.size(); i++) {
-		rows.push_back(RequestRow(ducklake, i, tables[i]));
+		requests.push_back(RequestValue(i, tables[i]));
 	}
-	auto sql = StringUtil::Replace(READ_TAGS_SQL, "{metadata}", GetMetadataLocation(context, ducklake).Prefix());
-	sql = StringUtil::Replace(sql, "{requests}", StringUtil::Join(rows, ", "));
+	// the transaction's schema version: one it made itself is not in the metadata, so nothing is found at it
+	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
+	vector<Value> parameters {schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
+	                                                   : Value(LogicalType::BIGINT),
+	                          Value::LIST(RequestType(), std::move(requests))};
 
+	auto sql = "WITH RECURSIVE\n" + ReadTagsInputs(context, ducklake) + READ_TAGS_SQL;
 	auto catalog_name = ducklake.GetName().GetIdentifierName();
-	InternalQuery(context, sql, StringUtil::Format("the tags of DuckLake catalog \"%s\"", catalog_name),
-	              [&](DataChunk &chunk, idx_t row) {
-		              auto request = chunk.GetValue(0, row).GetValue<idx_t>();
+	InternalQuery(context, sql, std::move(parameters),
+	              StringUtil::Format("the tags of DuckLake catalog \"%s\"", catalog_name), [&](const ResultRow &row) {
+		              auto request = row.Get("request_id").GetValue<idx_t>();
 		              if (request >= tables.size()) {
-			              throw InternalException("access_policies: unexpected row in the tags of DuckLake catalog "
-			                                      "\"%s\"",
-			                                      catalog_name);
+			              throw InternalException(PolicyError::Format("unexpected row in the tags of DuckLake catalog "
+			                                                          "\"%s\"",
+			                                                          catalog_name));
 		              }
-		              result[request] = DecodeTable(chunk, row);
+		              result[request] = DecodeTable(row);
 	              });
 	return result;
 }

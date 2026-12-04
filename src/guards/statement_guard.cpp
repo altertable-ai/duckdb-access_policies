@@ -1,12 +1,15 @@
 #include "statement_guard.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
@@ -21,16 +24,18 @@
 #include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
+#include "duckdb/planner/operator/logical_pragma.hpp"
+#include "duckdb/planner/operator/logical_reset.hpp"
+#include "duckdb/planner/operator/logical_set.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/parsed_data/bound_create_table_info.hpp"
 #include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
+#include "function_rules.hpp"
+#include "policy_errors.hpp"
+#include "setting_rules.hpp"
 
 namespace duckdb {
-
-[[noreturn]] static void Refuse(const string &what, const string &reason) {
-	throw PermissionException("access_policies: %s is refused while policies are set: %s", what, reason);
-}
 
 //===--------------------------------------------------------------------===//
 // Statements refused outright
@@ -89,11 +94,11 @@ static const char *RefusalReason(StatementType type) {
 [[noreturn]] static void RefuseStatement(StatementType type) {
 	auto reason = RefusalReason(type);
 	D_ASSERT(reason);
-	Refuse(StatementTypeToString(type), reason);
+	PolicyError::Refuse(StatementTypeToString(type), reason);
 }
 
 [[noreturn]] static void RefuseTrigger() {
-	Refuse("CREATE TRIGGER", "a trigger runs its statements in the connections of other users");
+	PolicyError::Refuse("CREATE TRIGGER", "a trigger runs its statements in the connections of other users");
 }
 
 //===--------------------------------------------------------------------===//
@@ -101,9 +106,7 @@ static const char *RefusalReason(StatementType type) {
 //===--------------------------------------------------------------------===//
 static void CheckNotMetadataCatalog(ClientContext &context, const string &catalog, const string &what) {
 	if (DuckLakeMetadata::IsMetadataCatalog(context, catalog)) {
-		throw PermissionException("access_policies: %s is refused while policies are set: \"%s\" is the metadata "
-		                          "catalog of a DuckLake catalog",
-		                          what, catalog);
+		PolicyError::Refuse(what, StringUtil::Format("\"%s\" is the metadata catalog of a DuckLake catalog", catalog));
 	}
 }
 
@@ -111,24 +114,72 @@ void StatementGuard::CheckNotMetadata(ClientContext &context, TableCatalogEntry 
 	CheckNotMetadataCatalog(context, table.ParentCatalog().GetName().GetIdentifierName(), what);
 }
 
-//! The catalog a possibly unqualified name refers to ("a.b" may name a schema or a catalog, as the binder decides)
-static string CatalogOf(ClientContext &context, const QualifiedName &name_p) {
-	auto name = name_p;
-	Binder::BindSchemaOrCatalog(context, name);
-	auto &catalog = name.Catalog();
-	return (catalog.empty() ? DatabaseManager::GetDefaultDatabase(context) : catalog).GetIdentifierName();
+//! What an ALTER, DROP, CREATE OR REPLACE or COPY FROM names
+struct NamedTarget {
+	//! The catalog of the name ("a.b" may name a schema or a catalog, as the binder decides)
+	string catalog;
+	//! The table that the entry it names is, or belongs to (an index), if the entry exists
+	optional_ptr<TableCatalogEntry> table;
+};
+
+static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const QualifiedName &name) {
+	// tables and views share a catalog set: the entry found may be a view
+	auto entry =
+	    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+		return entry->Cast<TableCatalogEntry>();
+	}
+	return nullptr;
 }
 
-//! The table an ALTER, DROP or CREATE OR REPLACE refers to, if it is a table that exists
-static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const QualifiedName &name_p) {
-	try {
-		auto name = name_p;
-		Binder::BindSchemaOrCatalog(context, name);
-		return Catalog::GetEntry<TableCatalogEntry>(context, name, OnEntryNotFound::RETURN_NULL);
-	} catch (CatalogException &) {
-		// the name refers to an entry of another type
-		return nullptr;
+//! What a name of an entry of kind `type` refers to
+static NamedTarget ResolveTarget(ClientContext &context, const QualifiedName &name_p,
+                                 CatalogType type = CatalogType::TABLE_ENTRY) {
+	auto name = name_p;
+	Binder::BindSchemaOrCatalog(context, name);
+	NamedTarget target;
+	target.catalog =
+	    (name.Catalog().empty() ? DatabaseManager::GetDefaultDatabase(context) : name.Catalog()).GetIdentifierName();
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+		target.table = LookupTable(context, name);
+		break;
+	case CatalogType::INDEX_ENTRY: {
+		auto entry =
+		    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::INDEX_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+		if (entry) {
+			auto &index = entry->Cast<IndexCatalogEntry>();
+			target.table = LookupTable(
+			    context, QualifiedName(index.ParentCatalog().GetName(), index.GetSchemaName(), index.GetTableName()));
+		}
+		break;
 	}
+	default:
+		// other entries are not tables, nor part of one
+		break;
+	}
+	return target;
+}
+
+//! The tables of every schema of a catalog
+static vector<reference<TableCatalogEntry>> CatalogTables(ClientContext &context, const string &catalog_name) {
+	vector<reference<TableCatalogEntry>> tables;
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(catalog_name));
+	if (!catalog) {
+		return tables;
+	}
+	// the schemas are listed first: scanning one while they are scanned would wait on the scan
+	vector<reference<SchemaCatalogEntry>> schemas;
+	catalog->ScanSchemas(context, [&](SchemaCatalogEntry &schema) { schemas.push_back(schema); });
+	for (auto &schema : schemas) {
+		schema.get().Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (entry.type == CatalogType::TABLE_ENTRY) {
+				tables.push_back(entry.Cast<TableCatalogEntry>());
+			}
+		});
+	}
+	return tables;
 }
 
 static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
@@ -137,21 +188,21 @@ static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, 
 	writes.push_back({enforcement.resolver.Add(table), what});
 }
 
-//! A write or DDL on an entry by name: checked if the entry is a table
+//! A write or DDL on an entry by name: checked if the entry is a table or part of one
 static void AddWriteByName(EnforcementContext &enforcement, const QualifiedName &name, const string &what,
-                           vector<WriteCheck> &writes) {
-	CheckNotMetadataCatalog(enforcement.context, CatalogOf(enforcement.context, name), what);
-	auto table = LookupTable(enforcement.context, name);
-	if (table) {
-		AddWrite(enforcement, *table, what, writes);
+                           vector<WriteCheck> &writes, CatalogType type = CatalogType::TABLE_ENTRY) {
+	auto target = ResolveTarget(enforcement.context, name, type);
+	CheckNotMetadataCatalog(enforcement.context, target.catalog, what);
+	if (target.table) {
+		AddWrite(enforcement, *target.table, what, writes);
 	}
 }
 
 void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteCheck &write) {
 	auto &table = enforcement.resolver.Get(write.table);
 	if (table.Matched()) {
-		throw PermissionException("access_policies: %s on table %s is refused: the table is protected by %s",
-		                          write.what, table.name, DisplayNames(table.PolicyNames()));
+		throw PermissionException(PolicyError::Format("%s on table %s is refused: the table is protected by %s",
+		                                              write.what, table.name, PolicyError::Names(table.PolicyNames())));
 	}
 }
 
@@ -162,7 +213,7 @@ static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
 	auto what = info.is_from ? "COPY FROM" : "COPY TO";
 	if (info.is_from) {
 		// the file is read while COPY binds, so the table it writes to is checked first
-		auto table = LookupTable(enforcement.context, info.GetQualifiedName());
+		auto table = ResolveTarget(enforcement.context, info.GetQualifiedName()).table;
 		if (table) {
 			vector<WriteCheck> writes;
 			AddWrite(enforcement, *table, what, writes);
@@ -172,7 +223,8 @@ static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
 	string path = info.file_path;
 	if (info.file_path_expression) {
 		if (info.file_path_expression->GetExpressionClass() != ExpressionClass::CONSTANT) {
-			Refuse("COPY with a computed file name", "the file name must be a literal so that it can be checked");
+			PolicyError::Refuse("COPY with a computed file name",
+			                    "the file name must be a literal so that it can be checked");
 		}
 		path = info.file_path_expression->Cast<ConstantExpression>().GetLiteral().ToValue().ToString();
 	}
@@ -206,54 +258,75 @@ static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable
 	if (info.base->on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		AddWriteByName(enforcement, name, "CREATE OR REPLACE TABLE", writes);
 	}
+	// a foreign key checks every value written to the new table against the referenced table
+	for (auto &constraint : info.base->Cast<CreateTableInfo>().constraints) {
+		if (constraint->type != ConstraintType::FOREIGN_KEY) {
+			continue;
+		}
+		auto &foreign_key = constraint->Cast<ForeignKeyConstraint>().info;
+		if (foreign_key.type != ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE) {
+			continue;
+		}
+		auto schema = foreign_key.schema.GetIdentifierName().empty() ? name.Schema() : foreign_key.schema;
+		AddWriteByName(enforcement, QualifiedName(name.Catalog(), schema, foreign_key.table), "FOREIGN KEY reference",
+		               writes);
+	}
 }
 
 static void CheckCreate(EnforcementContext &enforcement, LogicalCreate &create) {
 	auto catalog = create.schema ? create.schema->ParentCatalog().GetName().GetIdentifierName()
-	                             : CatalogOf(enforcement.context, create.info->GetQualifiedName());
+	                             : ResolveTarget(enforcement.context, create.info->GetQualifiedName()).catalog;
 	CheckNotMetadataCatalog(enforcement.context, catalog, "CREATE");
 }
 
 static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vector<WriteCheck> &writes) {
 	auto &info = *alter.info;
 	if (info.type == AlterType::ALTER_DATABASE) {
-		Refuse("ALTER DATABASE", "renaming databases could change what the policies apply to");
+		PolicyError::Refuse("ALTER DATABASE", "renaming databases could change what the policies apply to");
 	}
-	AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes);
+	AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes, info.GetCatalogType());
 }
 
-static void CheckDropSchema(EnforcementContext &enforcement, DropInfo &info, vector<WriteCheck> &writes) {
-	auto &context = enforcement.context;
-	auto catalog = CatalogOf(context, info.GetQualifiedName());
-	CheckNotMetadataCatalog(context, catalog, "DROP SCHEMA");
-	if (!info.cascade) {
-		// a schema can only be dropped with the tables in it when CASCADE is given
-		return;
-	}
-	auto what = "DROP SCHEMA ... CASCADE";
-	auto schema =
-	    Catalog::GetSchema(context, Identifier(catalog), info.GetQualifiedName().Name(), OnEntryNotFound::RETURN_NULL);
-	if (!schema) {
-		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
-			return;
-		}
-		Refuse(what, "the schema cannot be found, so the tables in it cannot be checked");
-	}
-	schema->Scan(context, CatalogType::TABLE_ENTRY,
-	             [&](CatalogEntry &entry) { AddWrite(enforcement, entry.Cast<TableCatalogEntry>(), what, writes); });
-}
+//! Secrets are shared by every connection of the database, and decide where and with which credentials files are read
+//! and written
+constexpr const char *SECRETS_REASON = "secrets are shared by every connection of the database, and decide where and "
+                                       "with which credentials files are read and written";
 
 static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector<WriteCheck> &writes) {
 	auto &info = *drop.info;
 	switch (info.type) {
 	case CatalogType::DATABASE_ENTRY:
-		Refuse("DROP DATABASE", "detaching databases could change what the policies apply to");
+		PolicyError::Refuse("DROP DATABASE", "detaching databases could change what the policies apply to");
+	case CatalogType::SECRET_ENTRY:
+		PolicyError::Refuse("DROP SECRET", SECRETS_REASON);
+	case CatalogType::PREPARED_STATEMENT:
+		// DEALLOCATE: prepared statements belong to the connection
+		return;
 	case CatalogType::SCHEMA_ENTRY:
-		CheckDropSchema(enforcement, info, writes);
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+	case CatalogType::INDEX_ENTRY:
+	case CatalogType::SEQUENCE_ENTRY:
+	case CatalogType::MACRO_ENTRY:
+	case CatalogType::TABLE_MACRO_ENTRY:
+	case CatalogType::TYPE_ENTRY:
 		break;
 	default:
-		AddWriteByName(enforcement, info.GetQualifiedName(), "DROP", writes);
-		break;
+		PolicyError::Refuse("DROP " + CatalogTypeToString(info.type),
+		                    "it is not known to leave the policies unchanged");
+	}
+	auto &context = enforcement.context;
+	auto what = info.cascade ? "DROP ... CASCADE" : "DROP";
+	auto target = ResolveTarget(context, info.GetQualifiedName(), info.type);
+	CheckNotMetadataCatalog(context, target.catalog, what);
+	if (info.cascade) {
+		// CASCADE also drops what depends on the entry (a table whose default uses a sequence, whose column has a
+		// type), in any schema of its catalog
+		for (auto &table : CatalogTables(context, target.catalog)) {
+			AddWrite(enforcement, table, what, writes);
+		}
+	} else if (target.table) {
+		AddWrite(enforcement, *target.table, what, writes);
 	}
 }
 
@@ -294,15 +367,27 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
 	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
 	case LogicalOperatorType::LOGICAL_TRIGGER:
-	case LogicalOperatorType::LOGICAL_PRAGMA:
 	case LogicalOperatorType::LOGICAL_TRANSACTION:
 	case LogicalOperatorType::LOGICAL_EXPLAIN:
 	case LogicalOperatorType::LOGICAL_PREPARE:
 	case LogicalOperatorType::LOGICAL_EXECUTE:
-	case LogicalOperatorType::LOGICAL_SET:
-	case LogicalOperatorType::LOGICAL_RESET:
-	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
 		break;
+	case LogicalOperatorType::LOGICAL_SET: {
+		auto &set = op.Cast<LogicalSet>();
+		SettingRules::Check(enforcement.paths, set.name.GetIdentifierName(), set.scope, set.value);
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_RESET: {
+		auto &reset = op.Cast<LogicalReset>();
+		SettingRules::Check(enforcement.paths, reset.name.GetIdentifierName(), reset.scope, nullptr);
+		break;
+	}
+	case LogicalOperatorType::LOGICAL_PRAGMA: {
+		auto &info = *op.Cast<LogicalPragma>().info;
+		FunctionRules::Check(FunctionKind::PRAGMA, enforcement.paths, info.function.GetName().GetIdentifierName(),
+		                     info.parameters, info.named_parameters);
+		break;
+	}
 	// writes
 	case LogicalOperatorType::LOGICAL_INSERT:
 		AddWrite(enforcement, op.Cast<LogicalInsert>().table, "INSERT", writes);
@@ -335,6 +420,8 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 		break;
 	case LogicalOperatorType::LOGICAL_CREATE_TRIGGER:
 		RefuseTrigger();
+	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
+		PolicyError::Refuse("CREATE SECRET", SECRETS_REASON);
 	case LogicalOperatorType::LOGICAL_ALTER:
 		CheckAlter(enforcement, op.Cast<LogicalAlter>(), writes);
 		break;

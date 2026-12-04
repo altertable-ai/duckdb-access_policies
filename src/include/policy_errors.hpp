@@ -1,0 +1,36 @@
+//===----------------------------------------------------------------------===//
+//                         access_policies
+//
+// policy_errors.hpp
+//
+// The errors of the extension, in one place, so that every message has the same form: refusals, invalid settings,
+// failures to apply a policy, and the other errors of enforcement.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb.hpp"
+#include "duckdb/common/string_util.hpp"
+
+namespace duckdb {
+
+static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
+
+struct PolicyError {
+	//! The message of an error of enforcement: "access_policies: <message>"
+	template <typename... ARGS>
+	static string Format(const string &format, const ARGS &...params) {
+		return StringUtil::Format("%s: %s", ACCESS_POLICIES_SETTING, StringUtil::Format(format, params...));
+	}
+	//! Refuses something a connection with policies may not do
+	[[noreturn]] static void Refuse(const string &what, const string &reason);
+	//! Rejects the value of the access_policies setting
+	[[noreturn]] static void InvalidSetting(const string &message);
+	//! Rethrows an error from binding the SQL of a policy, naming what it was applied to (`mask "m" to column t.c`).
+	//! Refusals and interruptions are rethrown as they are. Call it from a catch block
+	[[noreturn]] static void RethrowBind(std::exception &ex, const string &what);
+	//! Policy names for messages: "a", "b"
+	static string Names(const vector<string> &names);
+};
+
+} // namespace duckdb

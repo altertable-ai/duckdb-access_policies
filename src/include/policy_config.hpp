@@ -10,19 +10,18 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/optional.hpp"
-#include "ducklake_metadata.hpp"
+#include "metadata_tag.hpp"
+#include "policy_errors.hpp"
 #include "policy_sql.hpp"
 
 namespace duckdb {
-
-static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
 
 //! Selects DuckLake tables or columns by tag, compared exactly. Without a value, any value matches
 struct TagSelector {
 	string name;
 	optional<string> value;
 
-	bool Matches(const vector<DuckLakeTag> &tags) const;
+	bool Matches(const vector<MetadataTag> &tags) const;
 };
 
 //! A `catalog.schema.table` or `catalog.schema.table.column` name. Compared case-insensitively, like DuckDB
@@ -32,18 +31,21 @@ struct QualifiedObjectName {
 
 	//! Parses a dotted name, where each part may be double-quoted
 	static QualifiedObjectName Parse(const string &text, idx_t expected_parts, const string &policy_name);
-	//! Whether this is the name of the object, given as its name parts
-	bool Matches(const vector<string> &object) const;
+	//! A key that two names have in common when they are equal, compared case-insensitively
+	static string Key(const vector<string> &parts);
 };
 
 //! The objects a policy applies to: the tables (row filters) or columns (masks) that have a tag, or a list of names
 struct Selector {
 	optional<TagSelector> tag;
 	vector<QualifiedObjectName> objects;
+	//! The keys of `objects`
+	unordered_set<string> object_keys;
 
+	void AddObject(QualifiedObjectName name);
 	//! Whether the selector matches the object, given as its name parts and its tags (nullptr for objects outside
 	//! DuckLake, which have no tags)
-	bool Matches(const vector<string> &object, optional_ptr<const vector<DuckLakeTag>> tags) const;
+	bool Matches(const vector<string> &object, optional_ptr<const vector<MetadataTag>> tags) const;
 	//! Whether the selector could match an object of the catalog
 	bool CouldMatchCatalog(const string &catalog) const;
 };
@@ -85,7 +87,7 @@ struct AccessPolicies {
 	bool CouldMatchCatalog(const string &catalog) const;
 
 	//! Parses and validates the JSON value. Throws an InvalidInputException naming access_policies
-	static shared_ptr<const AccessPolicies> Parse(const string &json);
+	static shared_ptr<const AccessPolicies> Parse(ClientContext &context, const string &json);
 };
 
 } // namespace duckdb

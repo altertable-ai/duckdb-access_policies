@@ -1,0 +1,75 @@
+# name: test/sql/i_time_travel.test
+# description: I. A read AT a timestamp is refused when the snapshot that DuckLake reads cannot be derived
+# group: [sql]
+
+require icu
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok con2
+EXECUTE tag_column('users', 'email', 'pii', 'true')
+
+statement ok con1
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+query I con1
+SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+# I1: a transaction that changes the schema of the catalog, while another connection replaces the table with an untagged
+# one under its name: the snapshots that DuckLake could read are not known, so the read is refused
+statement ok con1
+BEGIN
+
+statement ok con1
+CREATE TABLE lake.scratch(i INTEGER)
+
+statement ok con2
+ALTER TABLE lake.users RENAME TO users_old
+
+statement ok con2
+CREATE TABLE lake.users AS SELECT * REPLACE ('public' AS email) FROM lake.users_old
+
+statement error con1
+SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
+----
+<REGEX>:.*access_policies.*cannot tell the snapshot of DuckLake catalog "lake" that table lake.main.users is read at.*
+
+statement ok con1
+ROLLBACK
+
+# I2: a catalog attached at a snapshot, whose schema changed since: DuckLake reads AT a timestamp after that snapshot,
+# so the read is refused
+statement ok con2
+CREATE TABLE lake.t AS SELECT * REPLACE ('public' AS email) FROM lake.users
+
+statement ok con2
+SET VARIABLE pinned = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
+
+statement ok con2
+ALTER TABLE lake.t RENAME TO t_public
+
+statement ok con2
+ALTER TABLE lake.users_old RENAME TO t
+
+statement ok con2
+DETACH lake
+
+statement ok con2
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', SNAPSHOT_VERSION getvariable('pinned'))
+
+statement ok con3
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+query I con3
+SELECT email FROM lake.t ORDER BY id LIMIT 1
+----
+public
+
+statement error con3
+SELECT email FROM lake.t AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
+----
+<REGEX>:.*access_policies.*cannot tell the snapshot of DuckLake catalog "lake" that table lake.main.t is read at.*

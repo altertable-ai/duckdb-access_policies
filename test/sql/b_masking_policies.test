@@ -262,3 +262,20 @@ statement error con_type_change
 SELECT id FROM memory.people
 ----
 <REGEX>:.*access_policies.*string_mask.*
+
+# a macro the user creates cannot stand in for a function that a built-in macro calls (split_part calls string_split)
+statement ok con_macro_shadow
+SET access_policies = $${"masks": [{"name": "domain_only", "columns": ["lake.main.users.email"], "default": "split_part(val, '@', 2)"}]}$$
+
+query I con_macro_shadow
+SELECT email FROM lake.users WHERE id = 1
+----
+x.io
+
+statement ok con_macro_shadow
+CREATE TEMP MACRO string_split(s, d) AS [s, s, s]
+
+statement error con_macro_shadow
+SELECT email FROM lake.users WHERE id = 1
+----
+<REGEX>:.*access_policies.*mask "domain_only" can only use built-in functions and types, not temp.main.string_split.*

@@ -13,7 +13,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/common/optional.hpp"
-#include "duckdb/common/string_util.hpp"
+#include "metadata_tag.hpp"
 
 namespace duckdb {
 
@@ -23,21 +23,19 @@ class Catalog;
 static constexpr const char *DUCKLAKE_CATALOG_TYPE = "ducklake";
 static constexpr const char *DUCKLAKE_METADATA_PREFIX = "__ducklake_metadata_";
 
-//! A tag on a DuckLake table or column
-struct DuckLakeTag {
-	string key;
-	optional<string> value;
-};
+//! The unit of an AT clause that DuckLake reads
+enum class VersionUnit : uint8_t { VERSION, TIMESTAMP };
 
 //! The AT clause a table is read with
 struct TableVersion {
-	//! "version" or "timestamp"
-	string unit;
+	VersionUnit unit;
+	//! A BIGINT for VERSION, a TIMESTAMP WITH TIME ZONE for TIMESTAMP
 	Value value;
 
-	bool operator==(const TableVersion &other) const {
-		return StringUtil::CIEquals(unit, other.unit) && Value::NotDistinctFrom(value, other.value);
-	}
+	//! The AT clause of a read of `table_name`. A timestamp is cast in the session's time zone, as DuckLake does.
+	//! Throws for a unit that DuckLake does not have
+	static TableVersion Parse(ClientContext &context, const string &unit, const Value &value, const string &table_name);
+	bool operator==(const TableVersion &other) const;
 };
 
 //! A table whose tags are read
@@ -47,20 +45,41 @@ struct DuckLakeTableRequest {
 	optional<TableVersion> version;
 };
 
+//! What the metadata of a DuckLake catalog says about a table that a query reads
+enum class DuckLakeTableStatus : uint8_t {
+	//! The snapshot that the query reads is not in the metadata: the transaction changed the schema of the catalog, or
+	//! an AT clause names no snapshot
+	SNAPSHOT_MISSING,
+	//! The query reads AT a timestamp, and the snapshot that DuckLake reads cannot be derived: snapshot times do not
+	//! increase with their ids (clock skew between writers), or the schema changed after the snapshot the transaction
+	//! reads (in the transaction, or committed since)
+	SNAPSHOT_AMBIGUOUS,
+	//! The table is not in the metadata at the snapshot the query reads
+	TABLE_MISSING,
+	//! The table no longer exists at the latest snapshot
+	DROPPED_SINCE,
+	FOUND
+};
+
+//! A top-level column at the snapshot that a query reads
+struct DuckLakeReadColumn {
+	idx_t id;
+	string name;
+};
+
 //! The tags of one DuckLake table, as visible at the latest snapshot of its catalog
 struct DuckLakeTableTags {
-	//! Whether the table exists in the metadata at the snapshot the query reads
-	bool found = false;
-	//! The name of the table at the latest snapshot (empty when it no longer exists)
+	DuckLakeTableStatus status = DuckLakeTableStatus::SNAPSHOT_MISSING;
+	//! The name of the table at the latest snapshot (when FOUND)
 	string latest_schema;
 	string latest_table;
-	vector<DuckLakeTag> table_tags;
-	//! Top-level column name, at the snapshot the query reads -> column id
-	case_insensitive_map_t<idx_t> column_ids;
+	vector<MetadataTag> table_tags;
+	//! Top-level columns in order, at the snapshot the query reads
+	vector<DuckLakeReadColumn> read_columns;
 	//! Top-level column id -> its name at the latest snapshot
 	unordered_map<idx_t, string> latest_column_names;
 	//! Top-level column id -> the tags on it or on one of its nested fields
-	unordered_map<idx_t, vector<DuckLakeTag>> column_tags;
+	unordered_map<idx_t, vector<MetadataTag>> column_tags;
 };
 
 class DuckLakeMetadata {
@@ -71,7 +90,8 @@ public:
 	static bool IsMetadataCatalog(ClientContext &context, const string &catalog_name);
 	//! The data path of a DuckLake catalog, as given to it (not normalized)
 	static vector<string> GetDataPaths(ClientContext &context, AttachedDatabase &ducklake);
-	//! Reads the tags of tables of one DuckLake catalog, in the order of the requests. Throws when they cannot be read
+	//! Reads the tags of tables of one DuckLake catalog, in the order of the requests. A table read without an AT
+	//! clause is found by its name at the snapshot of the transaction. Throws when the tags cannot be read
 	static vector<DuckLakeTableTags> ReadTags(ClientContext &context, AttachedDatabase &ducklake,
 	                                          const vector<DuckLakeTableRequest> &tables);
 };

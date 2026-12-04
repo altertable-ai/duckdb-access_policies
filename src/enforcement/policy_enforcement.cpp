@@ -2,24 +2,14 @@
 
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "enforcement_context.hpp"
-#include "function_guard.hpp"
 #include "plan_protection.hpp"
 #include "session_state.hpp"
 #include "statement_guard.hpp"
 
 namespace duckdb {
 
-static optional_ptr<EnforcementContext> GetEnforcement(ClientContext &context) {
-	auto enforcement = AccessPoliciesState::Enforcement(context);
-	if (enforcement && !FunctionGuard::IsComplete()) {
-		throw PermissionException("access_policies: every statement is refused: some table functions could not be "
-		                          "guarded (too many distinct table functions are registered)");
-	}
-	return enforcement;
-}
-
 void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &statement) {
-	auto enforcement = GetEnforcement(input.context);
+	auto enforcement = AccessPoliciesState::Enforcement(input.context);
 	if (enforcement) {
 		StatementGuard::CheckStatement(*enforcement, statement);
 	}
@@ -27,7 +17,7 @@ void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &stat
 
 void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &context = input.context;
-	auto enforcement = GetEnforcement(context);
+	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (!enforcement || !statement.plan) {
 		return;
 	}

@@ -16,17 +16,22 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 include_directories(src/include)
 
 set(EXTENSION_SOURCES
+    src/common/policy_errors.cpp
+    src/common/rules_listing.cpp
+    src/config/policy_catalog.cpp
     src/config/policy_config.cpp
     src/config/policy_sql.cpp
-    src/config/session_state.cpp
     src/ducklake/ducklake_metadata.cpp
+    src/enforcement/bind_wrappers.cpp
     src/enforcement/mask_binder.cpp
     src/enforcement/plan_protection.cpp
     src/enforcement/policy_enforcement.cpp
     src/enforcement/policy_resolver.cpp
+    src/enforcement/session_state.cpp
     src/extension/access_policies_extension.cpp
     src/functions/policy_functions.cpp
-    src/guards/function_guard.cpp
+    src/guards/function_rules.cpp
+    src/guards/setting_rules.cpp
     src/guards/path_guard.cpp
     src/guards/statement_guard.cpp)
 

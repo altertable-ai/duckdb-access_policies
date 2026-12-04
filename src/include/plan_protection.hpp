@@ -41,10 +41,10 @@ private:
 	};
 	struct ScanColumn;
 
-	//! Checks the operators of a plan, and adds its scans of tables to `level`. `skip` is a scan that is already
-	//! being protected
-	void Collect(unique_ptr<LogicalOperator> &plan, optional_ptr<LogicalOperator> skip,
-	             const vector<string> &filtered_by, vector<PendingScan> &level);
+	//! Checks the operators of a plan, and returns its scans of tables. `skip` is a scan that is already being
+	//! protected
+	vector<PendingScan> Collect(unique_ptr<LogicalOperator> &plan, optional_ptr<LogicalOperator> skip,
+	                            const vector<string> &filtered_by);
 	//! Replaces the scan by a secure view that applies the policies of its table, if any applies to what it reads.
 	//! The scans that its row filters read are added to `next_level`
 	void ProtectScan(const PendingScan &pending, vector<PendingScan> &next_level);

@@ -1,15 +1,14 @@
-#include "function_guard.hpp"
+#include "bind_wrappers.hpp"
 
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
-#include "duckdb/common/case_insensitive_map.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "enforcement_context.hpp"
+#include "function_rules.hpp"
 #include "session_state.hpp"
 
 #include <array>
@@ -17,115 +16,12 @@
 
 namespace duckdb {
 
-//===--------------------------------------------------------------------===//
-// Which functions are refused
-//===--------------------------------------------------------------------===//
-//! How a table function is treated in a connection with policies
-struct FunctionRule {
-	//! Why the function is refused, or nullptr when it is allowed
-	const char *refusal;
-	//! Whether the function never opens a file, so that its arguments need no path check
-	bool takes_no_paths;
-};
-
-static constexpr const char *ROWS_REASON = "it returns rows of tables without applying the policies";
-static constexpr const char *FILES_REASON = "it exposes the data files of tables, which bypass the policies";
-static constexpr const char *MAINTENANCE_REASON = "it rewrites or removes the data of tables";
-static constexpr const char *STATISTICS_REASON = "it returns the minimum and maximum values stored in each column "
-                                                 "segment";
-static constexpr const char *UNKNOWN_DUCKLAKE_REASON = "it is a DuckLake function that is not known to be safe";
-
-static constexpr FunctionRule Refused(const char *reason) {
-	return {reason, false};
-}
-static constexpr FunctionRule TakesNoPaths() {
-	return {nullptr, true};
-}
-
-//! The functions with a rule of their own. A DuckLake function that is not listed is refused; any other function
-//! that is not listed is allowed, and its arguments are checked for closed paths
-static const case_insensitive_map_t<FunctionRule> &FunctionRules() {
-	static const case_insensitive_map_t<FunctionRule> rules {
-	    // DuckLake: rows, history and files of tables
-	    {"ducklake_scan", Refused(ROWS_REASON)},
-	    {"ducklake_table_insertions", Refused(ROWS_REASON)},
-	    {"ducklake_table_deletions", Refused(ROWS_REASON)},
-	    {"ducklake_list_files", Refused(FILES_REASON)},
-	    {"ducklake_table_info", Refused(FILES_REASON)},
-	    {"ducklake_add_data_files", Refused("it adds data files to a table")},
-	    // DuckLake: maintenance
-	    {"ducklake_merge_adjacent_files", Refused(MAINTENANCE_REASON)},
-	    {"ducklake_rewrite_data_files", Refused(MAINTENANCE_REASON)},
-	    {"ducklake_cleanup_old_files", Refused(MAINTENANCE_REASON)},
-	    {"ducklake_delete_orphaned_files", Refused(MAINTENANCE_REASON)},
-	    {"ducklake_expire_snapshots", Refused(MAINTENANCE_REASON)},
-	    {"ducklake_flush_inlined_data", Refused(MAINTENANCE_REASON)},
-	    {"ducklake_set_option", Refused("it changes the options of a DuckLake catalog, such as its data path")},
-	    {"ducklake_commit", Refused("it commits to the metadata of a DuckLake catalog directly")},
-	    // DuckLake: neither rows, files nor statistics of tables, and no change to data
-	    {"ducklake_snapshots", TakesNoPaths()},
-	    {"ducklake_current_snapshot", TakesNoPaths()},
-	    {"ducklake_last_committed_snapshot", TakesNoPaths()},
-	    {"ducklake_settings", TakesNoPaths()},
-	    {"ducklake_options", TakesNoPaths()},
-	    {"ducklake_set_commit_message", TakesNoPaths()},
-	    // core: column statistics and samples
-	    {"pragma_storage_info", Refused(STATISTICS_REASON)},
-	    {"storage_info", Refused(STATISTICS_REASON)},
-	    {"duckdb_table_sample", Refused(ROWS_REASON)},
-	    {"seq_scan", Refused(ROWS_REASON)},
-	    // core: arguments that are never paths
-	    {"range", TakesNoPaths()},
-	    {"generate_series", TakesNoPaths()},
-	    {"unnest", TakesNoPaths()},
-	    {"repeat", TakesNoPaths()},
-	    {"repeat_row", TakesNoPaths()},
-	    {"query", TakesNoPaths()},
-	    {"query_table", TakesNoPaths()},
-	    {"json_each", TakesNoPaths()},
-	    {"json_tree", TakesNoPaths()},
-	};
-	return rules;
-}
-
-static FunctionRule RuleFor(const string &function_name) {
-	auto &rules = FunctionRules();
-	auto entry = rules.find(function_name);
-	if (entry != rules.end()) {
-		return entry->second;
-	}
-	if (StringUtil::StartsWith(StringUtil::Lower(function_name), "ducklake_")) {
-		return Refused(UNKNOWN_DUCKLAKE_REASON);
-	}
-	return {nullptr, false};
-}
-
-void FunctionGuard::CheckCall(EnforcementContext &enforcement, const string &function_name, const vector<Value> &inputs,
-                              const named_argument_map_t &named_parameters) {
-	auto rule = RuleFor(function_name);
-	if (rule.refusal) {
-		throw PermissionException("access_policies: table function %s is refused while policies are set: %s",
-		                          function_name, rule.refusal);
-	}
-	if (rule.takes_no_paths) {
-		return;
-	}
-	auto what = StringUtil::Format("table function %s", function_name);
-	for (auto &input : inputs) {
-		enforcement.paths.CheckValue(input, what);
-	}
-	for (auto &entry : named_parameters) {
-		enforcement.paths.CheckValue(entry.second, what);
-	}
-}
-
-//===--------------------------------------------------------------------===//
-// Wrappers
-//===--------------------------------------------------------------------===//
 // Every distinct bind callback gets a slot, and every slot a wrapper function of its own that runs the check and then
 // calls the callback of its slot. The wrapper only depends on its own address, so functions that other extensions
 // copy from the catalog after it was wrapped still reach their original callback.
 static constexpr idx_t SLOT_COUNT = 1024;
+
+namespace {
 
 //! The wrappers of one kind of bind callback, and the callbacks they call
 template <class BIND_CALLBACK>
@@ -163,6 +59,9 @@ struct GuardTable {
 };
 
 struct Guards;
+
+} // namespace
+
 static Guards &GetGuards();
 
 static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
@@ -172,8 +71,8 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	}
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (enforcement) {
-		FunctionGuard::CheckCall(*enforcement, input.table_function.GetName().GetIdentifierName(), input.inputs,
-		                         input.named_parameters);
+		FunctionRules::Check(FunctionKind::TABLE, enforcement->paths,
+		                     input.table_function.GetName().GetIdentifierName(), input.inputs, input.named_parameters);
 	}
 }
 
@@ -187,23 +86,25 @@ static unique_ptr<LogicalOperator> GuardedBindOperator(ClientContext &context, T
                                                        TableIndex bind_index, vector<Identifier> &return_names);
 
 template <size_t... SLOTS>
-static std::array<table_function_bind_t, SLOT_COUNT> BindWrappers(std::index_sequence<SLOTS...>) {
+static std::array<table_function_bind_t, SLOT_COUNT> MakeBindWrappers(std::index_sequence<SLOTS...>) {
 	return {{GuardedBind<SLOTS>...}};
 }
 template <size_t... SLOTS>
-static std::array<table_function_bind_replace_t, SLOT_COUNT> BindReplaceWrappers(std::index_sequence<SLOTS...>) {
+static std::array<table_function_bind_replace_t, SLOT_COUNT> MakeBindReplaceWrappers(std::index_sequence<SLOTS...>) {
 	return {{GuardedBindReplace<SLOTS>...}};
 }
 template <size_t... SLOTS>
-static std::array<table_function_bind_operator_t, SLOT_COUNT> BindOperatorWrappers(std::index_sequence<SLOTS...>) {
+static std::array<table_function_bind_operator_t, SLOT_COUNT> MakeBindOperatorWrappers(std::index_sequence<SLOTS...>) {
 	return {{GuardedBindOperator<SLOTS>...}};
 }
 
+namespace {
+
 struct Guards {
 	Guards()
-	    : binds(BindWrappers(std::make_index_sequence<SLOT_COUNT>())),
-	      bind_replaces(BindReplaceWrappers(std::make_index_sequence<SLOT_COUNT>())),
-	      bind_operators(BindOperatorWrappers(std::make_index_sequence<SLOT_COUNT>())) {
+	    : binds(MakeBindWrappers(std::make_index_sequence<SLOT_COUNT>())),
+	      bind_replaces(MakeBindReplaceWrappers(std::make_index_sequence<SLOT_COUNT>())),
+	      bind_operators(MakeBindOperatorWrappers(std::make_index_sequence<SLOT_COUNT>())) {
 	}
 
 	GuardTable<table_function_bind_t> binds;
@@ -218,6 +119,8 @@ struct Guards {
 		       bind_operators.IsGuarded(function.bind_operator);
 	}
 };
+
+} // namespace
 
 static Guards &GetGuards() {
 	static Guards guards;
@@ -244,7 +147,7 @@ static unique_ptr<LogicalOperator> GuardedBindOperator(ClientContext &context, T
 	return GetGuards().bind_operators.originals[SLOT](context, input, bind_index, return_names);
 }
 
-void FunctionGuard::WrapTableFunctions(DatabaseInstance &db) {
+void BindWrappers::WrapTableFunctions(DatabaseInstance &db) {
 	auto &guards = GetGuards();
 	lock_guard<mutex> guard(guards.lock);
 	auto &catalog = Catalog::GetSystemCatalog(db).Cast<DuckCatalog>();
@@ -284,7 +187,7 @@ void FunctionGuard::WrapTableFunctions(DatabaseInstance &db) {
 	});
 }
 
-bool FunctionGuard::IsComplete() {
+bool BindWrappers::IsComplete() {
 	return GetGuards().complete;
 }
 

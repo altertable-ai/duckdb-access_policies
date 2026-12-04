@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -33,25 +34,19 @@ vector<string> ResolvedTable::PolicyNames() const {
 	return result;
 }
 
-string DisplayNames(const vector<string> &names) {
-	vector<string> quoted;
-	for (auto &name : names) {
-		quoted.push_back("\"" + name + "\"");
-	}
-	return StringUtil::Join(quoted, ", ");
-}
-
 PolicyResolver::PolicyResolver(ClientContext &context_p, const AccessPolicies &policies_p)
     : context(context_p), policies(policies_p) {
 }
 
 idx_t PolicyResolver::Add(TableCatalogEntry &table, optional<TableVersion> version) {
-	for (idx_t handle = 0; handle < targets.size(); handle++) {
-		if (&targets[handle].table.get() == &table && targets[handle].version == version) {
+	auto &table_handles = handles[&table];
+	for (auto handle : table_handles) {
+		if (targets[handle].version == version) {
 			return handle;
 		}
 	}
 	targets.push_back({table, std::move(version)});
+	table_handles.push_back(targets.size() - 1);
 	return targets.size() - 1;
 }
 
@@ -103,71 +98,127 @@ void PolicyResolver::ResolvePending() {
 	}
 }
 
+vector<string> PolicyResolver::LatestTablePath(const string &display_name, vector<string> table_path,
+                                               const DuckLakeTableTags &tags) {
+	auto &catalog = table_path[0];
+	switch (tags.status) {
+	case DuckLakeTableStatus::SNAPSHOT_MISSING:
+		throw PermissionException(PolicyError::Format(
+		    "cannot find the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
+		    "checked (a transaction that changes the schema of DuckLake catalog \"%s\" can read its tables once it "
+		    "commits)",
+		    catalog, display_name, catalog));
+	case DuckLakeTableStatus::SNAPSHOT_AMBIGUOUS:
+		throw PermissionException(PolicyError::Format(
+		    "cannot tell the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
+		    "checked (a read AT (TIMESTAMP => ...) needs snapshot times that increase with snapshot ids, and no "
+		    "schema change after the snapshot the transaction reads, in it or committed since; AT (VERSION => ...) "
+		    "has no such limit)",
+		    catalog, display_name));
+	case DuckLakeTableStatus::TABLE_MISSING:
+		throw PermissionException(
+		    PolicyError::Format("cannot find table %s in the metadata of its DuckLake catalog, so "
+		                        "its policies cannot be checked",
+		                        display_name));
+	case DuckLakeTableStatus::DROPPED_SINCE:
+		throw PermissionException(
+		    PolicyError::Format("table %s no longer exists at the latest snapshot of its DuckLake "
+		                        "catalog, so its policies cannot be checked",
+		                        display_name));
+	case DuckLakeTableStatus::FOUND:
+		break;
+	}
+	// names in policies refer to the latest snapshot: the table may have been renamed since
+	table_path[1] = tags.latest_schema;
+	table_path[2] = tags.latest_table;
+	return table_path;
+}
+
+vector<PolicyResolver::ColumnMetadata>
+PolicyResolver::LatestColumns(const string &display_name, TableCatalogEntry &table, const DuckLakeTableTags &tags) {
+	// the metadata is read at the snapshot that the extension derives, the table at the one DuckLake reads: when the
+	// columns differ, they could be matched to the wrong policies
+	auto differ = [&]() {
+		return PermissionException(PolicyError::Format("the columns of table %s differ from those in the metadata of "
+		                                               "its DuckLake catalog at the snapshot it is read at, so its "
+		                                               "policies cannot be checked",
+		                                               display_name));
+	};
+	auto &columns = table.GetColumns();
+	if (columns.LogicalColumnCount() != tags.read_columns.size()) {
+		throw differ();
+	}
+	vector<ColumnMetadata> result;
+	for (auto &column : columns.Logical()) {
+		auto &read = tags.read_columns[result.size()];
+		if (read.name != column.Name().GetIdentifierName()) {
+			throw differ();
+		}
+		auto latest = tags.latest_column_names.find(read.id);
+		if (latest == tags.latest_column_names.end()) {
+			throw PermissionException(PolicyError::Format(
+			    "column %s of table %s no longer exists at the latest snapshot of its DuckLake catalog, so its "
+			    "policies cannot be checked",
+			    read.name, display_name));
+		}
+		ColumnMetadata metadata;
+		metadata.latest_name = latest->second;
+		auto column_tags = tags.column_tags.find(read.id);
+		if (column_tags != tags.column_tags.end()) {
+			metadata.tags = &column_tags->second;
+		}
+		result.push_back(std::move(metadata));
+	}
+	return result;
+}
+
+optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &column_path,
+                                                         optional_ptr<const vector<MetadataTag>> tags,
+                                                         const string &display_name) const {
+	optional_ptr<const MaskPolicy> mask;
+	for (auto &candidate : policies.masks) {
+		if (!candidate.selector.Matches(column_path, tags)) {
+			continue;
+		}
+		if (mask) {
+			throw PermissionException(PolicyError::Format("column %s is matched by more than one mask (%s), so the "
+			                                              "query is refused",
+			                                              display_name,
+			                                              PolicyError::Names({mask->name, candidate.name})));
+		}
+		mask = &candidate;
+	}
+	return mask;
+}
+
 ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<const DuckLakeTableTags> tags) const {
 	auto &table = target.table.get();
 	vector<string> table_path {table.ParentCatalog().GetName().GetIdentifierName(),
 	                           table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName()};
 	ResolvedTable result;
 	result.name = StringUtil::Join(table_path, ".");
+	vector<ColumnMetadata> metadata;
 	if (tags) {
-		if (!tags->found) {
-			throw PermissionException("access_policies: cannot find table %s in the metadata of its DuckLake "
-			                          "catalog, so its policies cannot be checked (tables created in an open "
-			                          "transaction can be used once it commits)",
-			                          result.name);
-		}
-		if (tags->latest_table.empty()) {
-			throw PermissionException("access_policies: table %s no longer exists at the latest snapshot of its "
-			                          "DuckLake catalog, so its policies cannot be checked",
-			                          result.name);
-		}
-		// names in policies refer to the latest snapshot: the table may have been renamed since
-		table_path[1] = tags->latest_schema;
-		table_path[2] = tags->latest_table;
+		table_path = LatestTablePath(result.name, std::move(table_path), *tags);
+		metadata = LatestColumns(result.name, table, *tags);
 	}
 
 	for (auto &column : table.GetColumns().Logical()) {
 		auto column_name = column.Name().GetIdentifierName();
 		auto column_path = table_path;
 		column_path.push_back(column_name);
-		optional_ptr<const vector<DuckLakeTag>> column_tags;
+		optional_ptr<const vector<MetadataTag>> column_tags;
 		if (tags) {
-			auto id = tags->column_ids.find(column_name);
-			if (id == tags->column_ids.end()) {
-				throw PermissionException("access_policies: cannot find column %s of table %s in the metadata of "
-				                          "its DuckLake catalog, so its policies cannot be checked",
-				                          column_name, result.name);
-			}
-			auto latest = tags->latest_column_names.find(id->second);
-			if (latest == tags->latest_column_names.end()) {
-				throw PermissionException("access_policies: column %s of table %s no longer exists at the latest "
-				                          "snapshot of its DuckLake catalog, so its policies cannot be checked",
-				                          column_name, result.name);
-			}
-			column_path.back() = latest->second;
-			auto entry = tags->column_tags.find(id->second);
-			if (entry != tags->column_tags.end()) {
-				column_tags = &entry->second;
-			}
-		}
-		vector<string> matches;
-		optional_ptr<const MaskPolicy> mask;
-		for (auto &candidate : policies.masks) {
-			if (candidate.selector.Matches(column_path, column_tags)) {
-				matches.push_back(candidate.name);
-				mask = &candidate;
-			}
+			auto &latest = metadata[result.column_names.size()];
+			column_path.back() = latest.latest_name;
+			column_tags = latest.tags;
 		}
 		auto display = result.name + "." + column_name;
-		if (matches.size() > 1) {
-			throw PermissionException("access_policies: column %s is matched by more than one mask (%s), so the "
-			                          "query is refused",
-			                          display, DisplayNames({matches[0], matches[1]}));
-		}
+		auto mask = MatchMask(column_path, column_tags, display);
 		if (mask && column.Generated()) {
-			throw NotImplementedException("access_policies: mask \"%s\" matches generated column %s, which "
-			                              "cannot be masked",
-			                              mask->name, display);
+			throw NotImplementedException(PolicyError::Format("mask \"%s\" matches generated column %s, which "
+			                                                  "cannot be masked",
+			                                                  mask->name, display));
 		}
 		result.column_names.push_back(column_name);
 		result.column_masks.push_back(mask);

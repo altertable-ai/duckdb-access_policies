@@ -1,7 +1,9 @@
 #include "session_state.hpp"
 
 #include "duckdb/main/client_context.hpp"
+#include "bind_wrappers.hpp"
 #include "enforcement_context.hpp"
+#include "policy_errors.hpp"
 
 namespace duckdb {
 
@@ -38,12 +40,16 @@ optional_ptr<EnforcementContext> AccessPoliciesState::Enforcement(ClientContext 
 		if (!latched || !latched->HasPolicies()) {
 			return nullptr;
 		}
+		if (!BindWrappers::IsComplete()) {
+			PolicyError::Refuse("every statement", "some table functions could not be guarded (too many distinct "
+			                                       "table functions are registered)");
+		}
 		state->enforcement = make_uniq<EnforcementContext>(context, std::move(latched));
 	}
 	return state->enforcement.get();
 }
 
-void AccessPoliciesState::Latch(const Value &value) {
+void AccessPoliciesState::Latch(ClientContext &context, const Value &value) {
 	lock_guard<mutex> guard(lock);
 	if (policies) {
 		// this covers SET, SET SESSION and RESET
@@ -54,7 +60,7 @@ void AccessPoliciesState::Latch(const Value &value) {
 		// RESET of a setting that has no value: nothing to do
 		return;
 	}
-	policies = AccessPolicies::Parse(StringValue::Get(value));
+	policies = AccessPolicies::Parse(context, StringValue::Get(value));
 }
 
 void AccessPoliciesState::StatementBegin(ClientContext &context) {
@@ -77,7 +83,7 @@ void SetAccessPolicies(ClientContext &context, SetScope scope, Value &parameter)
 		throw PermissionException("\"%s\" can only be set for a connection (SET or SET SESSION), not with SET GLOBAL",
 		                          ACCESS_POLICIES_SETTING);
 	}
-	AccessPoliciesState::GetOrCreate(context).Latch(parameter);
+	AccessPoliciesState::GetOrCreate(context).Latch(context, parameter);
 }
 
 } // namespace duckdb

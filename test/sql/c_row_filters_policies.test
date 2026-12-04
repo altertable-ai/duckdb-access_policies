@@ -335,7 +335,7 @@ SELECT rowid, id FROM memory.people ORDER BY id
 
 # the optimizer setting changes nothing
 statement ok con_and
-SET enable_optimizer = false
+SET SESSION enable_optimizer = false
 
 query I con_and
 SELECT id FROM lake.users
@@ -343,12 +343,78 @@ SELECT id FROM lake.users
 3
 
 statement ok con_and
-SET enable_optimizer = true
+SET SESSION enable_optimizer = true
 
-statement ok con_and
+# disabled_optimizers is global only: a connection with policies cannot set it, another one can
+statement error con_and
 SET disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
+----
+<REGEX>:.*access_policies.*SET disabled_optimizers is refused.*not known to leave the policies unchanged.*
+
+statement ok con_admin
+SET GLOBAL disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
 
 query I con_and
 SELECT id FROM lake.users WHERE id > 0
 ----
 3
+
+statement ok con_admin
+RESET GLOBAL disabled_optimizers
+
+# a macro the user creates cannot stand in for a function that a built-in macro calls (list_sum calls
+# list_aggr)
+statement ok con_shadow
+SET access_policies = $${"row_filters": [{"name": "small_ids", "tables": ["lake.main.users"], "filter": "list_sum([id]) < 2"}]}$$
+
+query I con_shadow
+SELECT id FROM lake.users
+----
+1
+
+statement ok con_shadow
+CREATE TEMP MACRO list_aggr(l, a) AS 0
+
+statement error con_shadow
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*row filter "small_ids" can only use built-in functions and types, not temp.main.list_aggr.*
+
+# a filter cannot read a view: its body resolves names through the session, where a temporary table or the search path
+# could change what it reads
+statement ok con_admin
+CREATE TABLE memory.allowed(c VARCHAR)
+
+statement ok con_admin
+INSERT INTO memory.allowed VALUES ('alice@x.io')
+
+statement ok con_admin
+CREATE VIEW memory.allowed_v AS SELECT c FROM allowed
+
+statement ok con_view
+SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed_v)"}]}$$
+
+statement error con_view
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*row filter "allowed" can only read tables, not view memory.main.allowed_v.*
+
+statement ok con_view
+CREATE TEMP TABLE allowed AS SELECT 'bob@x.io' AS c
+
+statement error con_view
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*row filter "allowed" can only read tables, not view memory.main.allowed_v.*
+
+# a temporary table cannot stand in for a table the filter names in full
+statement ok con_table
+SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed)"}]}$$
+
+statement ok con_table
+CREATE TEMP TABLE allowed AS SELECT 'bob@x.io' AS c
+
+query I con_table
+SELECT id FROM lake.users
+----
+1

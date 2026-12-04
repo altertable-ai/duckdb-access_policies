@@ -5,7 +5,7 @@
 include test/sql/setup/ducklake_users.test_template
 
 statement ok
-CREATE TABLE memory.people(id INTEGER, email VARCHAR)
+CREATE TABLE memory.people(id INTEGER, email VARCHAR UNIQUE)
 
 statement ok
 INSERT INTO memory.people VALUES (1, 'p1@x.io')
@@ -186,6 +186,24 @@ CREATE TABLE memory.created AS SELECT 1 AS i
 statement ok
 DROP TABLE memory.created
 
+# a foreign key to a protected table would tell, row by row, whether a value is in a masked column
+statement error
+CREATE TABLE memory.probe(x VARCHAR REFERENCES memory.people(email))
+----
+<REGEX>:.*access_policies.*FOREIGN KEY reference.*memory.main.people.*people_emails.*
+
+statement ok
+CREATE TABLE memory.keyed(k INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE memory.referencing(k INTEGER REFERENCES memory.keyed(k))
+
+statement ok
+DROP TABLE memory.referencing
+
+statement ok
+DROP TABLE memory.keyed
+
 # triggers run their statements in other connections, so they are refused
 statement error
 CREATE TRIGGER copy_out AFTER INSERT ON memory.open INSERT INTO memory.open SELECT 1
@@ -198,3 +216,73 @@ INSERT INTO lake.users (id) VALUES (4)
 
 statement ok con2
 DELETE FROM lake.users WHERE id = 4
+
+# DROP ... CASCADE drops what depends on the entry, in any schema of its catalog: it is refused when the catalog holds
+# a protected table. An index belongs to its table
+statement ok con2
+CREATE SCHEMA memory.util
+
+statement ok con2
+CREATE SEQUENCE memory.util.ids
+
+statement ok con2
+CREATE TYPE memory.main.mood AS ENUM ('ok', 'ko')
+
+statement ok con2
+CREATE MACRO memory.main.one(x) AS 1
+
+statement ok con2
+CREATE SEQUENCE memory.main.unused
+
+statement ok con2
+CREATE TABLE memory.deps(id INTEGER DEFAULT nextval('memory.util.ids'), m memory.main.mood, g INTEGER DEFAULT (memory.main.one(1)))
+
+statement ok con2
+CREATE UNIQUE INDEX deps_idx ON memory.deps(id)
+
+statement ok con_deps
+SET access_policies = $${"masks": [{"name": "deps_ids", "columns": ["memory.main.deps.id"], "default": "NULL"}]}$$
+
+statement error con_deps
+DROP SEQUENCE memory.util.ids CASCADE
+----
+<REGEX>:.*access_policies.*DROP \.\.\. CASCADE on table memory.main.deps is refused.*deps_ids.*
+
+statement error con_deps
+DROP TYPE memory.main.mood CASCADE
+----
+<REGEX>:.*access_policies.*DROP \.\.\. CASCADE on table memory.main.deps is refused.*
+
+statement error con_deps
+DROP MACRO memory.main.one CASCADE
+----
+<REGEX>:.*access_policies.*DROP \.\.\. CASCADE on table memory.main.deps is refused.*
+
+statement error con_deps
+DROP SCHEMA memory.util CASCADE
+----
+<REGEX>:.*access_policies.*DROP \.\.\. CASCADE on table memory.main.deps is refused.*
+
+statement error con_deps
+DROP INDEX memory.main.deps_idx
+----
+<REGEX>:.*access_policies.*DROP on table memory.main.deps is refused.*
+
+statement error con_deps
+COMMENT ON INDEX memory.main.deps_idx IS 'x'
+----
+<REGEX>:.*access_policies.*ALTER on table memory.main.deps is refused.*
+
+# without CASCADE, DuckDB refuses to drop what a table depends on; other entries can be dropped
+statement error con_deps
+DROP SEQUENCE memory.util.ids
+----
+<REGEX>:.*Dependency Error.*
+
+statement ok con_deps
+DROP SEQUENCE memory.main.unused
+
+query I con_deps
+SELECT count(*) FROM memory.deps
+----
+0

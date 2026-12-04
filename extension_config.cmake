@@ -13,3 +13,4 @@ duckdb_extension_load(ducklake
 # Used by the tests
 duckdb_extension_load(parquet)
 duckdb_extension_load(json)
+duckdb_extension_load(icu)

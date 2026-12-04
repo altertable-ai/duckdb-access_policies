@@ -146,3 +146,129 @@ query I con4
 SELECT email FROM lake.users WHERE id = 1
 ----
 alice@x.io
+
+# A7: policy SQL cannot call functions whose value the user of the connection can change: through the session
+# (variables, settings, the current schema, the query text) or by calling them again (random, sequences)
+statement error con_fn0
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_query()"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_query.*
+
+statement error con_fn1
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_schema()"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_schema.*
+
+statement error con_fn2
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "getenv('HOME')"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" (cannot call|calls function) getenv.*
+
+statement error con_fn3
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_setting('TimeZone')"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_setting.*
+
+statement error con_fn4
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "nextval('s')"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call nextval.*
+
+statement error con_fn5
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "random()::VARCHAR"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call random.*
+
+statement error con_fn6
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "uuid()::VARCHAR"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call uuid.*
+
+statement error con_fn7
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_database()"}]}$$
+----
+<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_database.*
+
+# date and time functions, error() and the policy functions are allowed
+statement ok con_fn_ok
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"],
+  "default": "CASE WHEN now() > TIMESTAMP '2000-01-01' THEN md5(val || coalesce(access_policies_attribute('salt'), '')) ELSE error('clock') END"}]}$$
+
+query I con_fn_ok
+SELECT email = md5('alice@x.io') FROM lake.users WHERE id = 1
+----
+true
+
+# A8: a connection with policies can only change the settings known to leave the policies unchanged, for its own
+# session
+statement ok con_set
+SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "'hidden'"}]}$$
+
+statement error con_set
+SET default_collation = 'NOCASE'
+----
+<REGEX>:.*access_policies.*SET default_collation is refused while policies are set.*not known to leave the policies unchanged.*
+
+statement error con_set
+PRAGMA default_collation = 'NOCASE'
+----
+<REGEX>:.*access_policies.*SET default_collation is refused while policies are set.*not known to leave the policies unchanged.*
+
+statement error con_set
+RESET default_collation
+----
+<REGEX>:.*access_policies.*RESET default_collation is refused while policies are set.*not known to leave the policies unchanged.*
+
+statement error con_set
+SET TimeZone = 'UTC'
+----
+<REGEX>:.*access_policies.*SET TimeZone is refused while policies are set.*not known to leave the policies unchanged.*
+
+statement error con_set
+SET home_directory = '/'
+----
+<REGEX>:.*access_policies.*SET home_directory is refused while policies are set.*not known to leave the policies unchanged.*
+
+statement error con_set
+SET integer_division = true
+----
+<REGEX>:.*access_policies.*SET integer_division is refused while policies are set.*not known to leave the policies unchanged.*
+
+statement error con_set
+SET enable_optimizer = false
+----
+<REGEX>:.*access_policies.*SET enable_optimizer is refused.*own session.*
+
+statement error con_set
+SET GLOBAL enable_progress_bar = false
+----
+access_policies
+
+statement error con_set
+SET profiling_output = '{DATA_PATH}/{BASE_TEST_NAME}/profile.txt'
+----
+<REGEX>:.*access_policies.*SET profiling_output is refused.*
+
+statement ok con_set
+SET profiling_output = '{DATA_PATH}/profile_{BASE_TEST_NAME}.txt'
+
+statement ok con_set
+SET SESSION enable_optimizer = false
+
+statement ok con_set
+USE lake
+
+statement ok con_set
+SET search_path = 'lake.main'
+
+statement ok con_set
+SET VARIABLE anything = 1
+
+statement ok con_set
+RESET SESSION enable_optimizer
+
+query II con_set
+SELECT setting_name, checks_paths FROM access_policies_setting_rules() WHERE setting_name LIKE 'profiling%' ORDER BY ALL
+----
+profiling_coverage	false
+profiling_output	true

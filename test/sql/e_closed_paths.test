@@ -60,6 +60,35 @@ SELECT * FROM read_parquet('{DATA_PATH}/*/main/users/*.parquet')
 ----
 access_policies
 
+# a directory above the data path is read and written recursively
+statement error
+SELECT * FROM read_parquet('{DATA_PATH}')
+----
+<REGEX>:.*access_policies.*read_parquet.*is refused.*cannot be read or written directly.*
+
+statement error
+SELECT * FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/main/')
+----
+<REGEX>:.*access_policies.*data path.*lake.*
+
+statement ok
+CREATE TABLE memory.main.copied(id INTEGER, email VARCHAR, age INTEGER, country VARCHAR, profile JSON, address STRUCT(city VARCHAR))
+
+statement error
+COPY memory.main.copied FROM '{DATA_PATH}/{BASE_TEST_NAME}/..' (FORMAT parquet)
+----
+<REGEX>:.*access_policies.*COPY FROM.*is refused.*cannot be read or written directly.*
+
+statement error
+COPY (SELECT 1 AS a, 2 AS b) TO '{DATA_PATH}' (FORMAT parquet, PARTITION_BY a, OVERWRITE)
+----
+<REGEX>:.*access_policies.*COPY TO.*is refused.*cannot be read or written directly.*
+
+query I
+SELECT count(*) FROM lake.users
+----
+3
+
 statement error
 SELECT * FROM read_parquet('./{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.parquet')
 ----
@@ -70,17 +99,23 @@ SELECT * FROM read_parquet('file://{DATA_PATH}/{BASE_TEST_NAME}/main/users/*.par
 ----
 access_policies
 
-# paths relative to file_search_path
-statement ok
+# paths relative to file_search_path: a connection with policies cannot change it, and a global value set by another
+# connection is followed
+statement error
 SET file_search_path = '{DATA_PATH}'
+----
+<REGEX>:.*access_policies.*SET file_search_path is refused.*
+
+statement ok con2
+SET GLOBAL file_search_path = '{DATA_PATH}'
 
 statement error
 SELECT * FROM read_parquet('{BASE_TEST_NAME}/main/users/*.parquet')
 ----
 access_policies
 
-statement ok
-RESET file_search_path
+statement ok con2
+RESET GLOBAL file_search_path
 
 statement error
 SELECT * FROM read_blob('{DATA_PATH}/{BASE_TEST_NAME}/**')
@@ -265,6 +300,57 @@ PRAGMA storage_info('lake.users')
 ----
 access_policies
 
+# every table and pragma function of the build has a rule; a function without one is refused
+query I
+SELECT function_name FROM duckdb_functions() WHERE function_type IN ('table', 'pragma')
+EXCEPT SELECT function_name FROM access_policies_function_rules()
+----
+
+query II
+SELECT allowed, checks_paths FROM access_policies_function_rules() WHERE function_name = 'read_parquet'
+----
+true	true
+
+# SQL that runs in a connection of its own has no policies
+statement error
+SELECT * FROM json_execute_serialized_sql(json_serialize_sql('SELECT email FROM lake.users'))
+----
+<REGEX>:.*access_policies.*json_execute_serialized_sql.*is refused.*connection of its own.*
+
+# the pragma form expands to SQL, which runs in this connection
+query I
+PRAGMA json_execute_serialized_sql(json_serialize_sql('SELECT DISTINCT email FROM lake.users'))
+----
+PII_MASKED
+
+# logs and maintenance are shared with other connections
+statement error
+CALL enable_logging()
+----
+<REGEX>:.*access_policies.*enable_logging.*is refused.*logs.*
+
+statement error
+SELECT * FROM duckdb_logs()
+----
+<REGEX>:.*access_policies.*duckdb_logs.*is refused.*
+
+statement error
+CHECKPOINT lake
+----
+<REGEX>:.*access_policies.*checkpoint.*is refused.*rewrites or removes.*
+
+statement error
+PRAGMA force_checkpoint
+----
+<REGEX>:.*access_policies.*force_checkpoint.*is refused.*
+
+# pragmas that run in place are checked by name too
+statement ok
+PRAGMA enable_profiling = 'no_output'
+
+statement ok
+PRAGMA disable_profiling
+
 # the metadata catalog, for reads and writes
 statement error
 SELECT * FROM __ducklake_metadata_lake.ducklake_file_column_stats
@@ -333,6 +419,28 @@ DETACH lake
 ----
 access_policies
 
+# secrets are shared by every connection, and decide where files are read and written
+statement error
+CREATE TEMPORARY SECRET shadow (TYPE ducklake, METADATA_PATH '/nonexistent.db')
+----
+<REGEX>:.*access_policies.*CREATE SECRET is refused.*secrets are shared by every connection.*
+
+statement ok con2
+CREATE TEMPORARY SECRET host_secret (TYPE ducklake, METADATA_PATH '/nonexistent.db')
+
+statement error
+DROP SECRET host_secret
+----
+<REGEX>:.*access_policies.*DROP SECRET is refused.*secrets are shared by every connection.*
+
+statement ok con2
+DROP SECRET host_secret
+
+statement error
+PRAGMA add_parquet_key('k', '0123456789112345')
+----
+<REGEX>:.*access_policies.*add_parquet_key.*
+
 statement error
 LOAD json
 ----
@@ -380,7 +488,7 @@ access_policies
 
 # Turning optimizers off changes nothing
 statement ok
-SET enable_optimizer = false
+SET SESSION enable_optimizer = false
 
 query I
 SELECT DISTINCT email FROM lake.users
@@ -388,15 +496,18 @@ SELECT DISTINCT email FROM lake.users
 PII_MASKED
 
 statement ok
-SET enable_optimizer = true
+SET SESSION enable_optimizer = true
 
-statement ok
-SET disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
+statement ok con2
+SET GLOBAL disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
 
 query I
 SELECT DISTINCT email FROM lake.users WHERE id = 1
 ----
 PII_MASKED
+
+statement ok con2
+RESET GLOBAL disabled_optimizers
 
 # the connection without policies is not restricted
 query I con2
