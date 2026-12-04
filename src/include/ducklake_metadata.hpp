@@ -88,9 +88,11 @@ public:
 	static bool IsDuckLake(Catalog &catalog);
 	//! Whether the catalog is the metadata catalog of a DuckLake catalog
 	static bool IsMetadataCatalog(ClientContext &context, const string &catalog_name);
-	//! The paths that hold the data of a DuckLake catalog, as given to it (not normalized): its data path, and the
-	//! schemas, tables, data files and delete files that are not under it
+	//! The data path of a DuckLake catalog, as given to it (not normalized)
 	static vector<string> GetDataPaths(ClientContext &context, AttachedDatabase &ducklake);
+	//! The schemas, tables, data files and delete files that the metadata records at absolute paths, which may be
+	//! outside the data path (files registered by ducklake_add_data_files where they were)
+	static vector<string> GetRecordedPaths(ClientContext &context, AttachedDatabase &ducklake);
 	//! Reads the tags of tables of one DuckLake catalog, in the order of the requests. A table read without an AT
 	//! clause is found by its name at the snapshot of the transaction. Throws when the tags cannot be read
 	static vector<DuckLakeTableTags> ReadTags(ClientContext &context, AttachedDatabase &ducklake,

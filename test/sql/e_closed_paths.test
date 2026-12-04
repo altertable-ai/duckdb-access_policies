@@ -303,7 +303,7 @@ access_policies
 # every table and pragma function of the build has a rule; a function without one is refused
 query I
 SELECT function_name FROM duckdb_functions() WHERE function_type IN ('table', 'pragma')
-EXCEPT SELECT function_name FROM access_policies_function_rules()
+EXCEPT SELECT function_name FROM access_policies_function_rules() WHERE function_kind = 'table or pragma'
 ----
 
 query II
@@ -594,10 +594,10 @@ SELECT json_serialize_sql('SELECT 1') IS NOT NULL
 ----
 true
 
-query II
-SELECT allowed, checks_paths FROM access_policies_function_rules() WHERE function_name = 'json_serialize_plan'
+query III
+SELECT function_kind, allowed, checks_paths FROM access_policies_function_rules() WHERE function_name = 'json_serialize_plan'
 ----
-false	false
+scalar	false	false
 
 # the connection without policies is not restricted
 query I con2

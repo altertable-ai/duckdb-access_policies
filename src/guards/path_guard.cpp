@@ -9,6 +9,10 @@
 #include "ducklake_metadata.hpp"
 #include "policy_errors.hpp"
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace duckdb {
 
 //===--------------------------------------------------------------------===//
@@ -141,6 +145,54 @@ static bool PatternReaches(const string &pattern, const string &path) {
 	return true;
 }
 
+//! Whether the path is a symbolic link itself (where links can't be told apart, any path may be one)
+static bool MayBeSymbolicLink(const string &path) {
+#ifdef _WIN32
+	return true;
+#else
+	struct stat info;
+	return lstat(path.c_str(), &info) == 0 && S_ISLNK(info.st_mode);
+#endif
+}
+
+//! Normalize() for the many absolute paths that a DuckLake catalog records: their directories are shared, so each is
+//! resolved once, and a path is resolved on its own only when it is a symbolic link. Gives the same forms as
+//! Normalize(), which resolving each path takes a system call per component for
+class RecordedPathNormalizer {
+public:
+	explicit RecordedPathNormalizer(ClientContext &context_p) : context(context_p) {
+	}
+
+	vector<string> Normalize(const string &path_p) {
+		auto path = path_p;
+		while (path.size() > 1 && path.back() == '/') {
+			path.pop_back();
+		}
+		auto slash = path.find_last_of('/');
+		auto name = path.substr(slash + 1);
+		bool plain = !path.empty() && path[0] == '/' && slash != 0 && path.find('\\') == string::npos &&
+		             !StringUtil::Contains(path, "..") && name != "." && !MayBeSymbolicLink(path);
+		if (!plain) {
+			return duckdb::Normalize(context, path_p);
+		}
+		auto directory = path.substr(0, slash);
+		auto entry = directories.find(directory);
+		if (entry == directories.end()) {
+			entry = directories.emplace(directory, duckdb::Normalize(context, directory)).first;
+		}
+		vector<string> result;
+		for (auto &form : entry->second) {
+			result.push_back(form + "/" + StringUtil::Lower(name));
+		}
+		return result;
+	}
+
+private:
+	ClientContext &context;
+	//! The forms of each directory resolved so far
+	unordered_map<string, vector<string>> directories;
+};
+
 //===--------------------------------------------------------------------===//
 // Closed paths
 //===--------------------------------------------------------------------===//
@@ -167,6 +219,12 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context) {
 		for (auto &data_path : DuckLakeMetadata::GetDataPaths(context, *database)) {
 			// a relative data path may be resolved against the directory of the metadata as well
 			for (auto &normalized : Normalize(context, data_path, database_directories)) {
+				result.push_back({normalized, description});
+			}
+		}
+		RecordedPathNormalizer recorded(context);
+		for (auto &path : DuckLakeMetadata::GetRecordedPaths(context, *database)) {
+			for (auto &normalized : recorded.Normalize(path)) {
 				result.push_back({normalized, description});
 			}
 		}
@@ -207,6 +265,9 @@ void PathGuard::CheckValue(const Value &value, const string &what) {
 	// fails closed: a type that is not known to carry no path, and whose paths cannot be read here, is refused (a
 	// VARIANT keeps its string in a BLOB, which a file function would read as a path all the same)
 	auto &type = value.type();
+	if (type.IsNumeric() || type.IsTemporal()) {
+		return;
+	}
 	switch (type.id()) {
 	case LogicalTypeId::VARCHAR:
 		Check(StringValue::Get(value), what);
@@ -233,27 +294,6 @@ void PathGuard::CheckValue(const Value &value, const string &what) {
 		return;
 	case LogicalTypeId::SQLNULL:
 	case LogicalTypeId::BOOLEAN:
-	case LogicalTypeId::TINYINT:
-	case LogicalTypeId::SMALLINT:
-	case LogicalTypeId::INTEGER:
-	case LogicalTypeId::BIGINT:
-	case LogicalTypeId::HUGEINT:
-	case LogicalTypeId::UTINYINT:
-	case LogicalTypeId::USMALLINT:
-	case LogicalTypeId::UINTEGER:
-	case LogicalTypeId::UBIGINT:
-	case LogicalTypeId::UHUGEINT:
-	case LogicalTypeId::FLOAT:
-	case LogicalTypeId::DOUBLE:
-	case LogicalTypeId::DECIMAL:
-	case LogicalTypeId::DATE:
-	case LogicalTypeId::TIME:
-	case LogicalTypeId::TIME_TZ:
-	case LogicalTypeId::TIMESTAMP:
-	case LogicalTypeId::TIMESTAMP_SEC:
-	case LogicalTypeId::TIMESTAMP_MS:
-	case LogicalTypeId::TIMESTAMP_NS:
-	case LogicalTypeId::TIMESTAMP_TZ:
 	case LogicalTypeId::INTERVAL:
 	case LogicalTypeId::UUID:
 		return;

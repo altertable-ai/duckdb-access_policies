@@ -184,12 +184,8 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 		                                 "reading table " + table->name.GetIdentifierName());
 		optional<TableVersion> version;
 		if (get.at_clause) {
-			auto table_name = StringUtil::Join(vector<string> {table->ParentCatalog().GetName().GetIdentifierName(),
-			                                                   table->ParentSchema().name.GetIdentifierName(),
-			                                                   table->name.GetIdentifierName()},
-			                                   ".");
 			version = TableVersion::Parse(enforcement.context, get.at_clause->Unit().GetIdentifierName(),
-			                              get.at_clause->GetValue(), table_name);
+			                              get.at_clause->GetValue(), PolicyError::TableName(*table));
 		}
 		auto handle = enforcement.resolver.Add(*table, std::move(version));
 		scans.push_back(PendingScan {slot, *table, handle, filtered_by});

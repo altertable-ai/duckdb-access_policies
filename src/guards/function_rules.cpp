@@ -45,8 +45,8 @@ constexpr FunctionRule CheckPaths() {
 	return {FunctionAccess::CHECK_PATHS, nullptr};
 }
 
-//! The rules of the table and pragma functions of this build, by name
-const case_insensitive_map_t<FunctionRule> &Rules() {
+//! The rules of the table and pragma functions of this build, by name. Any other one is refused
+const case_insensitive_map_t<FunctionRule> &TableRules() {
 	static const case_insensitive_map_t<FunctionRule> rules {
 	    // rows, files and statistics of tables
 	    {"ducklake_scan", Refused(ROWS_REASON)},
@@ -237,14 +237,13 @@ const case_insensitive_map_t<FunctionRule> &ScalarRules() {
 }
 
 FunctionRule RuleFor(FunctionKind kind, const string &name) {
-	if (kind == FunctionKind::SCALAR) {
-		auto &rules = ScalarRules();
-		auto entry = rules.find(name);
-		return entry == rules.end() ? Allowed() : entry->second;
-	}
-	auto &rules = Rules();
+	bool scalar = kind == FunctionKind::SCALAR;
+	auto &rules = scalar ? ScalarRules() : TableRules();
 	auto entry = rules.find(name);
-	return entry == rules.end() ? Refused(UNKNOWN_REASON) : entry->second;
+	if (entry != rules.end()) {
+		return entry->second;
+	}
+	return scalar ? Allowed() : Refused(UNKNOWN_REASON);
 }
 
 const char *KindName(FunctionKind kind) {
@@ -293,19 +292,22 @@ void FunctionRules::Register(ExtensionLoader &loader) {
 	RulesListing listing;
 	listing.function_name = "access_policies_function_rules";
 	listing.columns = {{"function_name", LogicalType::VARCHAR},
+	                   {"function_kind", LogicalType::VARCHAR},
 	                   {"allowed", LogicalType::BOOLEAN},
 	                   {"checks_paths", LogicalType::BOOLEAN},
 	                   {"reason", LogicalType::VARCHAR}};
 	listing.rows = [] {
 		vector<vector<Value>> rows;
-		for (auto rules : {&Rules(), &ScalarRules()}) {
-			for (auto &entry : *rules) {
+		auto add = [&](const case_insensitive_map_t<FunctionRule> &rules, const char *kind) {
+			for (auto &entry : rules) {
 				auto &rule = entry.second;
-				rows.push_back({Value(entry.first), Value::BOOLEAN(rule.access != FunctionAccess::REFUSED),
+				rows.push_back({Value(entry.first), Value(kind), Value::BOOLEAN(rule.access != FunctionAccess::REFUSED),
 				                Value::BOOLEAN(rule.access == FunctionAccess::CHECK_PATHS),
 				                rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR)});
 			}
-		}
+		};
+		add(TableRules(), "table or pragma");
+		add(ScalarRules(), "scalar");
 		return rows;
 	};
 	listing.Register(loader);

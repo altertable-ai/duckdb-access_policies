@@ -16,11 +16,11 @@
 
 namespace duckdb {
 
-//! Guards the table functions of extensions that load after this one
+//! Guards the functions of extensions that load after this one
 class AccessPoliciesExtensionCallback : public ExtensionCallback {
 public:
 	void OnExtensionLoaded(DatabaseInstance &db, const string &name) override {
-		BindWrappers::WrapTableFunctions(db);
+		BindWrappers::WrapFunctions(db);
 	}
 };
 
@@ -43,7 +43,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	PlannerExtension::Register(config, std::move(planner_extension));
 
 	ExtensionCallback::Register(config, make_shared_ptr<AccessPoliciesExtensionCallback>());
-	BindWrappers::WrapTableFunctions(db);
+	BindWrappers::WrapFunctions(db);
 }
 
 void AccessPoliciesExtension::Load(ExtensionLoader &loader) {

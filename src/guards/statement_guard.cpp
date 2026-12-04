@@ -185,12 +185,12 @@ static vector<reference<TableCatalogEntry>> CatalogTables(ClientContext &context
 static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
                      vector<WriteCheck> &writes) {
 	StatementGuard::CheckNotMetadata(enforcement.context, table, what);
-	writes.push_back({enforcement.resolver.Add(table), what, string()});
+	writes.push_back({enforcement.resolver.Add(table), what, {}});
 }
 
-static string FullName(TableCatalogEntry &table) {
-	return StringUtil::Format("%s.%s.%s", table.ParentCatalog().GetName().GetIdentifierName(),
-	                          table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName());
+//! The table at the other end of a foreign key of a table in `catalog` and `schema`
+static QualifiedName ForeignKeyTarget(const Identifier &catalog, const Identifier &schema, const ForeignKeyInfo &info) {
+	return QualifiedName(catalog, info.schema.GetIdentifierName().empty() ? schema : info.schema, info.table);
 }
 
 //! A write of rows to a table. A foreign key checks every row written against the tables it links the table to, in
@@ -208,17 +208,16 @@ static void AddDataWrite(EnforcementContext &enforcement, TableCatalogEntry &tab
 			// the table itself, which is checked already
 			continue;
 		}
-		auto schema = info.schema.GetIdentifierName().empty() ? table.ParentSchema().name : info.schema;
-		auto linked =
-		    LookupTable(enforcement.context, QualifiedName(table.ParentCatalog().GetName(), schema, info.table));
+		auto linked = LookupTable(enforcement.context,
+		                          ForeignKeyTarget(table.ParentCatalog().GetName(), table.ParentSchema().name, info));
 		if (!linked) {
 			PolicyError::Refuse(
-			    what + " on table " + FullName(table),
+			    what + " on table " + PolicyError::TableName(table),
 			    StringUtil::Format("the table %s that a foreign key links it to cannot be found, so the "
 			                       "write cannot be checked",
 			                       info.table.GetIdentifierName()));
 		}
-		writes.push_back({enforcement.resolver.Add(*linked), what, FullName(table)});
+		writes.push_back({enforcement.resolver.Add(*linked), what, PolicyError::TableName(table)});
 	}
 }
 
@@ -237,14 +236,15 @@ void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteChec
 	if (!table.Matched()) {
 		return;
 	}
-	if (!write.written_through.empty()) {
+	auto policies = PolicyError::Names(table.PolicyNames());
+	if (write.linked_from) {
 		throw PermissionException(PolicyError::Format(
 		    "%s on table %s is refused: a foreign key links it to table %s, which is protected by %s, so whether the "
 		    "write succeeds would tell what that table holds",
-		    write.what, write.written_through, table.name, PolicyError::Names(table.PolicyNames())));
+		    write.what, *write.linked_from, table.name, policies));
 	}
 	throw PermissionException(PolicyError::Format("%s on table %s is refused: the table is protected by %s", write.what,
-	                                              table.name, PolicyError::Names(table.PolicyNames())));
+	                                              table.name, policies));
 }
 
 //===--------------------------------------------------------------------===//
@@ -310,9 +310,8 @@ static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable
 		if (foreign_key.type != ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE) {
 			continue;
 		}
-		auto schema = foreign_key.schema.GetIdentifierName().empty() ? name.Schema() : foreign_key.schema;
-		AddWriteByName(enforcement, QualifiedName(name.Catalog(), schema, foreign_key.table), "FOREIGN KEY reference",
-		               writes);
+		AddWriteByName(enforcement, ForeignKeyTarget(name.Catalog(), name.Schema(), foreign_key),
+		               "FOREIGN KEY reference", writes);
 	}
 }
 
