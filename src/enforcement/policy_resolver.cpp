@@ -126,6 +126,22 @@ vector<string> PolicyResolver::LatestTablePath(const string &display_name, vecto
 	return table_path;
 }
 
+void PolicyResolver::CheckReadColumns(const string &display_name, TableCatalogEntry &table,
+                                      const DuckLakeTableTags &tags) {
+	// the metadata is read at the snapshot that the extension resolves, the table at the one DuckLake resolves: when
+	// they differ, the columns could be matched to the wrong policies
+	vector<string> names;
+	for (auto &column : table.GetColumns().Logical()) {
+		names.push_back(column.Name().GetIdentifierName());
+	}
+	if (names != tags.read_column_names) {
+		throw PermissionException(PolicyError::Format("the columns of table %s differ from those in the metadata of "
+		                                              "its DuckLake catalog at the snapshot it is read at, so its "
+		                                              "policies cannot be checked",
+		                                              display_name));
+	}
+}
+
 PolicyResolver::ColumnMetadata PolicyResolver::LatestColumn(const string &display_name, const string &column_name,
                                                             const DuckLakeTableTags &tags) {
 	auto id = tags.column_ids.find(column_name);
@@ -176,6 +192,7 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 	result.name = StringUtil::Join(table_path, ".");
 	if (tags) {
 		table_path = LatestTablePath(result.name, std::move(table_path), *tags);
+		CheckReadColumns(result.name, table, *tags);
 	}
 
 	for (auto &column : table.GetColumns().Logical()) {

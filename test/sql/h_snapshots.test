@@ -2,6 +2,8 @@
 # description: H. Tables are resolved at the snapshot that the transaction reads
 # group: [sql]
 
+require icu
+
 include test/sql/setup/ducklake_users.test_template
 
 statement ok con2
@@ -65,3 +67,36 @@ query I con1
 SELECT email FROM lake.users_old ORDER BY id LIMIT 1
 ----
 PII_MASKED
+
+# H3: a read AT a timestamp without a time zone is resolved in the session's time zone, as DuckLake does. Columns a
+# and b swap names after the timestamp: the mask on b (the column that held 'secret' at the timestamp) still applies
+statement ok con2
+CREATE TABLE lake.swapped AS SELECT 'secret' AS a, 'public' AS b
+
+statement ok con_tz
+SET TimeZone = 'Pacific/Kiritimati'
+
+statement ok con_tz
+SET VARIABLE before_swap = current_localtimestamp()
+
+statement ok con2
+ALTER TABLE lake.swapped RENAME a TO tmp
+
+statement ok con2
+ALTER TABLE lake.swapped RENAME b TO a
+
+statement ok con2
+ALTER TABLE lake.swapped RENAME tmp TO b
+
+statement ok con_tz
+SET access_policies = $${"masks": [{"name": "secret", "columns": ["lake.main.swapped.b"], "default": "NULL"}]}$$
+
+query II con_tz
+SELECT b, a FROM lake.swapped
+----
+NULL	public
+
+query II con_tz
+SELECT a, b FROM lake.swapped AT (TIMESTAMP => getvariable('before_swap'))
+----
+NULL	public

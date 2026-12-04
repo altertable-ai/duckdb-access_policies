@@ -61,6 +61,8 @@ private:
 	//! Refuses a DuckLake table whose metadata cannot be found, and returns its name at the latest snapshot
 	static vector<string> LatestTablePath(const string &display_name, vector<string> table_path,
 	                                      const DuckLakeTableTags &tags);
+	//! Refuses a DuckLake table whose columns are not those of the metadata at the snapshot the table is read at
+	static void CheckReadColumns(const string &display_name, TableCatalogEntry &table, const DuckLakeTableTags &tags);
 	static ColumnMetadata LatestColumn(const string &display_name, const string &column_name,
 	                                   const DuckLakeTableTags &tags);
 	//! The mask that applies to a column, if any

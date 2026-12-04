@@ -130,20 +130,18 @@ optional<string> OverloadsRefusal(const string &name, const FUNCTION_SET &set,
 } // namespace
 
 optional<string> PolicyCatalog::Refusal(CatalogEntry &entry) {
+	if (entry.type == CatalogType::TABLE_ENTRY) {
+		// a policy names its tables in full, and they get their own policies
+		return nullopt;
+	}
+	// every other entry that a binder looks up belongs to a schema
 	auto name = entry.name.GetIdentifierName();
 	auto &catalog = entry.ParentCatalog();
 	auto full_name = StringUtil::Format("%s.%s.%s", catalog.GetName().GetIdentifierName(),
 	                                    entry.ParentSchema().name.GetIdentifierName(), name);
-	switch (entry.type) {
-	case CatalogType::TABLE_ENTRY:
-	case CatalogType::SCHEMA_ENTRY:
-		// a policy names its tables in full, and they get their own policies
-		return nullopt;
-	case CatalogType::VIEW_ENTRY:
+	if (entry.type == CatalogType::VIEW_ENTRY) {
 		// a view resolves the names in its body through the session (temporary tables, the search path)
 		return StringUtil::Format("can only read tables, not view %s", full_name);
-	default:
-		break;
 	}
 	if (!catalog.IsSystemCatalog()) {
 		return StringUtil::Format("can only use built-in functions and types, not %s", full_name);

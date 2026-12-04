@@ -32,8 +32,9 @@ struct TableVersion {
 	//! A BIGINT for VERSION, a TIMESTAMP WITH TIME ZONE for TIMESTAMP
 	Value value;
 
-	//! The AT clause of a read of `table_name`. Throws for a unit that DuckLake does not have
-	static TableVersion Parse(const string &unit, const Value &value, const string &table_name);
+	//! The AT clause of a read of `table_name`. A timestamp is cast in the session's time zone, as DuckLake does.
+	//! Throws for a unit that DuckLake does not have
+	static TableVersion Parse(ClientContext &context, const string &unit, const Value &value, const string &table_name);
 	bool operator==(const TableVersion &other) const;
 };
 
@@ -55,6 +56,8 @@ struct DuckLakeTableTags {
 	string latest_schema;
 	string latest_table;
 	vector<MetadataTag> table_tags;
+	//! Top-level column names in order, at the snapshot the query reads
+	vector<string> read_column_names;
 	//! Top-level column name, at the snapshot the query reads -> column id
 	case_insensitive_map_t<idx_t> column_ids;
 	//! Top-level column id -> its name at the latest snapshot

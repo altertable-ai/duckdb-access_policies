@@ -345,11 +345,11 @@ SELECT id FROM lake.users
 statement ok con_and
 SET SESSION enable_optimizer = true
 
-# disabled_optimizers is global: a connection with policies cannot set it, another one can
+# disabled_optimizers is global only: a connection with policies cannot set it, another one can
 statement error con_and
 SET disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'
 ----
-<REGEX>:.*access_policies.*SET disabled_optimizers is refused.*own session.*
+<REGEX>:.*access_policies.*SET disabled_optimizers is refused.*not known to leave the policies unchanged.*
 
 statement ok con_admin
 SET GLOBAL disabled_optimizers = 'filter_pullup,filter_pushdown,expression_rewriter,statistics_propagation,unused_columns,common_subexpressions'

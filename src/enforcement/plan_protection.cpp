@@ -187,8 +187,8 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 			                                                   table->ParentSchema().name.GetIdentifierName(),
 			                                                   table->name.GetIdentifierName()},
 			                                   ".");
-			version =
-			    TableVersion::Parse(get.at_clause->Unit().GetIdentifierName(), get.at_clause->GetValue(), table_name);
+			version = TableVersion::Parse(enforcement.context, get.at_clause->Unit().GetIdentifierName(),
+			                              get.at_clause->GetValue(), table_name);
 		}
 		auto handle = enforcement.resolver.Add(*table, std::move(version));
 		scans.push_back(PendingScan {slot, *table, handle, filtered_by});

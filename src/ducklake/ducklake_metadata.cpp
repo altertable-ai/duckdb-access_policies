@@ -169,12 +169,13 @@ vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDa
 //===--------------------------------------------------------------------===//
 // Tags
 //===--------------------------------------------------------------------===//
-TableVersion TableVersion::Parse(const string &unit, const Value &value, const string &table_name) {
+TableVersion TableVersion::Parse(ClientContext &context, const string &unit, const Value &value,
+                                 const string &table_name) {
 	if (StringUtil::CIEquals(unit, "version")) {
 		return {VersionUnit::VERSION, value.DefaultCastAs(LogicalType::BIGINT)};
 	}
 	if (StringUtil::CIEquals(unit, "timestamp")) {
-		return {VersionUnit::TIMESTAMP, value.DefaultCastAs(LogicalType::TIMESTAMP_TZ)};
+		return {VersionUnit::TIMESTAMP, value.CastAs(context, LogicalType::TIMESTAMP_TZ)};
 	}
 	throw NotImplementedException(
 	    PolicyError::Format("cannot enforce policies on a read of %s AT (%s)", table_name, unit));
@@ -226,15 +227,18 @@ static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake)
 }
 
 // One row per request. $1 is the schema version of the transaction: a table read without an AT clause is found by its
-// name at the last snapshot with that schema version. A version of an entry is visible at snapshot s when
-// begin_snapshot <= s < end_snapshot (end_snapshot NULL: still current).
+// name at the last snapshot with that schema version. A read AT a timestamp mirrors DuckLake, which reads the last
+// snapshot at or before it that the transaction sees: the snapshots it does not see have a later schema version, and
+// the snapshots with the same schema version have the same tables and columns. A version of an entry is visible at
+// snapshot s when begin_snapshot <= s < end_snapshot (end_snapshot NULL: still current).
 static constexpr const char *READ_TAGS_SQL = R"(
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
 -- the snapshot that each request reads
 reads AS (
 	SELECT request_id, schema_name, table_name,
 		CASE WHEN at_version IS NOT NULL THEN at_version
-		     WHEN at_time IS NOT NULL THEN (SELECT max(snapshot_id) FROM snapshots WHERE snapshot_time <= at_time)
+		     WHEN at_time IS NOT NULL THEN (SELECT max(snapshot_id) FROM snapshots
+		                                    WHERE snapshot_time::TIMESTAMPTZ <= at_time AND schema_version <= $1)
 		     ELSE (SELECT max(snapshot_id) FROM snapshots WHERE schema_version = $1) END AS snapshot_id
 	FROM requests
 ),
@@ -272,7 +276,7 @@ SELECT
 	 WHERE g.object_id = rt.table_id
 		AND g.begin_snapshot <= latest.snapshot_id AND (g.end_snapshot IS NULL OR latest.snapshot_id < g.end_snapshot)
 	) AS table_tags,
-	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name})
+	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name} ORDER BY c.column_order)
 	 FROM columns c
 	 WHERE c.table_id = rt.table_id AND c.parent_column IS NULL
 		AND c.begin_snapshot <= rt.snapshot_id AND (c.end_snapshot IS NULL OR rt.snapshot_id < c.end_snapshot)
@@ -328,7 +332,10 @@ static DuckLakeTableTags DecodeTable(const ResultRow &row) {
 	for (auto &entry : ListEntries(table_tags)) {
 		table.table_tags.push_back(DecodeTag(entry));
 	}
-	DecodeColumns(row.Get("read_columns"), [&](idx_t id, const string &name) { table.column_ids[name] = id; });
+	DecodeColumns(row.Get("read_columns"), [&](idx_t id, const string &name) {
+		table.read_column_names.push_back(name);
+		table.column_ids[name] = id;
+	});
 	DecodeColumns(row.Get("latest_columns"),
 	              [&](idx_t id, const string &name) { table.latest_column_names[id] = name; });
 	auto column_tags = row.Get("column_tags");

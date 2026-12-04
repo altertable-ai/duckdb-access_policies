@@ -26,7 +26,6 @@ const case_insensitive_map_t<SettingAccess> &Rules() {
 	    {"schema", SettingAccess::ALLOWED},
 	    {"search_path", SettingAccess::ALLOWED},
 	    {"enable_optimizer", SettingAccess::ALLOWED},
-	    {"disabled_optimizers", SettingAccess::ALLOWED},
 	    {"enable_progress_bar", SettingAccess::ALLOWED},
 	    {"enable_progress_bar_print", SettingAccess::ALLOWED},
 	    {"progress_bar_time", SettingAccess::ALLOWED},
