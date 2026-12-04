@@ -1,0 +1,77 @@
+# name: test/sql/j_metadata_connection.test
+# description: J. Nothing that a session creates or sets changes how the extension reads the metadata
+# group: [sql]
+
+require icu
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok con2
+EXECUTE tag_column('users', 'email', 'pii', 'true')
+
+# J1: macros in the default database, which every connection sees, cannot stand in for the functions of the metadata
+# query (max picks the latest snapshot, where the tag is)
+statement ok con1
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+statement ok con1
+CREATE MACRO memory.main.max(x) AS least(system.main.max(x), 1)
+
+statement ok con1
+CREATE MACRO memory.main.bool_and(x) AS true
+
+statement ok con1
+CREATE MACRO memory.main.list(x) AS NULL
+
+statement ok con1
+CREATE MACRO memory.main.ducklake_settings(x) AS TABLE SELECT '/nonexistent/' AS data_path
+
+query I con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+query I con1
+SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+statement ok con2
+DROP MACRO memory.main.max
+
+statement ok con2
+DROP MACRO memory.main.bool_and
+
+statement ok con2
+DROP MACRO memory.main.list
+
+statement ok con2
+DROP MACRO TABLE memory.main.ducklake_settings
+
+# J2: global settings that change how queries order and compare do not change the metadata query
+statement ok con2
+SET GLOBAL default_order = 'DESC'
+
+statement ok con2
+SET GLOBAL default_collation = 'nocase'
+
+statement ok con3
+SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+
+query II con3
+SELECT id, email FROM lake.users ORDER BY id ASC LIMIT 1
+----
+1	PII_MASKED
+
+query I con3
+SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id ASC LIMIT 1
+----
+PII_MASKED
+
+statement ok con2
+RESET GLOBAL default_order
+
+statement ok con2
+RESET GLOBAL default_collation

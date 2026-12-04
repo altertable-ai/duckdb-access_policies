@@ -76,10 +76,23 @@ static MetadataLocation GetMetadataLocation(ClientContext &context, AttachedData
 }
 
 //! The connection of the extension's own that reads the metadata for a session. It has no policies, so the refusals
-//! that apply to the session do not apply to it. It is kept with the session, so that reads do not each open one
+//! that apply to the session do not apply to it. It is kept with the session, so that reads do not each open one.
+//!
+//! Nothing that a session can create or set reaches its SQL: names resolve to built-in functions before the macros
+//! of the default database (which every connection can create), and the settings that change what the SQL computes
+//! are pinned for the connection, whatever their global values
 class InternalConnection : public ClientContextState {
 public:
 	explicit InternalConnection(DatabaseInstance &db) : connection(db) {
+		for (auto setting :
+		     {"search_path = 'system.main'", "default_order = 'ASC'", "default_null_order = 'NULLS_LAST'",
+		      "default_collation = ''", "integer_division = false", "errors_as_json = false"}) {
+			auto result = connection.Query(StringUtil::Format("SET SESSION %s", setting));
+			if (result->HasError()) {
+				throw InternalException(
+				    PolicyError::Format("cannot set %s on the metadata connection: %s", setting, result->GetError()));
+			}
+		}
 	}
 
 	static Connection &Get(ClientContext &context) {
@@ -244,7 +257,7 @@ latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
 ordered AS (
 	SELECT coalesce(bool_and(snapshot_time > previous), true) AS increasing
 	FROM (SELECT snapshot_time::TIMESTAMPTZ AS snapshot_time,
-	             lag(snapshot_time::TIMESTAMPTZ) OVER (ORDER BY snapshot_id) AS previous
+	             lag(snapshot_time::TIMESTAMPTZ) OVER (ORDER BY snapshot_id ASC) AS previous
 	      FROM snapshots)
 ),
 -- the snapshot that each request reads
@@ -300,7 +313,7 @@ SELECT
 	 WHERE g.object_id = rt.table_id
 		AND g.begin_snapshot <= latest.snapshot_id AND (g.end_snapshot IS NULL OR latest.snapshot_id < g.end_snapshot)
 	) AS table_tags,
-	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name} ORDER BY c.column_order)
+	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name} ORDER BY c.column_order ASC)
 	 FROM columns c
 	 WHERE c.table_id = rt.table_id AND c.parent_column IS NULL
 		AND c.begin_snapshot <= rt.snapshot_id AND (c.end_snapshot IS NULL OR rt.snapshot_id < c.end_snapshot)
