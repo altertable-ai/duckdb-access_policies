@@ -29,8 +29,8 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
 - **Fails closed.** A mask that no longer binds, tags that can't be read, a query shape that can't be checked: the
   query fails rather than returning data in clear. Errors raised by a policy never quote the value it read.
 - **Plain plans when nothing matches.** Connections without policies are left alone, and tables without policies get
-  the plain plan; protected ones go through DuckDB's secure view, so filters still push down to the scan and its zone
-  maps. Finding a DuckLake table's tags takes one metadata query per catalog and statement (see
+  the plain plan; protected ones go through a [secure view](#the-secure-view), so filters still push down to the scan
+  and its zone maps. Finding a DuckLake table's tags takes one metadata query per catalog and statement (see
   [metadata queries](#metadata-queries)).
 - **Policy-agnostic.** The host decides which policies apply to a principal and sets them on its connection. The
   extension knows nothing about users, roles or where policies come from.
@@ -47,6 +47,7 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
 - [Functions in policies](#functions-in-policies)
 - [Writes and DDL](#writes-and-ddl)
 - [Closing the other paths to the data](#closing-the-other-paths-to-the-data)
+- [How it works](#how-it-works)
 - [EXPLAIN](#explain)
 - [Performance](#performance)
 - [Failing closed](#failing-closed)
@@ -627,6 +628,55 @@ Table functions are guarded by wrapping their bind callbacks in the catalog when
 any other extension loads, so functions copied by other extensions (DuckLake copies `parquet_scan`) are guarded too. A
 check after binding catches any table function scan the wrapping missed.
 
+## How it works
+
+The extension works inside DuckDB's planner, through the two hooks of a planner extension: one before a statement is
+bound, one after. A connection without policies goes through both hooks untouched. For a connection with policies:
+
+1. **Before binding**, the statements refused outright (`ATTACH`, `LOAD`, `CREATE SECRET`, ...) are stopped, and the
+   paths of `COPY` are checked.
+2. **After binding, before the optimizer runs**, the extension walks the bound plan, subqueries in expressions
+   included. It refuses writes and DDL on protected tables, and finds the policies of every table the plan scans (for
+   a DuckLake table, with the [tags query](#metadata-queries)).
+3. **Each scan of a protected table is replaced** by a plan that applies its policies, inside a secure view:
+
+   ```text
+   Secure View   access_policies: lake.main.customers (row filters: ...; masks: ...)
+   └─ Projection the columns the query reads, each through its mask if it has one
+      └─ Filter  the row filters of the table, combined with AND
+         └─ Scan lake.main.customers, every column (only when the table has row filters)
+   ```
+
+   The row filters are bound on their own (see [the filter is bound on its own](#the-filter-is-bound-on-its-own)).
+   The tables their subqueries read are then protected the same way, one level at a time, until no level reads a
+   protected table. A scan that reads no masked column of a table that only masks protect is left as it is.
+4. **The optimizer runs** on that plan, as on any other.
+
+### The secure view
+
+The boundary is `LogicalSecureView`, the plan operator of DuckDB's `CREATE SECURE VIEW`. It returns the rows of the
+plan inside it unchanged, and only restricts what the optimizer may do across it. That is what keeps the rest of the
+query, the user's SQL, from observing what the policies hide:
+
+- **Filters of the query are pushed in only where that can't be observed.** A filter that can't fail goes down to the
+  scan, so `WHERE id = 3` still uses the scan's filters and zone maps. A filter that can raise an error or has side
+  effects (`error()`, a `CAST` that can fail, a division) is wrapped in a barrier: it is never moved below an operator
+  inside the view that removes rows, and always runs after the filters it ends up next to. It never runs on a hidden
+  row, or on a real value that a mask replaces.
+- **Join filters** that DuckDB builds from one side of a join cross the boundary too: they can't fail, since a cast
+  that could is made a `TRY_CAST` that keeps the rows it can't convert.
+- **Statistics cross it only when it emits every row it reads**, which is the case for a table that only masks
+  protect, and then only those of the columns it emits: the masked values. For a table with row filters, neither the
+  statistics of its columns nor the number of rows that pass the filters reach the plan outside, so neither
+  `stats()` nor the optimizer can learn anything from hidden rows.
+- **The boundary stays in place** even when the optimizer finds that the plan inside it returns no rows: the plan
+  outside never depends on what is inside.
+- **Columns that neither the query nor the row filters use are removed** through it, as through any projection.
+- **EXPLAIN shows the boundary, not what is inside it**, with the filters of the query that were pushed in (see
+  [EXPLAIN](#explain)).
+
+Both are part of DuckDB: secure views since v2.0.0, and the hook before binding since v2.0.1.
+
 ## EXPLAIN
 
 A protected table shows up as a secure-view boundary named after the table, its row filters and the masks applied,
@@ -653,11 +703,12 @@ EXPLAIN SELECT name, email FROM lake.customers WHERE id = 3;
 - **Plain plans when nothing matches.** A table no policy matches, and a query that reads no masked column of a table
   that only masks protect, get the same plan as without the extension. For a DuckLake table, telling that still takes
   the [tags query](#metadata-queries).
-- **Pushdown still works.** The boundary is DuckDB's secure view: filters of the query that can't throw are pushed
-  through it to the scan (`WHERE id = 1` still uses the scan's filters and zone maps); filters that could throw stay
-  above it, so they never see rows or values they shouldn't. Since EXPLAIN hides what is inside the boundary, the
-  pushed filters show on the boundary.
-- **Statistics of protected tables don't cross the boundary**, so they can't leak through `stats()` or through plans.
+- **Pushdown still works.** The boundary is a [secure view](#the-secure-view): filters of the query that can't throw
+  are pushed through it to the scan (`WHERE id = 1` still uses the scan's filters and zone maps); filters that could
+  throw run after the row filters, so they never see rows or values they shouldn't. Since EXPLAIN hides what is inside
+  the boundary, the pushed filters show on the boundary.
+- **Statistics of tables with row filters don't cross the boundary**, so they can't leak through `stats()` or through
+  plans. For a table that only masks protect, only the statistics of the masked values do.
 - **Only the columns used are read.** A filtered table's scan is given every column, so that filters can use any of
   them; the optimizer removes the ones that neither the filters nor the query use (with the optimizer off, every
   column is read).
