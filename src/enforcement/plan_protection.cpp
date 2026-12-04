@@ -18,6 +18,7 @@
 #include "enforcement_context.hpp"
 #include "function_rules.hpp"
 #include "mask_binder.hpp"
+#include "policy_catalog.hpp"
 #include "policy_errors.hpp"
 #include "policy_sql.hpp"
 
@@ -278,7 +279,6 @@ unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOp
 
 	// SELECT <the columns of the scan> FROM <scan> WHERE <filter> AND ..., bound by a binder that sees neither the
 	// CTEs nor the columns of the query
-	auto &original_get = get;
 	unique_ptr<LogicalOperator> result;
 	try {
 		auto input_binder = Binder::CreateBinder(enforcement.context, &binder, BinderType::VIEW_BINDER);
@@ -298,6 +298,7 @@ unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOp
 		select.node = std::move(node);
 
 		auto filter_binder = Binder::CreateBinder(enforcement.context, &binder, BinderType::VIEW_BINDER);
+		PolicyCatalog::Restrict(*filter_binder, "row filter " + FilterNames(table));
 		result = filter_binder->Bind(select.Cast<SQLStatement>()).plan;
 	} catch (std::exception &ex) {
 		PolicyError::RethrowBind(ex, StringUtil::Format("row filter %s to table %s", FilterNames(table), table.name));
@@ -312,7 +313,7 @@ unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOp
 	// the tables that the filters read get their own policies, on the next level
 	auto nested_filtered_by = filtered_by;
 	nested_filtered_by.push_back(table.name);
-	auto nested = Collect(result, original_get, nested_filtered_by);
+	auto nested = Collect(result, get, nested_filtered_by);
 	next_level.insert(next_level.end(), nested.begin(), nested.end());
 	return result;
 }

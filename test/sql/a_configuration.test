@@ -162,7 +162,7 @@ SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.em
 statement error con_fn2
 SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "getenv('HOME')"}]}$$
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call getenv.*
+<REGEX>:.*Invalid value.*access_policies.*mask "m" (cannot call|calls function) getenv.*
 
 statement error con_fn3
 SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_setting('TimeZone')"}]}$$

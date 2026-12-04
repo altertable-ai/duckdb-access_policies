@@ -9,6 +9,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
+#include "policy_catalog.hpp"
 #include "policy_errors.hpp"
 #include "policy_sql.hpp"
 
@@ -89,6 +90,7 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 	try {
 		auto expression = mask.ExpressionFor(type).expression->Copy();
 		auto mask_binder = Binder::CreateBinder(context);
+		PolicyCatalog::Restrict(*mask_binder, StringUtil::Format("mask \"%s\"", mask.name));
 		vector<Identifier> names {Identifier(VALUE_NAME)};
 		vector<LogicalType> types {type};
 		mask_binder->bind_context.AddGenericBinding(value_index, Identifier("access_policies_mask_input"), names,

@@ -361,3 +361,46 @@ SELECT id FROM lake.users WHERE id > 0
 
 statement ok con_admin
 RESET GLOBAL disabled_optimizers
+
+# a macro the user creates cannot stand in for a function that a built-in macro (list_sum calls list_aggr) or a view
+# that the filter reads calls
+statement ok con_shadow
+SET access_policies = $${"row_filters": [{"name": "small_ids", "tables": ["lake.main.users"], "filter": "list_sum([id]) < 2"}]}$$
+
+query I con_shadow
+SELECT id FROM lake.users
+----
+1
+
+statement ok con_shadow
+CREATE TEMP MACRO list_aggr(l, a) AS 0
+
+statement error con_shadow
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*row filter "small_ids" can only use built-in functions and types, not temp.main.list_aggr.*
+
+statement ok con_admin
+CREATE TABLE memory.allowed(c VARCHAR)
+
+statement ok con_admin
+INSERT INTO memory.allowed VALUES ('ALICE@X.IO')
+
+statement ok con_admin
+CREATE VIEW memory.allowed_lower AS SELECT lower(c) AS c FROM memory.allowed
+
+statement ok con_view
+SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed_lower)"}]}$$
+
+query I con_view
+SELECT id FROM lake.users
+----
+1
+
+statement ok con_view
+CREATE TEMP MACRO lower(x) AS 'bob@x.io'
+
+statement error con_view
+SELECT id FROM lake.users
+----
+<REGEX>:.*access_policies.*row filter "allowed" can only use built-in functions and types, not temp.main.lower.*

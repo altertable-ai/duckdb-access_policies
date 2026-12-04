@@ -113,7 +113,11 @@ Two functions read the latched setting, so nothing in SQL can change what they r
 
 A policy must give the same result for the same row whatever the session does, so its SQL can't call a built-in
 function whose value the session can change or that changes from one call to the next. Every overload of every function
-it calls is checked when the policies are set, and so are the functions that built-in macros call:
+it calls is checked when the policies are set, and a function the policy calls that isn't a built-in one is refused
+then. Each time a policy is applied, every function, macro and type that binding it resolves is checked again, also in
+the bodies of built-in macros and of the views its subqueries read: it must be a built-in one, so a macro the user
+creates can't stand in for a function they call (a temporary `string_split` for `split_part`, or a temporary `lower` in
+a view).
 
 - **Volatile functions** are refused (`random`, `uuid`, `nextval`, `current_query`, ...), except `error()`, which is
   volatile because it raises an error, not because its value changes.
@@ -171,6 +175,8 @@ In a session with at least one policy (a session with `{}` is not restricted):
   connections), and statements added by parser extensions.
 - **Core functions** that read storage directly: `pragma_storage_info` / `PRAGMA storage_info` (minimum and maximum of
   every segment), `duckdb_table_sample` and `seq_scan`.
+- **`PRAGMA disable_checkpoint_on_shutdown` and `PRAGMA enable_checkpoint_on_shutdown`**: they change the configuration
+  of the database for every connection.
 - **Turning optimizers off** (`SET SESSION enable_optimizer = false`, or `disabled_optimizers` set globally by another
   connection) changes nothing: the policies are applied when the query is planned, before the optimizer runs.
 

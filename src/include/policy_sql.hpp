@@ -6,10 +6,8 @@
 // The SQL of masks and row filters, parsed and checked once, when the policies are set. Checking makes it independent
 // of the session: functions and types resolve to built-in ones only, and tables must be named with their catalog and
 // schema, so that nothing the user of the connection creates (macros, temporary tables, CTEs, the search path) can
-// change what a policy does. Functions whose value depends on the session (getvariable, current_setting, ...) or
-// changes from call to call (random, nextval, current_query, ...) are refused. The settings that change what built-in
-// functions compute (TimeZone, default_collation, ...) cannot be changed by a connection with policies (see
-// setting_rules.hpp).
+// change what a policy does. The functions a policy may call are those of policy_catalog.hpp, which also restricts the
+// binders that bind policies.
 //===----------------------------------------------------------------------===//
 
 #pragma once

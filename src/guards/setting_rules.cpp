@@ -6,6 +6,7 @@
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "path_guard.hpp"
 #include "policy_errors.hpp"
+#include "rules_listing.hpp"
 
 namespace duckdb {
 
@@ -37,44 +38,6 @@ const case_insensitive_map_t<SettingAccess> &Rules() {
 	return rules;
 }
 
-//===--------------------------------------------------------------------===//
-// access_policies_setting_rules()
-//===--------------------------------------------------------------------===//
-struct RulesState : public GlobalTableFunctionState {
-	vector<pair<string, SettingAccess>> rules;
-	idx_t offset = 0;
-};
-
-unique_ptr<FunctionData> RulesBind(ClientContext &context, TableFunctionBindInput &input,
-                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	names.emplace_back("setting_name");
-	names.emplace_back("checks_paths");
-	return_types = {LogicalType::VARCHAR, LogicalType::BOOLEAN};
-	return nullptr;
-}
-
-unique_ptr<GlobalTableFunctionState> RulesInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto state = make_uniq<RulesState>();
-	for (auto &entry : Rules()) {
-		state->rules.emplace_back(entry.first, entry.second);
-	}
-	std::sort(
-	    state->rules.begin(), state->rules.end(),
-	    [](const pair<string, SettingAccess> &a, const pair<string, SettingAccess> &b) { return a.first < b.first; });
-	return std::move(state);
-}
-
-void RulesFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &state = input.global_state->Cast<RulesState>();
-	idx_t count = 0;
-	while (state.offset < state.rules.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &entry = state.rules[state.offset++];
-		output.data[0].Append(Value(entry.first));
-		output.data[1].Append(Value::BOOLEAN(entry.second == SettingAccess::CHECK_PATH));
-		count++;
-	}
-}
-
 } // namespace
 
 void SettingRules::Check(PathGuard &paths, const string &name, SetScope scope, optional_ptr<const Value> value) {
@@ -103,8 +66,17 @@ void SettingRules::Check(PathGuard &paths, const string &name, SetScope scope, o
 }
 
 void SettingRules::Register(ExtensionLoader &loader) {
-	TableFunction rules("access_policies_setting_rules", {}, RulesFunction, RulesBind, RulesInit);
-	loader.RegisterFunction(rules);
+	RulesListing listing;
+	listing.function_name = "access_policies_setting_rules";
+	listing.columns = {{"setting_name", LogicalType::VARCHAR}, {"checks_paths", LogicalType::BOOLEAN}};
+	listing.rows = [] {
+		vector<vector<Value>> rows;
+		for (auto &entry : Rules()) {
+			rows.push_back({Value(entry.first), Value::BOOLEAN(entry.second == SettingAccess::CHECK_PATH)});
+		}
+		return rows;
+	};
+	listing.Register(loader);
 }
 
 } // namespace duckdb

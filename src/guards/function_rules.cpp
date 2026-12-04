@@ -4,6 +4,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "path_guard.hpp"
 #include "policy_errors.hpp"
+#include "rules_listing.hpp"
 
 namespace duckdb {
 
@@ -191,8 +192,9 @@ const case_insensitive_map_t<FunctionRule> &Rules() {
 	    {"collations", Allowed()},
 	    {"database_list", Allowed()},
 	    {"database_size", Allowed()},
-	    {"disable_checkpoint_on_shutdown", Allowed()},
-	    {"enable_checkpoint_on_shutdown", Allowed()},
+	    {"disable_checkpoint_on_shutdown",
+	     Refused("it changes the configuration of the database for every connection")},
+	    {"enable_checkpoint_on_shutdown", Refused("it changes the configuration of the database for every connection")},
 	    {"disable_object_cache", Allowed()},
 	    {"enable_object_cache", Allowed()},
 	    {"disable_optimizer", Allowed()},
@@ -229,49 +231,6 @@ FunctionRule RuleFor(const string &name) {
 	return entry == rules.end() ? Refused(UNKNOWN_REASON) : entry->second;
 }
 
-//===--------------------------------------------------------------------===//
-// access_policies_function_rules()
-//===--------------------------------------------------------------------===//
-struct RulesState : public GlobalTableFunctionState {
-	vector<pair<string, FunctionRule>> rules;
-	idx_t offset = 0;
-};
-
-unique_ptr<FunctionData> RulesBind(ClientContext &context, TableFunctionBindInput &input,
-                                   vector<LogicalType> &return_types, vector<Identifier> &names) {
-	names.emplace_back("function_name");
-	names.emplace_back("allowed");
-	names.emplace_back("checks_paths");
-	names.emplace_back("reason");
-	return_types = {LogicalType::VARCHAR, LogicalType::BOOLEAN, LogicalType::BOOLEAN, LogicalType::VARCHAR};
-	return nullptr;
-}
-
-unique_ptr<GlobalTableFunctionState> RulesInit(ClientContext &context, TableFunctionInitInput &input) {
-	auto state = make_uniq<RulesState>();
-	for (auto &entry : Rules()) {
-		state->rules.emplace_back(entry.first, entry.second);
-	}
-	std::sort(
-	    state->rules.begin(), state->rules.end(),
-	    [](const pair<string, FunctionRule> &a, const pair<string, FunctionRule> &b) { return a.first < b.first; });
-	return std::move(state);
-}
-
-void RulesFunction(ClientContext &context, TableFunctionInput &input, DataChunk &output) {
-	auto &state = input.global_state->Cast<RulesState>();
-	idx_t count = 0;
-	while (state.offset < state.rules.size() && count < STANDARD_VECTOR_SIZE) {
-		auto &entry = state.rules[state.offset++];
-		auto &rule = entry.second;
-		output.data[0].Append(Value(entry.first));
-		output.data[1].Append(Value::BOOLEAN(rule.access != FunctionAccess::REFUSED));
-		output.data[2].Append(Value::BOOLEAN(rule.access == FunctionAccess::CHECK_PATHS));
-		output.data[3].Append(rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR));
-		count++;
-	}
-}
-
 } // namespace
 
 void FunctionRules::Check(FunctionKind kind, PathGuard &paths, const string &name, const vector<Value> &inputs,
@@ -295,8 +254,23 @@ void FunctionRules::Check(FunctionKind kind, PathGuard &paths, const string &nam
 }
 
 void FunctionRules::Register(ExtensionLoader &loader) {
-	TableFunction rules("access_policies_function_rules", {}, RulesFunction, RulesBind, RulesInit);
-	loader.RegisterFunction(rules);
+	RulesListing listing;
+	listing.function_name = "access_policies_function_rules";
+	listing.columns = {{"function_name", LogicalType::VARCHAR},
+	                   {"allowed", LogicalType::BOOLEAN},
+	                   {"checks_paths", LogicalType::BOOLEAN},
+	                   {"reason", LogicalType::VARCHAR}};
+	listing.rows = [] {
+		vector<vector<Value>> rows;
+		for (auto &entry : Rules()) {
+			auto &rule = entry.second;
+			rows.push_back({Value(entry.first), Value::BOOLEAN(rule.access != FunctionAccess::REFUSED),
+			                Value::BOOLEAN(rule.access == FunctionAccess::CHECK_PATHS),
+			                rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR)});
+		}
+		return rows;
+	};
+	listing.Register(loader);
 }
 
 } // namespace duckdb

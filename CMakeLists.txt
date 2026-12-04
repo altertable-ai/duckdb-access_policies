@@ -17,6 +17,8 @@ include_directories(src/include)
 
 set(EXTENSION_SOURCES
     src/common/policy_errors.cpp
+    src/common/rules_listing.cpp
+    src/config/policy_catalog.cpp
     src/config/policy_config.cpp
     src/config/policy_sql.cpp
     src/ducklake/ducklake_metadata.cpp
