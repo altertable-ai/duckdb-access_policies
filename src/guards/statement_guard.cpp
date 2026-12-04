@@ -1,6 +1,7 @@
 #include "statement_guard.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/index_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -117,23 +118,68 @@ void StatementGuard::CheckNotMetadata(ClientContext &context, TableCatalogEntry 
 struct NamedTarget {
 	//! The catalog of the name ("a.b" may name a schema or a catalog, as the binder decides)
 	string catalog;
-	//! The table it names, if it names a table that exists
+	//! The table that the entry it names is, or belongs to (an index), if the entry exists
 	optional_ptr<TableCatalogEntry> table;
 };
 
-static NamedTarget ResolveTarget(ClientContext &context, const QualifiedName &name_p) {
+static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const QualifiedName &name) {
+	// tables and views share a catalog set: the entry found may be a view
+	auto entry =
+	    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+	if (entry && entry->type == CatalogType::TABLE_ENTRY) {
+		return entry->Cast<TableCatalogEntry>();
+	}
+	return nullptr;
+}
+
+//! What a name of an entry of kind `type` refers to
+static NamedTarget ResolveTarget(ClientContext &context, const QualifiedName &name_p,
+                                 CatalogType type = CatalogType::TABLE_ENTRY) {
 	auto name = name_p;
 	Binder::BindSchemaOrCatalog(context, name);
 	NamedTarget target;
 	target.catalog =
 	    (name.Catalog().empty() ? DatabaseManager::GetDefaultDatabase(context) : name.Catalog()).GetIdentifierName();
-	// tables and views share a catalog set: the entry found may be a view
-	auto entry =
-	    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, name), OnEntryNotFound::RETURN_NULL);
-	if (entry && entry->type == CatalogType::TABLE_ENTRY) {
-		target.table = entry->Cast<TableCatalogEntry>();
+	switch (type) {
+	case CatalogType::TABLE_ENTRY:
+	case CatalogType::VIEW_ENTRY:
+		target.table = LookupTable(context, name);
+		break;
+	case CatalogType::INDEX_ENTRY: {
+		auto entry =
+		    Catalog::GetEntry(context, EntryLookupInfo(CatalogType::INDEX_ENTRY, name), OnEntryNotFound::RETURN_NULL);
+		if (entry) {
+			auto &index = entry->Cast<IndexCatalogEntry>();
+			target.table = LookupTable(
+			    context, QualifiedName(index.ParentCatalog().GetName(), index.GetSchemaName(), index.GetTableName()));
+		}
+		break;
+	}
+	default:
+		// other entries are not tables, nor part of one
+		break;
 	}
 	return target;
+}
+
+//! The tables of every schema of a catalog
+static vector<reference<TableCatalogEntry>> CatalogTables(ClientContext &context, const string &catalog_name) {
+	vector<reference<TableCatalogEntry>> tables;
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(catalog_name));
+	if (!catalog) {
+		return tables;
+	}
+	// the schemas are listed first: scanning one while they are scanned would wait on the scan
+	vector<reference<SchemaCatalogEntry>> schemas;
+	catalog->ScanSchemas(context, [&](SchemaCatalogEntry &schema) { schemas.push_back(schema); });
+	for (auto &schema : schemas) {
+		schema.get().Scan(context, CatalogType::TABLE_ENTRY, [&](CatalogEntry &entry) {
+			if (entry.type == CatalogType::TABLE_ENTRY) {
+				tables.push_back(entry.Cast<TableCatalogEntry>());
+			}
+		});
+	}
+	return tables;
 }
 
 static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
@@ -142,10 +188,10 @@ static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, 
 	writes.push_back({enforcement.resolver.Add(table), what});
 }
 
-//! A write or DDL on an entry by name: checked if the entry is a table
+//! A write or DDL on an entry by name: checked if the entry is a table or part of one
 static void AddWriteByName(EnforcementContext &enforcement, const QualifiedName &name, const string &what,
-                           vector<WriteCheck> &writes) {
-	auto target = ResolveTarget(enforcement.context, name);
+                           vector<WriteCheck> &writes, CatalogType type = CatalogType::TABLE_ENTRY) {
+	auto target = ResolveTarget(enforcement.context, name, type);
 	CheckNotMetadataCatalog(enforcement.context, target.catalog, what);
 	if (target.table) {
 		AddWrite(enforcement, *target.table, what, writes);
@@ -238,28 +284,7 @@ static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vec
 	if (info.type == AlterType::ALTER_DATABASE) {
 		PolicyError::Refuse("ALTER DATABASE", "renaming databases could change what the policies apply to");
 	}
-	AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes);
-}
-
-static void CheckDropSchema(EnforcementContext &enforcement, DropInfo &info, vector<WriteCheck> &writes) {
-	auto &context = enforcement.context;
-	auto catalog = ResolveTarget(context, info.GetQualifiedName()).catalog;
-	CheckNotMetadataCatalog(context, catalog, "DROP SCHEMA");
-	if (!info.cascade) {
-		// a schema can only be dropped with the tables in it when CASCADE is given
-		return;
-	}
-	auto what = "DROP SCHEMA ... CASCADE";
-	auto schema =
-	    Catalog::GetSchema(context, Identifier(catalog), info.GetQualifiedName().Name(), OnEntryNotFound::RETURN_NULL);
-	if (!schema) {
-		if (info.if_not_found == OnEntryNotFound::RETURN_NULL) {
-			return;
-		}
-		PolicyError::Refuse(what, "the schema cannot be found, so the tables in it cannot be checked");
-	}
-	schema->Scan(context, CatalogType::TABLE_ENTRY,
-	             [&](CatalogEntry &entry) { AddWrite(enforcement, entry.Cast<TableCatalogEntry>(), what, writes); });
+	AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes, info.GetCatalogType());
 }
 
 //! Secrets are shared by every connection of the database, and decide where and with which credentials files are read
@@ -272,9 +297,12 @@ static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector
 	switch (info.type) {
 	case CatalogType::DATABASE_ENTRY:
 		PolicyError::Refuse("DROP DATABASE", "detaching databases could change what the policies apply to");
+	case CatalogType::SECRET_ENTRY:
+		PolicyError::Refuse("DROP SECRET", SECRETS_REASON);
+	case CatalogType::PREPARED_STATEMENT:
+		// DEALLOCATE: prepared statements belong to the connection
+		return;
 	case CatalogType::SCHEMA_ENTRY:
-		CheckDropSchema(enforcement, info, writes);
-		break;
 	case CatalogType::TABLE_ENTRY:
 	case CatalogType::VIEW_ENTRY:
 	case CatalogType::INDEX_ENTRY:
@@ -282,16 +310,23 @@ static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector
 	case CatalogType::MACRO_ENTRY:
 	case CatalogType::TABLE_MACRO_ENTRY:
 	case CatalogType::TYPE_ENTRY:
-		AddWriteByName(enforcement, info.GetQualifiedName(), "DROP", writes);
 		break;
-	case CatalogType::PREPARED_STATEMENT:
-		// DEALLOCATE: prepared statements belong to the connection
-		break;
-	case CatalogType::SECRET_ENTRY:
-		PolicyError::Refuse("DROP SECRET", SECRETS_REASON);
 	default:
 		PolicyError::Refuse("DROP " + CatalogTypeToString(info.type),
 		                    "it is not known to leave the policies unchanged");
+	}
+	auto &context = enforcement.context;
+	auto what = info.cascade ? "DROP ... CASCADE" : "DROP";
+	auto target = ResolveTarget(context, info.GetQualifiedName(), info.type);
+	CheckNotMetadataCatalog(context, target.catalog, what);
+	if (info.cascade) {
+		// CASCADE also drops what depends on the entry (a table whose default uses a sequence, whose column has a
+		// type), in any schema of its catalog
+		for (auto &table : CatalogTables(context, target.catalog)) {
+			AddWrite(enforcement, table, what, writes);
+		}
+	} else if (target.table) {
+		AddWrite(enforcement, *target.table, what, writes);
 	}
 }
 

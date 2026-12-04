@@ -136,7 +136,9 @@ resolves the names in its body through the session, where a temporary table or t
 
 A table that a mask or row filter of the session matches is read-only for that session. Refused on it: `INSERT` (also `BY NAME` and
 `ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`, every `ALTER TABLE` (renames included),
-`COMMENT ON`, `CREATE INDEX`, `DROP` (also `IF EXISTS`, and `DROP SCHEMA ... CASCADE` of its schema),
+`COMMENT ON` (also of its indexes), `CREATE INDEX`, `DROP` (also `IF EXISTS`, and `DROP INDEX` of its indexes), any
+`DROP ... CASCADE` in its catalog (CASCADE follows dependencies such as a sequence in a default or a type of a column,
+across schemas),
 `CREATE OR REPLACE`, and foreign keys that reference it (`CREATE TABLE probe(x VARCHAR REFERENCES people(email))` would
 tell, value by value, what the column holds). Tables no policy matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
 works, and the copy holds masked values.
@@ -256,8 +258,8 @@ The query fails rather than returning unprotected data when:
 - two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a table
   or column that was dropped since), or the transaction changed the schema of the DuckLake catalog;
-- a query shape can't be checked (a `COPY` path that isn't constant, a `DROP SCHEMA ... CASCADE` whose schema can't be
-  found).
+- a query shape can't be checked (a `COPY` path that isn't constant, a `DROP` of an entry kind the extension doesn't
+  know).
 
 ## Limitations
 
