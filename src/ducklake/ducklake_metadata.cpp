@@ -187,6 +187,18 @@ static void InternalQuery(ClientContext &context, const string &sql, vector<Valu
 	refuse(result->GetError());
 }
 
+//! Runs a query that returns one column of paths, and returns the paths that are not empty
+static vector<string> QueryPaths(ClientContext &context, const string &sql, const string &what) {
+	vector<string> result;
+	InternalQuery(context, sql, {}, what, [&](const ResultRow &row) {
+		auto value = row.Get("path");
+		if (!value.IsNull() && !value.ToString().empty()) {
+			result.push_back(value.ToString());
+		}
+	});
+	return result;
+}
+
 vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDatabase &ducklake) {
 	vector<string> result;
 	auto option = GetAttachOption(ducklake, "data_path");
@@ -194,15 +206,23 @@ vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDa
 		result.push_back(*option);
 	}
 	auto name = ducklake.GetName().GetIdentifierName();
-	auto sql = "SELECT data_path FROM ducklake_settings(" + SQLString::ToString(name) + ")";
-	InternalQuery(context, sql, {}, StringUtil::Format("the data path of DuckLake catalog \"%s\"", name),
-	              [&](const ResultRow &row) {
-		              auto value = row.Get("data_path");
-		              if (!value.IsNull() && !value.ToString().empty()) {
-			              result.push_back(value.ToString());
-		              }
-	              });
+	auto settings =
+	    QueryPaths(context, "SELECT data_path AS path FROM ducklake_settings(" + SQLString::ToString(name) + ")",
+	               StringUtil::Format("the data path of DuckLake catalog \"%s\"", name));
+	result.insert(result.end(), settings.begin(), settings.end());
 	return result;
+}
+
+vector<string> DuckLakeMetadata::GetRecordedPaths(ClientContext &context, AttachedDatabase &ducklake) {
+	// files that later snapshots removed stay on disk until they are cleaned up, so every version counts
+	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
+	vector<string> queries;
+	for (auto table : {"ducklake_schema", "ducklake_table", "ducklake_data_file", "ducklake_delete_file"}) {
+		queries.push_back(StringUtil::Format("SELECT path FROM %s%s WHERE NOT path_is_relative", prefix, table));
+	}
+	return QueryPaths(context, StringUtil::Join(queries, " UNION "),
+	                  StringUtil::Format("the paths outside the data path of DuckLake catalog \"%s\"",
+	                                     ducklake.GetName().GetIdentifierName()));
 }
 
 //===--------------------------------------------------------------------===//

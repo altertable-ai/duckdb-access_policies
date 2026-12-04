@@ -80,6 +80,9 @@ Two functions read the latched setting, so nothing in SQL can change what they r
 
 - **Name and type don't change.** The mask's result is cast to the column's type. When that cast fails, the query fails
   with an error that names the policy and the column.
+- **Errors raised by a mask don't show their message**: a failing `CAST` or function would quote the value it read
+  (`Could not convert string 'alice@x.io'`). The query fails with an error that names the mask and the column, and
+  nothing else. `error()` with a constant message keeps its message, since the policy chose it.
 - **`by_type` keys are DuckDB type ids** (`VARCHAR`, `JSON`, `INTEGER`, `DECIMAL`, `TIMESTAMP WITH TIME ZONE`, `LIST`,
   `STRUCT`, `MAP`, ...), case-insensitive. Parameterized types match by id: `DECIMAL(18,2)` uses `DECIMAL` and
   `INTEGER[]` uses `LIST`. A `JSON` column uses its `JSON` key, or else its `VARCHAR` key. Other types use `default`.
@@ -113,6 +116,9 @@ Two functions read the latched setting, so nothing in SQL can change what they r
   table can't change what they refer to. `WITH`, table functions, sampling, parameters and the functions described in
   [Functions in policies](#functions-in-policies) are refused, also in `AT (...)`.
 - **A filter that reads its own table** (directly or through other filters) is refused, as it would apply to itself.
+- **Errors raised by a filter don't show their message**: the filter reads every row, hidden ones too, and a failing
+  `CAST` or function would quote the value. The query fails with an error that names the filter and its table, and
+  nothing else; `error()` with a constant message keeps its message.
 
 ## Functions in policies
 
@@ -143,6 +149,11 @@ across schemas),
 tell, value by value, what the column holds). Tables no policy matches stay writable: `CREATE TABLE memory.copy AS SELECT * FROM lake.users`
 works, and the copy holds masked values.
 
+A table that a foreign key links to a protected table, either way, is read-only too for `INSERT`, `UPDATE`, `DELETE`,
+`MERGE` and `COPY ... FROM`, even when the key was made before the policies were set: whether an insert into the
+referencing table succeeds tells whether a hidden row holds the key, and whether a delete from the referenced table
+succeeds tells whether a hidden row references it.
+
 Errors look like:
 
 ```
@@ -164,15 +175,20 @@ In a session with at least one policy (a session with `{}` is not restricted):
 - **Files of attached databases.** File-reading table functions (`read_parquet`, `parquet_scan`, `read_csv*`,
   `read_json*`, `read_blob`, `read_text`, `glob`, `parquet_metadata`, `parquet_schema`, `sniff_csv`, `read_duckdb`,
   replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM` are
-  refused on a path under the data path of an attached DuckLake catalog, and on the file (and WAL) of any attached
-  database. So is a directory above a closed path, since directories are read and written recursively. Paths are
-  normalized before the check: `file://`, relative paths (also against `file_search_path`), `./`, `..`, doubled
-  slashes, case and symbolic links. A glob is refused when it could match a closed path. A path computed at run time
-  (not a constant) is refused for `COPY`; for table functions DuckDB folds it before the bind.
+  refused on a path that holds the data of an attached DuckLake catalog: under its data path, and the schemas, tables,
+  data files and delete files that its metadata records at absolute paths elsewhere (such as files registered with
+  `ducklake_add_data_files`). They are refused on the file (and WAL) of any attached database too. So is a directory
+  above a closed path, since directories are read and written recursively. Paths are normalized before the check:
+  `file://`, relative paths (also against `file_search_path`), `./`, `..`, doubled slashes, case and symbolic links. A
+  glob is refused when it could match a closed path. A path computed at run time (not a constant) is refused for
+  `COPY`; for table functions DuckDB folds it before the bind. Paths must be given as `VARCHAR` (or lists, structs and
+  maps of them): an argument of a type that the check can't read as text, such as `VARIANT` or `BLOB`, is refused.
 - **Every table and pragma function is classified.** Each one is allowed, allowed once the paths it is given are
   checked, or refused; a function the extension doesn't know (one that a later version of DuckDB or another extension
-  adds) is refused. `SELECT * FROM access_policies_function_rules()` lists the classification and the reason for each
-  refusal.
+  adds) is refused. Scalar functions are allowed, except the ones listed as refused: `json_serialize_plan`, since with
+  `optimize := true` it returns the optimized plan inside the boundary of protected tables, which statistics over every
+  row (hidden ones included) shape. `SELECT * FROM access_policies_function_rules()` lists the classification and the
+  reason for each refusal.
 - **Settings**: a session with policies can only change the settings known to leave the policies unchanged, and only
   for itself (`SET SESSION`, or settings that are per session by default): `schema` and `search_path` (`USE`),
   `enable_optimizer`, progress bar, profiling (`profiling_output` is checked like a file path), `errors_as_json` and
@@ -254,7 +270,8 @@ The query fails rather than returning unprotected data when:
 
 - a mask doesn't bind or doesn't cast (for example after the column's type changed), or matches a generated column;
 - a row filter doesn't bind (for example after a column it uses was dropped), reads its own table, or fails when it
-  runs;
+  runs (without the message of the error, which could quote a value);
+- a mask fails when it runs (without the message of the error either);
 - two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a table
   or column that was dropped since), or the transaction changed the schema of the DuckLake catalog;
@@ -284,6 +301,8 @@ The query fails rather than returning unprotected data when:
   the table.
 - **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks of each kind. If loading
   an extension registers more, connections with policies refuse every statement.
+- **The number of rows of a table, hidden ones included, can be estimated**: `duckdb_tables().estimated_size` and the
+  cardinality estimates of `EXPLAIN` come from the table's storage, not from what the filters let through.
 - **Prepared statements** are bound again on every `EXECUTE` while policies are set, so that tag changes apply.
 - Views and view columns have no tags of their own: a view is protected through the tables it reads.
 

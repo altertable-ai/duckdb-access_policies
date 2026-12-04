@@ -31,6 +31,8 @@ struct PolicyError {
 	[[noreturn]] static void RethrowBind(std::exception &ex, const string &what);
 	//! Policy names for messages: "a", "b"
 	static string Names(const vector<string> &names);
+	//! A table by its full name for messages: catalog.schema.table
+	static string TableName(TableCatalogEntry &table);
 };
 
 } // namespace duckdb

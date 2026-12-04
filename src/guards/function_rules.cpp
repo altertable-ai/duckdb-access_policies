@@ -45,8 +45,8 @@ constexpr FunctionRule CheckPaths() {
 	return {FunctionAccess::CHECK_PATHS, nullptr};
 }
 
-//! The rules of the table and pragma functions of this build, by name
-const case_insensitive_map_t<FunctionRule> &Rules() {
+//! The rules of the table and pragma functions of this build, by name. Any other one is refused
+const case_insensitive_map_t<FunctionRule> &TableRules() {
 	static const case_insensitive_map_t<FunctionRule> rules {
 	    // rows, files and statistics of tables
 	    {"ducklake_scan", Refused(ROWS_REASON)},
@@ -225,18 +225,45 @@ const case_insensitive_map_t<FunctionRule> &Rules() {
 	return rules;
 }
 
-FunctionRule RuleFor(const string &name) {
-	auto &rules = Rules();
+//! The scalar functions that are refused. Any other scalar function is allowed
+const case_insensitive_map_t<FunctionRule> &ScalarRules() {
+	static const case_insensitive_map_t<FunctionRule> rules {
+	    // the plan it returns shows what is inside the boundary of protected tables, which the optimizer shaped with
+	    // the statistics of every row (a filter that no row can match turns into an empty result)
+	    {"json_serialize_plan", Refused("it returns the optimized plan inside the boundary of protected tables, which "
+	                                    "depends on the statistics of the rows the policies hide")},
+	};
+	return rules;
+}
+
+FunctionRule RuleFor(FunctionKind kind, const string &name) {
+	bool scalar = kind == FunctionKind::SCALAR;
+	auto &rules = scalar ? ScalarRules() : TableRules();
 	auto entry = rules.find(name);
-	return entry == rules.end() ? Refused(UNKNOWN_REASON) : entry->second;
+	if (entry != rules.end()) {
+		return entry->second;
+	}
+	return scalar ? Allowed() : Refused(UNKNOWN_REASON);
+}
+
+const char *KindName(FunctionKind kind) {
+	switch (kind) {
+	case FunctionKind::TABLE:
+		return "table";
+	case FunctionKind::PRAGMA:
+		return "pragma";
+	case FunctionKind::SCALAR:
+		return "scalar";
+	}
+	return "unknown";
 }
 
 } // namespace
 
 void FunctionRules::Check(FunctionKind kind, PathGuard &paths, const string &name, const vector<Value> &inputs,
                           const named_argument_map_t &named_parameters) {
-	auto rule = RuleFor(name);
-	auto what = StringUtil::Format("%s function %s", kind == FunctionKind::TABLE ? "table" : "pragma", name);
+	auto rule = RuleFor(kind, name);
+	auto what = StringUtil::Format("%s function %s", KindName(kind), name);
 	switch (rule.access) {
 	case FunctionAccess::REFUSED:
 		PolicyError::Refuse(what, rule.reason);
@@ -253,21 +280,34 @@ void FunctionRules::Check(FunctionKind kind, PathGuard &paths, const string &nam
 	}
 }
 
+vector<string> FunctionRules::RefusedScalarFunctions() {
+	vector<string> result;
+	for (auto &entry : ScalarRules()) {
+		result.push_back(entry.first);
+	}
+	return result;
+}
+
 void FunctionRules::Register(ExtensionLoader &loader) {
 	RulesListing listing;
 	listing.function_name = "access_policies_function_rules";
 	listing.columns = {{"function_name", LogicalType::VARCHAR},
+	                   {"function_kind", LogicalType::VARCHAR},
 	                   {"allowed", LogicalType::BOOLEAN},
 	                   {"checks_paths", LogicalType::BOOLEAN},
 	                   {"reason", LogicalType::VARCHAR}};
 	listing.rows = [] {
 		vector<vector<Value>> rows;
-		for (auto &entry : Rules()) {
-			auto &rule = entry.second;
-			rows.push_back({Value(entry.first), Value::BOOLEAN(rule.access != FunctionAccess::REFUSED),
-			                Value::BOOLEAN(rule.access == FunctionAccess::CHECK_PATHS),
-			                rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR)});
-		}
+		auto add = [&](const case_insensitive_map_t<FunctionRule> &rules, const char *kind) {
+			for (auto &entry : rules) {
+				auto &rule = entry.second;
+				rows.push_back({Value(entry.first), Value(kind), Value::BOOLEAN(rule.access != FunctionAccess::REFUSED),
+				                Value::BOOLEAN(rule.access == FunctionAccess::CHECK_PATHS),
+				                rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR)});
+			}
+		};
+		add(TableRules(), "table or pragma");
+		add(ScalarRules(), "scalar");
 		return rows;
 	};
 	listing.Register(loader);

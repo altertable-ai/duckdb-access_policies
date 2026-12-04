@@ -1,5 +1,8 @@
 #include "policy_errors.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/error_data.hpp"
 
 namespace duckdb {
@@ -26,6 +29,13 @@ string PolicyError::Names(const vector<string> &names) {
 		quoted.push_back("\"" + name + "\"");
 	}
 	return StringUtil::Join(quoted, ", ");
+}
+
+string PolicyError::TableName(TableCatalogEntry &table) {
+	return StringUtil::Join(vector<string> {table.ParentCatalog().GetName().GetIdentifierName(),
+	                                        table.ParentSchema().name.GetIdentifierName(),
+	                                        table.name.GetIdentifierName()},
+	                        ".");
 }
 
 } // namespace duckdb

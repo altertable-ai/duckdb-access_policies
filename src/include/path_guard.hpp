@@ -30,7 +30,8 @@ public:
 	//! Throws when `path`, or any path the glob pattern `path` can match, is a closed path or lies under one.
 	//! `what` names the operation in the error
 	void Check(const string &path, const string &what);
-	//! Checks every string found in the value, including inside lists and structs
+	//! Checks every string found in the value, including inside lists and structs. Refuses a value of a type that could
+	//! carry a path in a form this cannot read (VARIANT, BLOB, ...)
 	void CheckValue(const Value &value, const string &what);
 
 private:

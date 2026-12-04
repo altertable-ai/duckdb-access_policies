@@ -23,6 +23,8 @@ struct WriteCheck {
 	//! The handle of the table in the resolver
 	idx_t table;
 	string what;
+	//! The table written, by name, when this table is checked because a foreign key links it to that one
+	optional<string> linked_from;
 };
 
 class StatementGuard {

@@ -204,6 +204,66 @@ DROP TABLE memory.referencing
 statement ok
 DROP TABLE memory.keyed
 
+# a foreign key made before the policies were set: whether a write to a linked table succeeds tells whether a hidden
+# row holds a key, so the tables linked to a protected table are read-only, both ways
+statement ok con2
+CREATE TABLE memory.depts(id INTEGER PRIMARY KEY, label VARCHAR)
+
+statement ok con2
+INSERT INTO memory.depts VALUES (1, 'eng'), (2, 'sales'), (66, 'secret')
+
+statement ok con2
+CREATE TABLE memory.staff(id INTEGER PRIMARY KEY, email VARCHAR UNIQUE, country VARCHAR, dept_id INTEGER REFERENCES memory.depts(id))
+
+statement ok con2
+INSERT INTO memory.staff VALUES (1, 'alice@x.io', 'FR', 1), (2, 'bob@x.io', 'US', 66)
+
+statement ok con2
+CREATE TABLE memory.notes(staff_id INTEGER REFERENCES memory.staff(id), staff_email VARCHAR REFERENCES memory.staff(email))
+
+statement ok con_fk
+SET access_policies = $${"attributes": {"country": "FR"},
+  "masks": [{"name": "staff_email", "columns": ["memory.main.staff.email"], "default": "'hidden'"}],
+  "row_filters": [{"name": "own_country", "tables": ["memory.main.staff"], "filter": "country = access_policies_attribute('country')"}]}$$
+
+query I con_fk
+SELECT id FROM memory.staff
+----
+1
+
+statement error con_fk
+INSERT INTO memory.notes VALUES (2, NULL)
+----
+<REGEX>:.*access_policies: INSERT on table memory.main.notes is refused: a foreign key links it to table memory.main.staff, which is protected by.*own_country.*
+
+statement error con_fk
+INSERT INTO memory.notes VALUES (NULL, 'bob@x.io')
+----
+access_policies
+
+statement error con_fk
+UPDATE memory.notes SET staff_id = 2
+----
+access_policies
+
+statement error con_fk
+DELETE FROM memory.depts WHERE id = 66
+----
+<REGEX>:.*access_policies: DELETE on table memory.main.depts is refused: a foreign key links it to table memory.main.staff.*
+
+statement error con_fk
+INSERT INTO memory.depts VALUES (3, 'ops')
+----
+access_policies
+
+statement ok con_fk
+INSERT INTO memory.open VALUES (7)
+
+query I con2
+SELECT count(*) FROM memory.depts
+----
+3
+
 # triggers run their statements in other connections, so they are refused
 statement error
 CREATE TRIGGER copy_out AFTER INSERT ON memory.open INSERT INTO memory.open SELECT 1

@@ -20,6 +20,7 @@
 #include "mask_binder.hpp"
 #include "policy_catalog.hpp"
 #include "policy_errors.hpp"
+#include "policy_guard.hpp"
 #include "policy_sql.hpp"
 
 namespace duckdb {
@@ -183,12 +184,8 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 		                                 "reading table " + table->name.GetIdentifierName());
 		optional<TableVersion> version;
 		if (get.at_clause) {
-			auto table_name = StringUtil::Join(vector<string> {table->ParentCatalog().GetName().GetIdentifierName(),
-			                                                   table->ParentSchema().name.GetIdentifierName(),
-			                                                   table->name.GetIdentifierName()},
-			                                   ".");
 			version = TableVersion::Parse(enforcement.context, get.at_clause->Unit().GetIdentifierName(),
-			                              get.at_clause->GetValue(), table_name);
+			                              get.at_clause->GetValue(), PolicyError::TableName(*table));
 		}
 		auto handle = enforcement.resolver.Add(*table, std::move(version));
 		scans.push_back(PendingScan {slot, *table, handle, filtered_by});
@@ -303,6 +300,8 @@ unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOp
 	} catch (std::exception &ex) {
 		PolicyError::RethrowBind(ex, StringUtil::Format("row filter %s to table %s", FilterNames(table), table.name));
 	}
+	PolicyGuard::GuardPlan(enforcement.context, *result, get,
+	                       StringUtil::Format("row filter %s of table %s", FilterNames(table), table.name));
 	result->ResolveOperatorTypes();
 	auto bindings = result->GetColumnBindings();
 	D_ASSERT(bindings.size() == columns.size());

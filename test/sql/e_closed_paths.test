@@ -23,7 +23,7 @@ SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"}
 statement error
 SELECT * FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
 ----
-<REGEX>:.*access_policies.*data path.*lake.*
+<REGEX>:.*access_policies.*data of DuckLake catalog "lake".*
 
 statement error
 SELECT * FROM glob('{DATA_PATH}/{BASE_TEST_NAME}/*')
@@ -69,7 +69,7 @@ SELECT * FROM read_parquet('{DATA_PATH}')
 statement error
 SELECT * FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/main/')
 ----
-<REGEX>:.*access_policies.*data path.*lake.*
+<REGEX>:.*access_policies.*data of DuckLake catalog "lake".*
 
 statement ok
 CREATE TABLE memory.main.copied(id INTEGER, email VARCHAR, age INTEGER, country VARCHAR, profile JSON, address STRUCT(city VARCHAR))
@@ -303,7 +303,7 @@ access_policies
 # every table and pragma function of the build has a rule; a function without one is refused
 query I
 SELECT function_name FROM duckdb_functions() WHERE function_type IN ('table', 'pragma')
-EXCEPT SELECT function_name FROM access_policies_function_rules()
+EXCEPT SELECT function_name FROM access_policies_function_rules() WHERE function_kind = 'table or pragma'
 ----
 
 query II
@@ -508,6 +508,96 @@ PII_MASKED
 
 statement ok con2
 RESET GLOBAL disabled_optimizers
+
+# a path given as a VARIANT, or as a list of them, is not read as text: it is refused, whatever it holds
+statement error
+SELECT * FROM read_parquet('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet'::VARIANT)
+----
+<REGEX>:.*access_policies.*read_parquet is refused: an argument of type VARIANT cannot be checked for closed paths.*
+
+statement error
+SELECT * FROM read_parquet(['{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet'::VARIANT])
+----
+<REGEX>:.*access_policies.*read_parquet is refused.*VARIANT.*
+
+statement error
+SELECT * FROM read_blob('{DUCKLAKE_CONNECTION}'::VARIANT)
+----
+<REGEX>:.*access_policies.*read_blob is refused.*VARIANT.*
+
+statement error
+SELECT * FROM glob('{DATA_PATH}/{BASE_TEST_NAME}/*'::VARIANT)
+----
+<REGEX>:.*access_policies.*glob is refused.*VARIANT.*
+
+statement error
+SELECT * FROM read_text(['{TEST_DIR}/e_closed_paths_ok.parquet'::BLOB])
+----
+<REGEX>:.*access_policies.*read_text is refused.*BLOB.*
+
+# an open path given as a VARCHAR still reads, in a list too
+query I
+SELECT i FROM read_parquet(['{TEST_DIR}/e_closed_paths_ok.parquet'])
+----
+1
+
+# a file registered with ducklake_add_data_files stays where it was written, outside the data path: it is closed too
+statement ok con2
+COPY (SELECT 42 AS i) TO '{TEST_DIR}/e_closed_paths_external.parquet'
+
+statement ok con2
+CALL ducklake_add_data_files('lake', 'other', '{TEST_DIR}/e_closed_paths_external.parquet')
+
+statement error
+SELECT * FROM read_parquet('{TEST_DIR}/e_closed_paths_external.parquet')
+----
+<REGEX>:.*access_policies.*read_parquet is refused.*data of DuckLake catalog "lake".*
+
+statement error
+SELECT * FROM read_blob('{TEST_DIR}/e_closed_paths_ex*.parquet')
+----
+access_policies
+
+query I
+SELECT i FROM lake.other WHERE i = 42
+----
+42
+
+# json_serialize_plan returns the optimized plan inside the boundary of protected tables: statistics over every row,
+# hidden ones too, decide whether a filter is proven empty
+statement error
+SELECT json_serialize_plan('SELECT id FROM lake.users WHERE age > 40', optimize := true)
+----
+<REGEX>:.*access_policies.*scalar function json_serialize_plan is refused.*statistics.*
+
+statement error
+SELECT * FROM range(length(json_serialize_plan('SELECT 1')))
+----
+<REGEX>:.*access_policies.*json_serialize_plan is refused.*
+
+statement error
+CREATE MACRO memory.main.plan_of(q) AS json_serialize_plan(q)
+----
+<REGEX>:.*access_policies.*json_serialize_plan is refused.*
+
+# a macro made by a connection without policies is refused when it expands
+statement ok con2
+CREATE MACRO memory.main.plan_of(q) AS json_serialize_plan(q)
+
+statement error
+SELECT memory.main.plan_of('SELECT 1')
+----
+<REGEX>:.*access_policies.*json_serialize_plan is refused.*
+
+query I
+SELECT json_serialize_sql('SELECT 1') IS NOT NULL
+----
+true
+
+query III
+SELECT function_kind, allowed, checks_paths FROM access_policies_function_rules() WHERE function_name = 'json_serialize_plan'
+----
+scalar	false	false
 
 # the connection without policies is not restricted
 query I con2
