@@ -155,7 +155,10 @@ In a session with at least one policy (a session with `{}` is not restricted):
   refused (table below).
 - **The metadata catalogs** `__ducklake_metadata_*` are refused, for reads and writes, however they are named
   (qualified, through `USE`, `query_table()`). They hold column statistics, inlined rows and the tags themselves.
-  The extension and DuckLake read them through connections of their own, so DuckLake tables keep working.
+  The extension and DuckLake read them through connections of their own, so DuckLake tables keep working. A metadata
+  catalog or schema named only in a `ducklake` secret is not recorded with the catalog, so the extension can't find
+  it: then every statement that it checks against the metadata catalogs is refused. Give `METADATA_CATALOG` and
+  `METADATA_SCHEMA` to `ATTACH` instead.
 - **Files of attached databases.** File-reading table functions (`read_parquet`, `parquet_scan`, `read_csv*`,
   `read_json*`, `read_blob`, `read_text`, `glob`, `parquet_metadata`, `parquet_schema`, `sniff_csv`, `read_duckdb`,
   replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM` are
@@ -317,6 +320,9 @@ on every connection. To run one file: `./build/release/test/unittest test/sql/b_
 | `e_closed_paths.test` | DuckLake functions, metadata catalogs, data files, statements, optimizer settings |
 | `f_performance.test` | plain plans when nothing matches, EXPLAIN, pushdown |
 | `g_concurrency.test` | connections with different policies (masked, filtered, unrestricted), and tag changes, at the same time |
+| `h_snapshots.test` | tables resolved at the snapshot the transaction reads, renames, time zones of `AT (TIMESTAMP)` |
+| `i_time_travel.test` | `AT (TIMESTAMP)` reads refused when the snapshot DuckLake reads can't be told |
+| `j_metadata_connection.test` | macros, global settings and secrets don't change how the metadata is read |
 
 `test/sql/setup/ducklake_users.test_template` attaches a DuckLake catalog and prepares statements that tag and untag
 columns by writing to its metadata tables.

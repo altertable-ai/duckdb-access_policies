@@ -31,21 +31,6 @@ static string MetadataCatalogName(AttachedDatabase &ducklake) {
 	return name ? *name : DUCKLAKE_METADATA_PREFIX + ducklake.GetName().GetIdentifierName();
 }
 
-bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &catalog_name) {
-	if (StringUtil::StartsWith(StringUtil::Lower(catalog_name), DUCKLAKE_METADATA_PREFIX)) {
-		return true;
-	}
-	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
-		if (database->IsSystem() || !IsDuckLake(database->GetCatalog())) {
-			continue;
-		}
-		if (StringUtil::CIEquals(MetadataCatalogName(*database), catalog_name)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 //! The catalog and schema that hold the metadata tables of a DuckLake catalog, quoted
 struct MetadataLocation {
 	string catalog;
@@ -56,23 +41,51 @@ struct MetadataLocation {
 	}
 };
 
+//! Where the metadata of a DuckLake catalog is, from its ATTACH options. DuckLake also takes them from a secret, which
+//! is not recorded with the catalog: the location is refused unless it holds DuckLake metadata
 static MetadataLocation GetMetadataLocation(ClientContext &context, AttachedDatabase &ducklake) {
 	MetadataLocation location;
 	location.catalog = MetadataCatalogName(ducklake);
+	auto refuse = [&]() {
+		throw PermissionException(PolicyError::Format(
+		    "cannot find the metadata of DuckLake catalog \"%s\" in catalog \"%s\", so the policies cannot be "
+		    "checked (give METADATA_CATALOG and METADATA_SCHEMA to ATTACH, not only in a secret)",
+		    ducklake.GetName().GetIdentifierName(), location.catalog));
+	};
+	auto metadata_catalog = Catalog::GetCatalogEntry(context, Identifier(location.catalog));
+	if (!metadata_catalog) {
+		refuse();
+	}
 	auto schema = GetAttachOption(ducklake, "metadata_schema");
 	if (schema) {
 		location.schema = *schema;
-		return location;
+	} else {
+		auto default_schema = metadata_catalog->GetDefaultSchema();
+		location.schema = default_schema ? default_schema->GetIdentifierName() : string(DEFAULT_SCHEMA);
 	}
-	auto metadata_catalog = Catalog::GetCatalogEntry(context, Identifier(location.catalog));
-	if (!metadata_catalog) {
-		throw InvalidInputException(PolicyError::Format("cannot find the metadata catalog \"%s\" of DuckLake catalog "
-		                                                "\"%s\"",
-		                                                location.catalog, ducklake.GetName().GetIdentifierName()));
+	QualifiedName snapshot_table(Identifier(location.catalog), Identifier(location.schema),
+	                             Identifier("ducklake_snapshot"));
+	auto snapshots = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, snapshot_table),
+	                                   OnEntryNotFound::RETURN_NULL);
+	if (!snapshots) {
+		refuse();
 	}
-	auto default_schema = metadata_catalog->GetDefaultSchema();
-	location.schema = default_schema ? default_schema->GetIdentifierName() : string(DEFAULT_SCHEMA);
 	return location;
+}
+
+bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &catalog_name) {
+	if (StringUtil::StartsWith(StringUtil::Lower(catalog_name), DUCKLAKE_METADATA_PREFIX)) {
+		return true;
+	}
+	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
+		if (database->IsSystem() || !IsDuckLake(database->GetCatalog())) {
+			continue;
+		}
+		if (StringUtil::CIEquals(GetMetadataLocation(context, *database).catalog, catalog_name)) {
+			return true;
+		}
+	}
+	return false;
 }
 
 //! The connection of the extension's own that reads the metadata for a session. It has no policies, so the refusals

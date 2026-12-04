@@ -1,5 +1,5 @@
 # name: test/sql/j_metadata_connection.test
-# description: J. Nothing that a session creates or sets changes how the extension reads the metadata
+# description: J. The extension reads the DuckLake metadata where DuckLake keeps it, whatever the session creates or sets
 # group: [sql]
 
 require icu
@@ -75,3 +75,33 @@ RESET GLOBAL default_order
 
 statement ok con2
 RESET GLOBAL default_collation
+
+# J3: a DuckLake catalog whose metadata catalog is named in a secret, not in ATTACH: the extension cannot find its
+# metadata, so it refuses the statements that it would check against it, instead of leaving the metadata open
+statement ok con2
+CREATE TEMPORARY SECRET secret_lake (TYPE ducklake, METADATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_secret.db',
+    DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_secret', METADATA_CATALOG 'secret_metadata')
+
+statement ok con2
+ATTACH 'ducklake:secret_lake' AS secret_lake
+
+statement ok con2
+CREATE TABLE secret_lake.t AS SELECT 'secret' AS a
+
+statement error con1
+SELECT count(*) FROM secret_metadata.ducklake_snapshot
+----
+<REGEX>:.*access_policies.*cannot find the metadata of DuckLake catalog "secret_lake" in catalog "__ducklake_metadata_secret_lake".*
+
+statement error con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+<REGEX>:.*access_policies.*cannot find the metadata of DuckLake catalog "secret_lake".*
+
+statement ok con2
+DETACH secret_lake
+
+query I con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+PII_MASKED
