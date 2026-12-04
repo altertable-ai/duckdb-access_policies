@@ -152,3 +152,63 @@ PII_MASKED
 
 statement ok con2
 COMMIT
+
+# J6: the statements that read the metadata are kept from one statement to the next. A catalog that another
+# connection detaches and attaches again under the same name, with other metadata and another data path, is read
+# from its new metadata: its tags, and the paths that are closed
+statement ok con2
+ATTACH 'ducklake:{DATA_PATH}/{BASE_TEST_NAME}_swap_a.db' AS swap_lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_swap_a')
+
+statement ok con2
+CREATE TABLE swap_lake.t AS SELECT 'a-secret' AS email, 'a-public' AS other
+
+statement ok con2
+INSERT INTO __ducklake_metadata_swap_lake.ducklake_column_tag
+SELECT t.table_id, c.column_id, s.snapshot_id, NULL, 'pii', 'true'
+FROM __ducklake_metadata_swap_lake.ducklake_table t
+JOIN __ducklake_metadata_swap_lake.ducklake_column c ON c.table_id = t.table_id AND c.column_name = 'email',
+     (SELECT max(snapshot_id) AS snapshot_id FROM __ducklake_metadata_swap_lake.ducklake_snapshot) s
+WHERE t.table_name = 't'
+
+query II con1
+SELECT email, other FROM swap_lake.t
+----
+PII_MASKED	a-public
+
+statement error con1
+SELECT count(*) FROM glob('{DATA_PATH}/{BASE_TEST_NAME}_swap_a/**')
+----
+<REGEX>:.*access_policies.*is in the data of DuckLake catalog "swap_lake".*
+
+statement ok con2
+DETACH swap_lake
+
+statement ok con2
+ATTACH 'ducklake:{DATA_PATH}/{BASE_TEST_NAME}_swap_b.db' AS swap_lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_swap_b')
+
+statement ok con2
+CREATE TABLE swap_lake.t AS SELECT 'b-public' AS email, 'b-secret' AS other
+
+statement ok con2
+INSERT INTO __ducklake_metadata_swap_lake.ducklake_column_tag
+SELECT t.table_id, c.column_id, s.snapshot_id, NULL, 'pii', 'true'
+FROM __ducklake_metadata_swap_lake.ducklake_table t
+JOIN __ducklake_metadata_swap_lake.ducklake_column c ON c.table_id = t.table_id AND c.column_name = 'other',
+     (SELECT max(snapshot_id) AS snapshot_id FROM __ducklake_metadata_swap_lake.ducklake_snapshot) s
+WHERE t.table_name = 't'
+
+query II con1
+SELECT email, other FROM swap_lake.t
+----
+b-public	PII_MASKED
+
+statement ok con1
+SELECT count(*) FROM glob('{DATA_PATH}/{BASE_TEST_NAME}_swap_a/**')
+
+statement error con1
+SELECT count(*) FROM glob('{DATA_PATH}/{BASE_TEST_NAME}_swap_b/**')
+----
+<REGEX>:.*access_policies.*is in the data of DuckLake catalog "swap_lake".*
+
+statement ok con2
+DETACH swap_lake

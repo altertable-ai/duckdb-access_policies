@@ -665,9 +665,9 @@ EXPLAIN SELECT name, email FROM lake.customers WHERE id = 3;
 ### Metadata queries
 
 The extension reads DuckLake's metadata through a connection of its own, one per connection with policies. That
-connection is opened the first time it is needed, and pins its settings then (6 `SET SESSION` statements, once). Nothing
-read from the metadata is kept from one statement to the next, so that a tag changed by another connection applies to
-the next statement.
+connection is opened the first time it is needed, and pins its settings then (6 `SET SESSION` statements, once). It keeps
+the statements it prepares, but no result: nothing read from the metadata is kept from one statement to the next, so
+that a tag changed by another connection applies to the next statement.
 
 A connection with policies runs, for each statement:
 
@@ -685,8 +685,9 @@ selector names that catalog. With only `columns` and `tables` selectors, catalog
 
 The tags query is one SQL statement over the metadata tables of the catalog (`ducklake_snapshot`, `ducklake_schema`,
 `ducklake_table`, `ducklake_column`, `ducklake_tag` and `ducklake_column_tag`). On a metadata catalog stored in a local
-DuckDB file, it adds about 13 ms to each statement that reads a DuckLake table, whether a tag matches or not. That
-barely changes with the size of the catalog (measured from 2 to 6,000 snapshots and 20,000 columns). With a metadata
+DuckDB file, it adds about 12 ms to each statement that reads a DuckLake table, whether a tag matches or not. Most of
+that is planning the query, which DuckDB does again on every run of a statement that reads tables, so it barely changes
+with the size of the catalog (measured from 2 to 6,000 snapshots and 20,000 columns). With a metadata
 catalog on a remote database (PostgreSQL, MySQL), each query is also a round trip to it.
 
 DuckLake's own metadata reads don't change, except for the tables that row filters read, which DuckLake reads like any

@@ -101,8 +101,18 @@ bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &c
 	return false;
 }
 
+//! Whether the statement prepared for a query is kept for the next runs of the same query
+enum class StatementReuse : uint8_t {
+	//! For SQL that only reads tables: DuckDB binds a prepared statement that reads tables again before it runs, and
+	//! reads their rows when it runs
+	KEEP,
+	//! For SQL whose result is computed when it binds, such as DuckLake's metadata table functions
+	PREPARE_EACH_TIME
+};
+
 //! The connection of the extension's own that reads the metadata for a session. It has no policies, so the refusals
-//! that apply to the session do not apply to it. It is kept with the session, so that reads do not each open one.
+//! that apply to the session do not apply to it. It is kept with the session, so that reads do not each open one, and
+//! so are the statements it prepares, so that a query is not prepared again before every run.
 //!
 //! Nothing that a session can create or set reaches its SQL: names resolve to built-in functions before the macros
 //! of the default database (which every connection can create), and the settings that change what the SQL computes
@@ -121,14 +131,31 @@ public:
 		}
 	}
 
-	static Connection &Get(ClientContext &context) {
-		return context.registered_state
-		    ->GetOrCreate<InternalConnection>("access_policies_internal_connection", *context.db)
-		    ->connection;
+	static InternalConnection &Get(ClientContext &context) {
+		return *context.registered_state->GetOrCreate<InternalConnection>("access_policies_internal_connection",
+		                                                                  *context.db);
+	}
+
+	//! The statement prepared for `sql`: the one kept from an earlier run when `reuse` is KEEP, or a new one. A
+	//! statement that fails to prepare is not kept
+	shared_ptr<PreparedStatement> Prepare(const string &sql, StatementReuse reuse) {
+		if (reuse == StatementReuse::KEEP) {
+			auto entry = statements.find(sql);
+			if (entry != statements.end()) {
+				return entry->second;
+			}
+		}
+		shared_ptr<PreparedStatement> statement = connection.Prepare(sql);
+		if (reuse == StatementReuse::KEEP && !statement->HasError()) {
+			statements.emplace(sql, statement);
+		}
+		return statement;
 	}
 
 private:
 	Connection connection;
+	//! The statements kept, by SQL: a few per DuckLake catalog, which a session cannot attach
+	unordered_map<string, shared_ptr<PreparedStatement>> statements;
 };
 
 //! A row of a query result, whose columns are read by name
@@ -165,12 +192,12 @@ static const Value &Field(const Value &value, const string &name) {
 }
 
 //! Runs a query on the internal connection and calls `row` for every row of the result
-static void InternalQuery(ClientContext &context, const string &sql, vector<Value> parameters, const string &what,
-                          const std::function<void(const ResultRow &row)> &row) {
+static void InternalQuery(ClientContext &context, const string &sql, StatementReuse reuse, vector<Value> parameters,
+                          const string &what, const std::function<void(const ResultRow &row)> &row) {
 	auto refuse = [&](const string &error) {
 		throw InvalidInputException(PolicyError::Format("cannot read %s, so the query is refused: %s", what, error));
 	};
-	auto statement = InternalConnection::Get(context).Prepare(sql);
+	auto statement = InternalConnection::Get(context).Prepare(sql, reuse);
 	if (statement->HasError()) {
 		refuse(statement->GetError());
 	}
@@ -188,9 +215,9 @@ static void InternalQuery(ClientContext &context, const string &sql, vector<Valu
 }
 
 //! Runs a query that returns one column of paths, and returns the paths that are not empty
-static vector<string> QueryPaths(ClientContext &context, const string &sql, const string &what) {
+static vector<string> QueryPaths(ClientContext &context, const string &sql, StatementReuse reuse, const string &what) {
 	vector<string> result;
-	InternalQuery(context, sql, {}, what, [&](const ResultRow &row) {
+	InternalQuery(context, sql, reuse, {}, what, [&](const ResultRow &row) {
 		auto value = row.Get("path");
 		if (!value.IsNull() && !value.ToString().empty()) {
 			result.push_back(value.ToString());
@@ -206,9 +233,9 @@ vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDa
 		result.push_back(*option);
 	}
 	auto name = ducklake.GetName().GetIdentifierName();
-	auto settings =
-	    QueryPaths(context, "SELECT data_path AS path FROM ducklake_settings(" + SQLString::ToString(name) + ")",
-	               StringUtil::Format("the data path of DuckLake catalog \"%s\"", name));
+	auto settings = QueryPaths(
+	    context, "SELECT data_path AS path FROM ducklake_settings(" + SQLString::ToString(name) + ")",
+	    StatementReuse::PREPARE_EACH_TIME, StringUtil::Format("the data path of DuckLake catalog \"%s\"", name));
 	result.insert(result.end(), settings.begin(), settings.end());
 	return result;
 }
@@ -220,7 +247,7 @@ vector<string> DuckLakeMetadata::GetRecordedPaths(ClientContext &context, Attach
 	for (auto table : {"ducklake_schema", "ducklake_table", "ducklake_data_file", "ducklake_delete_file"}) {
 		queries.push_back(StringUtil::Format("SELECT path FROM %s%s WHERE NOT path_is_relative", prefix, table));
 	}
-	return QueryPaths(context, StringUtil::Join(queries, " UNION "),
+	return QueryPaths(context, StringUtil::Join(queries, " UNION "), StatementReuse::KEEP,
 	                  StringUtil::Format("the paths outside the data path of DuckLake catalog \"%s\"",
 	                                     ducklake.GetName().GetIdentifierName()));
 }
@@ -452,7 +479,7 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 
 	auto sql = "WITH RECURSIVE\n" + ReadTagsInputs(context, ducklake) + READ_TAGS_SQL;
 	auto catalog_name = ducklake.GetName().GetIdentifierName();
-	InternalQuery(context, sql, std::move(parameters),
+	InternalQuery(context, sql, StatementReuse::KEEP, std::move(parameters),
 	              StringUtil::Format("the tags of DuckLake catalog \"%s\"", catalog_name), [&](const ResultRow &row) {
 		              auto request = row.Get("request_id").GetValue<idx_t>();
 		              if (request >= tables.size()) {
