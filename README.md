@@ -630,8 +630,7 @@ check after binding catches any table function scan the wrapping missed.
 
 ## How it works
 
-The extension works inside DuckDB's planner, through two hooks that the
-[DuckDB fork](https://github.com/altertable-ai/duckdb/tree/altertable-v2.0-cyanoptera) adds: one before a statement is
+The extension works inside DuckDB's planner, through the two hooks of a planner extension: one before a statement is
 bound, one after. A connection without policies goes through both hooks untouched. For a connection with policies:
 
 1. **Before binding**, the statements refused outright (`ATTACH`, `LOAD`, `CREATE SECRET`, ...) are stopped, and the
@@ -655,7 +654,7 @@ bound, one after. A connection without policies goes through both hooks untouche
 
 ### The secure view
 
-The boundary is `LogicalSecureView`, the plan operator of the fork's `CREATE SECURE VIEW`. It returns the rows of the
+The boundary is `LogicalSecureView`, the plan operator of DuckDB's `CREATE SECURE VIEW`. It returns the rows of the
 plan inside it unchanged, and only restricts what the optimizer may do across it. That is what keeps the rest of the
 query, the user's SQL, from observing what the policies hide:
 
@@ -676,8 +675,7 @@ query, the user's SQL, from observing what the policies hide:
 - **EXPLAIN shows the boundary, not what is inside it**, with the filters of the query that were pushed in (see
   [EXPLAIN](#explain)).
 
-`CREATE SECURE VIEW`, the optimizer rules above and the planner hooks are in the fork only: the extension doesn't
-build against upstream DuckDB.
+Both are part of DuckDB: secure views since v2.0.0, and the hook before binding since v2.0.1.
 
 ## EXPLAIN
 
