@@ -110,7 +110,7 @@ WHERE snapshot_id = (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.duckl
 statement error con_tz
 SELECT a, b FROM lake.swapped AT (TIMESTAMP => getvariable('before_swap'))
 ----
-<REGEX>:.*access_policies.*cannot tell the snapshot that table lake.main.swapped is read at.*
+<REGEX>:.*access_policies.*cannot tell the snapshot of DuckLake catalog "lake" that table lake.main.swapped is read at.*
 
 query II con_tz
 SELECT b, a FROM lake.swapped

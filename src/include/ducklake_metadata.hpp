@@ -50,8 +50,9 @@ enum class DuckLakeTableStatus : uint8_t {
 	//! The snapshot that the query reads is not in the metadata: the transaction changed the schema of the catalog, or
 	//! an AT clause names no snapshot
 	SNAPSHOT_MISSING,
-	//! The query reads AT a timestamp, and the times of the snapshots do not increase with their ids (clock skew
-	//! between writers), so the snapshot that DuckLake reads cannot be derived
+	//! The query reads AT a timestamp, and the snapshot that DuckLake reads cannot be derived: snapshot times do not
+	//! increase with their ids (clock skew between writers), or the schema changed after the snapshot the transaction
+	//! reads (in the transaction, or committed since)
 	SNAPSHOT_AMBIGUOUS,
 	//! The table is not in the metadata at the snapshot the query reads
 	TABLE_MISSING,

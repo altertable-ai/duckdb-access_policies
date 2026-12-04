@@ -227,12 +227,17 @@ static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake)
 }
 
 // One row per request. $1 is the schema version of the transaction: a table read without an AT clause is found by its
-// name at the last snapshot with that schema version. DuckLake reads AT a timestamp the latest snapshot by time, at or
-// before it, among those the transaction sees. When snapshot times increase with snapshot ids, that is the last
-// snapshot at or before it with a schema version up to $1: the snapshots the transaction does not see have a later
-// schema version, or the same one, and so the same tables and columns as the last snapshot it sees. When they don't,
-// the read is refused. A version of an entry is visible at snapshot s when begin_snapshot <= s < end_snapshot
-// (end_snapshot NULL: still current).
+// name at the last snapshot with that schema version.
+//
+// DuckLake reads AT a timestamp the latest snapshot by time at or before it, among the snapshots committed when the
+// transaction started; which those are is not in the metadata. The read is resolved at the last snapshot at or before
+// the timestamp, and only when every snapshot DuckLake could pick has the same tables and columns: snapshot times
+// increase with snapshot ids, $1 is a committed schema version (the transaction changed no schema), and the snapshot
+// has no later schema version than $1. Otherwise the read is refused. AT a version needs none of this: DuckLake reads
+// that snapshot, or fails.
+//
+// A version of an entry is visible at snapshot s when begin_snapshot <= s < end_snapshot (end_snapshot NULL: still
+// current).
 static constexpr const char *READ_TAGS_SQL = R"(
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
 -- whether snapshot times strictly increase with snapshot ids
@@ -243,14 +248,22 @@ ordered AS (
 	      FROM snapshots)
 ),
 -- the snapshot that each request reads
-reads AS (
-	SELECT request_id, schema_name, table_name,
-		at_time IS NOT NULL AND NOT (SELECT increasing FROM ordered) AS ambiguous,
+picks AS (
+	SELECT request_id, schema_name, table_name, at_time IS NOT NULL AS by_time,
 		CASE WHEN at_version IS NOT NULL THEN at_version
 		     WHEN at_time IS NOT NULL THEN (SELECT max(snapshot_id) FROM snapshots
-		                                    WHERE snapshot_time::TIMESTAMPTZ <= at_time AND schema_version <= $1)
+		                                    WHERE snapshot_time::TIMESTAMPTZ <= at_time)
 		     ELSE (SELECT max(snapshot_id) FROM snapshots WHERE schema_version = $1) END AS snapshot_id
 	FROM requests
+),
+reads AS (
+	SELECT p.request_id, p.schema_name, p.table_name, p.snapshot_id,
+		p.by_time AND p.snapshot_id IS NOT NULL AND NOT (
+			(SELECT increasing FROM ordered)
+			AND EXISTS (SELECT 1 FROM snapshots WHERE schema_version = $1)
+			AND (SELECT schema_version FROM snapshots WHERE snapshot_id = p.snapshot_id) <= $1
+		) AS ambiguous
+	FROM picks p
 ),
 -- the table that each request reads, by its name at that snapshot
 read_tables AS (

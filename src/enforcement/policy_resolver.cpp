@@ -110,9 +110,11 @@ vector<string> PolicyResolver::LatestTablePath(const string &display_name, vecto
 		    catalog, display_name, catalog));
 	case DuckLakeTableStatus::SNAPSHOT_AMBIGUOUS:
 		throw PermissionException(PolicyError::Format(
-		    "cannot tell the snapshot that table %s is read at: the times of the snapshots of DuckLake catalog \"%s\" "
-		    "do not increase with their ids, so its policies cannot be checked (read it AT (VERSION => ...))",
-		    display_name, catalog));
+		    "cannot tell the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
+		    "checked (a read AT (TIMESTAMP => ...) needs snapshot times that increase with snapshot ids, and no "
+		    "schema change after the snapshot the transaction reads, in it or committed since; AT (VERSION => ...) "
+		    "has no such limit)",
+		    catalog, display_name));
 	case DuckLakeTableStatus::TABLE_MISSING:
 		throw PermissionException(
 		    PolicyError::Format("cannot find table %s in the metadata of its DuckLake catalog, so "
