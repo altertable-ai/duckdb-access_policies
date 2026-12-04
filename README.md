@@ -155,10 +155,10 @@ In a session with at least one policy (a session with `{}` is not restricted):
   refused (table below).
 - **The metadata catalogs** `__ducklake_metadata_*` are refused, for reads and writes, however they are named
   (qualified, through `USE`, `query_table()`). They hold column statistics, inlined rows and the tags themselves.
-  The extension and DuckLake read them through connections of their own, so DuckLake tables keep working. A metadata
-  catalog or schema named only in a `ducklake` secret is not recorded with the catalog, so the extension can't find
-  it: then every statement that it checks against the metadata catalogs is refused. Give `METADATA_CATALOG` and
-  `METADATA_SCHEMA` to `ATTACH` instead.
+  The extension and DuckLake read them through connections of their own, so DuckLake tables keep working. A catalog
+  named by `METADATA_CATALOG`, or that holds a `ducklake_snapshot` table, is a metadata catalog too. A metadata catalog
+  or schema named only in a `ducklake` secret is not recorded with the DuckLake catalog, so the extension can't read
+  its tags, and its tables are refused: give `METADATA_CATALOG` and `METADATA_SCHEMA` to `ATTACH` instead.
 - **Files of attached databases.** File-reading table functions (`read_parquet`, `parquet_scan`, `read_csv*`,
   `read_json*`, `read_blob`, `read_text`, `glob`, `parquet_metadata`, `parquet_schema`, `sniff_csv`, `read_duckdb`,
   replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM` are

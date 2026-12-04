@@ -41,34 +41,34 @@ struct MetadataLocation {
 	}
 };
 
+static constexpr const char *SNAPSHOT_TABLE = "ducklake_snapshot";
+
+[[noreturn]] static void RefuseMissingMetadata(AttachedDatabase &ducklake, const string &catalog) {
+	throw PermissionException(PolicyError::Format(
+	    "cannot find the metadata of DuckLake catalog \"%s\" in catalog \"%s\", so its policies cannot be checked "
+	    "(give METADATA_CATALOG and METADATA_SCHEMA to ATTACH, not only in a secret)",
+	    ducklake.GetName().GetIdentifierName(), catalog));
+}
+
 //! Where the metadata of a DuckLake catalog is, from its ATTACH options. DuckLake also takes them from a secret, which
 //! is not recorded with the catalog: the location is refused unless it holds DuckLake metadata
 static MetadataLocation GetMetadataLocation(ClientContext &context, AttachedDatabase &ducklake) {
 	MetadataLocation location;
 	location.catalog = MetadataCatalogName(ducklake);
-	auto refuse = [&]() {
-		throw PermissionException(PolicyError::Format(
-		    "cannot find the metadata of DuckLake catalog \"%s\" in catalog \"%s\", so the policies cannot be "
-		    "checked (give METADATA_CATALOG and METADATA_SCHEMA to ATTACH, not only in a secret)",
-		    ducklake.GetName().GetIdentifierName(), location.catalog));
-	};
 	auto metadata_catalog = Catalog::GetCatalogEntry(context, Identifier(location.catalog));
 	if (!metadata_catalog) {
-		refuse();
+		RefuseMissingMetadata(ducklake, location.catalog);
 	}
 	auto schema = GetAttachOption(ducklake, "metadata_schema");
-	if (schema) {
-		location.schema = *schema;
-	} else {
-		auto default_schema = metadata_catalog->GetDefaultSchema();
-		location.schema = default_schema ? default_schema->GetIdentifierName() : string(DEFAULT_SCHEMA);
+	auto default_schema = metadata_catalog->GetDefaultSchema();
+	if (!schema && !default_schema) {
+		RefuseMissingMetadata(ducklake, location.catalog);
 	}
-	QualifiedName snapshot_table(Identifier(location.catalog), Identifier(location.schema),
-	                             Identifier("ducklake_snapshot"));
-	auto snapshots = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, snapshot_table),
-	                                   OnEntryNotFound::RETURN_NULL);
-	if (!snapshots) {
-		refuse();
+	location.schema = schema ? *schema : default_schema->GetIdentifierName();
+	QualifiedName snapshot_table(Identifier(location.catalog), Identifier(location.schema), Identifier(SNAPSHOT_TABLE));
+	if (!Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, snapshot_table),
+	                       OnEntryNotFound::RETURN_NULL)) {
+		RefuseMissingMetadata(ducklake, location.catalog);
 	}
 	return location;
 }
@@ -78,10 +78,23 @@ bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &c
 		return true;
 	}
 	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
-		if (database->IsSystem() || !IsDuckLake(database->GetCatalog())) {
-			continue;
+		if (!database->IsSystem() && IsDuckLake(database->GetCatalog()) &&
+		    StringUtil::CIEquals(MetadataCatalogName(*database), catalog_name)) {
+			return true;
 		}
-		if (StringUtil::CIEquals(GetMetadataLocation(context, *database).catalog, catalog_name)) {
+	}
+	// a metadata catalog named elsewhere (in a secret) is told by what it holds
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(catalog_name));
+	if (!catalog || catalog->IsSystemCatalog() || IsDuckLake(*catalog)) {
+		return false;
+	}
+	// the schemas are listed first: looking an entry up while they are scanned would wait on the scan
+	vector<Identifier> schemas;
+	catalog->ScanSchemas(context, [&](SchemaCatalogEntry &schema) { schemas.push_back(schema.name); });
+	for (auto &schema : schemas) {
+		QualifiedName snapshot_table(Identifier(catalog_name), schema, Identifier(SNAPSHOT_TABLE));
+		if (Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_ENTRY, snapshot_table),
+		                      OnEntryNotFound::RETURN_NULL)) {
 			return true;
 		}
 	}
