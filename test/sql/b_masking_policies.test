@@ -79,6 +79,29 @@ SELECT email FROM lake.users WHERE id = 1
 ----
 x
 
+# a mask that fails at run time fails the query without the message of the error, which would quote the real value
+statement ok con_mask_error
+SET access_policies = $${"masks": [{"name": "to_int", "columns": ["lake.main.users.email"], "default": "CAST(CAST(val AS INTEGER) AS VARCHAR)"}]}$$
+
+statement error con_mask_error
+SELECT email FROM lake.users
+----
+<REGEX>:.*access_policies: mask "to_int" on column .*email raised an error, whose message is not shown.*
+
+statement error con_mask_error
+SELECT email FROM lake.users WHERE id = 2
+----
+<REGEX>:.*whose message is not shown.*
+
+# an error raised by error() with a constant message keeps its message
+statement ok con_mask_denied
+SET access_policies = $${"masks": [{"name": "no_us", "columns": ["lake.main.users.email"], "default": "CASE WHEN val LIKE 'bob%' THEN error('denied: masked row') ELSE val END"}]}$$
+
+statement error con_mask_denied
+SELECT email FROM lake.users
+----
+<REGEX>:.*denied: masked row.*
+
 # B12: two masks on one column fail the query
 statement ok con_two
 SET access_policies = $${"masks": [{"name": "m1", "tag": {"name": "pii"}}, {"name": "m2", "columns": ["lake.main.users.email"]}]}$$

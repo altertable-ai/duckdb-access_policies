@@ -1,5 +1,6 @@
 #include "bind_wrappers.hpp"
 
+#include "duckdb/catalog/catalog_entry/scalar_function_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/catalog/duck_catalog.hpp"
@@ -63,6 +64,7 @@ struct Guards;
 } // namespace
 
 static Guards &GetGuards();
+static void WrapScalarFunctions(DatabaseInstance &db, SchemaCatalogEntry &schema);
 
 static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	if (!input.binder) {
@@ -152,6 +154,7 @@ void BindWrappers::WrapTableFunctions(DatabaseInstance &db) {
 	lock_guard<mutex> guard(guards.lock);
 	auto &catalog = Catalog::GetSystemCatalog(db).Cast<DuckCatalog>();
 	catalog.ScanSchemas([&](SchemaCatalogEntry &schema) {
+		WrapScalarFunctions(db, schema);
 		schema.Scan(CatalogType::TABLE_FUNCTION_ENTRY, [&](CatalogEntry &entry) {
 			// table macros share the catalog set of table functions; their bodies are bound like any query
 			if (entry.type != CatalogType::TABLE_FUNCTION_ENTRY) {
@@ -185,6 +188,91 @@ void BindWrappers::WrapTableFunctions(DatabaseInstance &db) {
 			});
 		});
 	});
+}
+
+//===--------------------------------------------------------------------===//
+// Scalar functions
+//===--------------------------------------------------------------------===//
+// The few scalar functions that are refused get the same treatment, with a slot for each distinct bind callback
+// (nullptr included: a function without one gets a wrapper all the same)
+static constexpr idx_t SCALAR_SLOT_COUNT = 16;
+
+template <idx_t SLOT>
+static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input);
+
+template <size_t... SLOTS>
+static std::array<bind_scalar_function_t, SCALAR_SLOT_COUNT> MakeScalarBindWrappers(std::index_sequence<SLOTS...>) {
+	return {{GuardedScalarBind<SLOTS>...}};
+}
+
+namespace {
+
+struct ScalarGuards {
+	ScalarGuards()
+	    : wrappers(MakeScalarBindWrappers(std::make_index_sequence<SCALAR_SLOT_COUNT>())),
+	      wrapper_set(wrappers.begin(), wrappers.end()) {
+	}
+
+	std::array<bind_scalar_function_t, SCALAR_SLOT_COUNT> originals {};
+	std::array<bind_scalar_function_t, SCALAR_SLOT_COUNT> wrappers;
+	unordered_set<bind_scalar_function_t> wrapper_set;
+	unordered_map<bind_scalar_function_t, idx_t> slot_of_original;
+
+	//! The wrapper of the callback, or nullptr when no slot is left
+	bind_scalar_function_t Wrap(bind_scalar_function_t callback) {
+		if (callback && wrapper_set.count(callback) > 0) {
+			return callback;
+		}
+		auto entry = slot_of_original.find(callback);
+		if (entry != slot_of_original.end()) {
+			return wrappers[entry->second];
+		}
+		auto slot = slot_of_original.size();
+		if (slot >= SCALAR_SLOT_COUNT) {
+			return nullptr;
+		}
+		originals[slot] = callback;
+		slot_of_original[callback] = slot;
+		return wrappers[slot];
+	}
+};
+
+} // namespace
+
+static ScalarGuards &GetScalarGuards() {
+	static ScalarGuards guards;
+	return guards;
+}
+
+template <idx_t SLOT>
+static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input) {
+	auto &context = input.GetClientContext();
+	auto enforcement = AccessPoliciesState::Enforcement(context);
+	if (enforcement) {
+		FunctionRules::Check(FunctionKind::SCALAR, enforcement->paths,
+		                     input.GetBoundFunction().GetName().GetIdentifierName(), {}, {});
+	}
+	auto original = GetScalarGuards().originals[SLOT];
+	return original ? original(input) : nullptr;
+}
+
+static void WrapScalarFunctions(DatabaseInstance &db, SchemaCatalogEntry &schema) {
+	auto &guards = GetScalarGuards();
+	for (auto &name : FunctionRules::RefusedScalarFunctions()) {
+		auto entry = schema.GetEntry(CatalogTransaction::GetSystemTransaction(db), CatalogType::SCALAR_FUNCTION_ENTRY,
+		                             Identifier(name));
+		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
+			continue;
+		}
+		entry->Cast<ScalarFunctionCatalogEntry>().functions.ApplyToFunctions([&](ScalarFunction &function) {
+			auto wrapper = guards.Wrap(function.GetBindCallback());
+			if (wrapper) {
+				function.SetBindCallback(wrapper);
+			} else {
+				GetGuards().complete = false;
+			}
+		});
+	}
 }
 
 bool BindWrappers::IsComplete() {

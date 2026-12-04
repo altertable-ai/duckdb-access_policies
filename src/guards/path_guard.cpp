@@ -163,7 +163,7 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context) {
 			continue;
 		}
 		auto description =
-		    StringUtil::Format("the data path of DuckLake catalog \"%s\"", database->GetName().GetIdentifierName());
+		    StringUtil::Format("the data of DuckLake catalog \"%s\"", database->GetName().GetIdentifierName());
 		for (auto &data_path : DuckLakeMetadata::GetDataPaths(context, *database)) {
 			// a relative data path may be resolved against the directory of the metadata as well
 			for (auto &normalized : Normalize(context, data_path, database_directories)) {
@@ -204,30 +204,63 @@ void PathGuard::CheckValue(const Value &value, const string &what) {
 	if (value.IsNull()) {
 		return;
 	}
+	// fails closed: a type that is not known to carry no path, and whose paths cannot be read here, is refused (a
+	// VARIANT keeps its string in a BLOB, which a file function would read as a path all the same)
 	auto &type = value.type();
-	switch (type.InternalType()) {
-	case PhysicalType::VARCHAR:
-		if (type.id() == LogicalTypeId::VARCHAR) {
-			Check(StringValue::Get(value), what);
-		}
-		break;
-	case PhysicalType::LIST:
+	switch (type.id()) {
+	case LogicalTypeId::VARCHAR:
+		Check(StringValue::Get(value), what);
+		return;
+	case LogicalTypeId::ENUM:
+		Check(value.ToString(), what);
+		return;
+	case LogicalTypeId::LIST:
+	case LogicalTypeId::MAP:
 		for (auto &child : ListValue::GetChildren(value)) {
 			CheckValue(child, what);
 		}
-		break;
-	case PhysicalType::ARRAY:
+		return;
+	case LogicalTypeId::ARRAY:
 		for (auto &child : ArrayValue::GetChildren(value)) {
 			CheckValue(child, what);
 		}
-		break;
-	case PhysicalType::STRUCT:
+		return;
+	case LogicalTypeId::STRUCT:
+	case LogicalTypeId::UNION:
 		for (auto &child : StructValue::GetChildren(value)) {
 			CheckValue(child, what);
 		}
-		break;
+		return;
+	case LogicalTypeId::SQLNULL:
+	case LogicalTypeId::BOOLEAN:
+	case LogicalTypeId::TINYINT:
+	case LogicalTypeId::SMALLINT:
+	case LogicalTypeId::INTEGER:
+	case LogicalTypeId::BIGINT:
+	case LogicalTypeId::HUGEINT:
+	case LogicalTypeId::UTINYINT:
+	case LogicalTypeId::USMALLINT:
+	case LogicalTypeId::UINTEGER:
+	case LogicalTypeId::UBIGINT:
+	case LogicalTypeId::UHUGEINT:
+	case LogicalTypeId::FLOAT:
+	case LogicalTypeId::DOUBLE:
+	case LogicalTypeId::DECIMAL:
+	case LogicalTypeId::DATE:
+	case LogicalTypeId::TIME:
+	case LogicalTypeId::TIME_TZ:
+	case LogicalTypeId::TIMESTAMP:
+	case LogicalTypeId::TIMESTAMP_SEC:
+	case LogicalTypeId::TIMESTAMP_MS:
+	case LogicalTypeId::TIMESTAMP_NS:
+	case LogicalTypeId::TIMESTAMP_TZ:
+	case LogicalTypeId::INTERVAL:
+	case LogicalTypeId::UUID:
+		return;
 	default:
-		break;
+		throw PermissionException(PolicyError::Format("%s is refused: an argument of type %s cannot be checked for "
+		                                              "closed paths while policies are set (give paths as VARCHAR)",
+		                                              what, type.ToString()));
 	}
 }
 

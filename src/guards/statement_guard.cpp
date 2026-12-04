@@ -185,7 +185,41 @@ static vector<reference<TableCatalogEntry>> CatalogTables(ClientContext &context
 static void AddWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
                      vector<WriteCheck> &writes) {
 	StatementGuard::CheckNotMetadata(enforcement.context, table, what);
-	writes.push_back({enforcement.resolver.Add(table), what});
+	writes.push_back({enforcement.resolver.Add(table), what, string()});
+}
+
+static string FullName(TableCatalogEntry &table) {
+	return StringUtil::Format("%s.%s.%s", table.ParentCatalog().GetName().GetIdentifierName(),
+	                          table.ParentSchema().name.GetIdentifierName(), table.name.GetIdentifierName());
+}
+
+//! A write of rows to a table. A foreign key checks every row written against the tables it links the table to, in
+//! either direction (an insert needs the referenced key, a delete needs it unreferenced): whether the write succeeds
+//! tells what those tables hold, so it is refused when one of them is protected
+static void AddDataWrite(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what,
+                         vector<WriteCheck> &writes) {
+	AddWrite(enforcement, table, what, writes);
+	for (auto &constraint : table.GetConstraints()) {
+		if (constraint->type != ConstraintType::FOREIGN_KEY) {
+			continue;
+		}
+		auto &info = constraint->Cast<ForeignKeyConstraint>().info;
+		if (info.type == ForeignKeyType::FK_TYPE_SELF_REFERENCE_TABLE) {
+			// the table itself, which is checked already
+			continue;
+		}
+		auto schema = info.schema.GetIdentifierName().empty() ? table.ParentSchema().name : info.schema;
+		auto linked =
+		    LookupTable(enforcement.context, QualifiedName(table.ParentCatalog().GetName(), schema, info.table));
+		if (!linked) {
+			PolicyError::Refuse(
+			    what + " on table " + FullName(table),
+			    StringUtil::Format("the table %s that a foreign key links it to cannot be found, so the "
+			                       "write cannot be checked",
+			                       info.table.GetIdentifierName()));
+		}
+		writes.push_back({enforcement.resolver.Add(*linked), what, FullName(table)});
+	}
 }
 
 //! A write or DDL on an entry by name: checked if the entry is a table or part of one
@@ -200,10 +234,17 @@ static void AddWriteByName(EnforcementContext &enforcement, const QualifiedName 
 
 void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteCheck &write) {
 	auto &table = enforcement.resolver.Get(write.table);
-	if (table.Matched()) {
-		throw PermissionException(PolicyError::Format("%s on table %s is refused: the table is protected by %s",
-		                                              write.what, table.name, PolicyError::Names(table.PolicyNames())));
+	if (!table.Matched()) {
+		return;
 	}
+	if (!write.written_through.empty()) {
+		throw PermissionException(PolicyError::Format(
+		    "%s on table %s is refused: a foreign key links it to table %s, which is protected by %s, so whether the "
+		    "write succeeds would tell what that table holds",
+		    write.what, write.written_through, table.name, PolicyError::Names(table.PolicyNames())));
+	}
+	throw PermissionException(PolicyError::Format("%s on table %s is refused: the table is protected by %s", write.what,
+	                                              table.name, PolicyError::Names(table.PolicyNames())));
 }
 
 //===--------------------------------------------------------------------===//
@@ -216,8 +257,10 @@ static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
 		auto table = ResolveTarget(enforcement.context, info.GetQualifiedName()).table;
 		if (table) {
 			vector<WriteCheck> writes;
-			AddWrite(enforcement, *table, what, writes);
-			StatementGuard::CheckWrite(enforcement, writes[0]);
+			AddDataWrite(enforcement, *table, what, writes);
+			for (auto &write : writes) {
+				StatementGuard::CheckWrite(enforcement, write);
+			}
 		}
 	}
 	string path = info.file_path;
@@ -390,16 +433,16 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 	}
 	// writes
 	case LogicalOperatorType::LOGICAL_INSERT:
-		AddWrite(enforcement, op.Cast<LogicalInsert>().table, "INSERT", writes);
+		AddDataWrite(enforcement, op.Cast<LogicalInsert>().table, "INSERT", writes);
 		break;
 	case LogicalOperatorType::LOGICAL_UPDATE:
-		AddWrite(enforcement, op.Cast<LogicalUpdate>().table, "UPDATE", writes);
+		AddDataWrite(enforcement, op.Cast<LogicalUpdate>().table, "UPDATE", writes);
 		break;
 	case LogicalOperatorType::LOGICAL_DELETE:
-		AddWrite(enforcement, op.Cast<LogicalDelete>().table, "DELETE", writes);
+		AddDataWrite(enforcement, op.Cast<LogicalDelete>().table, "DELETE", writes);
 		break;
 	case LogicalOperatorType::LOGICAL_MERGE_INTO:
-		AddWrite(enforcement, op.Cast<LogicalMergeInto>().table, "MERGE INTO", writes);
+		AddDataWrite(enforcement, op.Cast<LogicalMergeInto>().table, "MERGE INTO", writes);
 		break;
 	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
 		enforcement.paths.Check(op.Cast<LogicalCopyToFile>().file_path, "COPY TO");

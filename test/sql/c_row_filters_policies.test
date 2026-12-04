@@ -293,14 +293,33 @@ SELECT * FROM lake.users
 ----
 <REGEX>:.*access_policies.*users_by_acl.*lake.main.users.*through other row filters.*
 
-# a filter that fails at run time fails the query
+# a filter that fails at run time fails the query, without the message of the error: it would quote the value read,
+# of a row that the filter may hide
 statement ok con_runtime_error
 SET access_policies = $${"row_filters": [{"name": "bad_cast", "tables": ["lake.main.users"], "filter": "CAST(country AS INTEGER) > 0"}]}$$
 
 statement error con_runtime_error
 SELECT count(*) FROM lake.users
 ----
-<REGEX>:.*Conversion Error.*
+<REGEX>:.*access_policies: row filter "bad_cast" of table lake.main.users raised an error, whose message is not shown.*
+
+# an error raised by error() with a constant message keeps its message: it carries no value
+statement ok con_error_message
+SET access_policies = $${"row_filters": [{"name": "deny_us", "tables": ["lake.main.users"], "filter": "CASE WHEN country = 'US' THEN error('denied: US rows') ELSE true END"}]}$$
+
+statement error con_error_message
+SELECT count(*) FROM lake.users
+----
+<REGEX>:.*denied: US rows.*
+
+# a filter whose subquery fails is guarded too
+statement ok con_subquery_error
+SET access_policies = $${"row_filters": [{"name": "bad_subquery", "tables": ["lake.main.users"], "filter": "EXISTS (SELECT 1 FROM lake.main.acl a WHERE a.user_id = users.id AND CAST(users.email AS INTEGER) > 0)"}]}$$
+
+statement error con_subquery_error
+SELECT count(*) FROM lake.users
+----
+<REGEX>:.*access_policies: row filter "bad_subquery".*raised an error, whose message is not shown.*
 
 # a filter on a generated column's source sees real values
 statement ok

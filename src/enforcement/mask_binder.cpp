@@ -11,6 +11,7 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "policy_catalog.hpp"
 #include "policy_errors.hpp"
+#include "policy_guard.hpp"
 #include "policy_sql.hpp"
 
 namespace duckdb {
@@ -47,9 +48,10 @@ static void MaskCastFunction(DataChunk &args, ExpressionState &state, Vector &re
 	}
 	string error;
 	if (!VectorOperations::TryCast(state.GetContext(), args.data[0], result, args.size(), &error)) {
+		// the message of the cast quotes the value, which the mask may compute from the real one: it is not shown
 		throw InvalidInputException(PolicyError::Format("the value of mask \"%s\" cannot be cast to the type of column "
-		                                                "%s (%s): %s",
-		                                                data.policy, data.column, data.target.ToString(), error));
+		                                                "%s (%s)",
+		                                                data.policy, data.column, data.target.ToString()));
 	}
 }
 
@@ -116,6 +118,7 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 	if (foreign_reference) {
 		throw BinderException(PolicyError::Format("mask \"%s\" can only refer to %s", mask.name, VALUE_NAME));
 	}
+	PolicyGuard::GuardExpression(context, result, StringUtil::Format("mask \"%s\" on column %s", mask.name, column));
 	return CastMaskResult(context, std::move(result), type, mask.name, column);
 }
 

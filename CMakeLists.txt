@@ -26,6 +26,7 @@ set(EXTENSION_SOURCES
     src/enforcement/mask_binder.cpp
     src/enforcement/plan_protection.cpp
     src/enforcement/policy_enforcement.cpp
+    src/enforcement/policy_guard.cpp
     src/enforcement/policy_resolver.cpp
     src/enforcement/session_state.cpp
     src/extension/access_policies_extension.cpp

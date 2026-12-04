@@ -202,6 +202,24 @@ vector<string> DuckLakeMetadata::GetDataPaths(ClientContext &context, AttachedDa
 			              result.push_back(value.ToString());
 		              }
 	              });
+	// files, tables and schemas can also live outside the data path, at absolute paths: files that
+	// ducklake_add_data_files registered where they were, for instance. Files that later snapshots removed stay on
+	// disk until they are cleaned up, so every version counts
+	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
+	auto absolute = [&](const char *table) {
+		return StringUtil::Format("SELECT path FROM %s%s WHERE NOT path_is_relative", prefix, table);
+	};
+	auto paths_sql = StringUtil::Join(vector<string> {absolute("ducklake_schema"), absolute("ducklake_table"),
+	                                                  absolute("ducklake_data_file"), absolute("ducklake_delete_file")},
+	                                  " UNION ");
+	InternalQuery(context, paths_sql, {},
+	              StringUtil::Format("the paths outside the data path of DuckLake catalog \"%s\"", name),
+	              [&](const ResultRow &row) {
+		              auto value = row.Get("path");
+		              if (!value.IsNull() && !value.ToString().empty()) {
+			              result.push_back(value.ToString());
+		              }
+	              });
 	return result;
 }
 
