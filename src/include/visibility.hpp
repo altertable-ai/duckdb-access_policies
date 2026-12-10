@@ -3,8 +3,8 @@
 //
 // visibility.hpp
 //
-// The `visible` allow-list. Objects it doesn't list are not found by lookups, not listed by the
-// duckdb_* functions, and not suggested by catalog errors.
+// The `visible` allow-list. What it doesn't list behaves, for the connection, as if it didn't exist: lookups don't
+// find it, catalog listings don't list it, and catalog errors don't suggest it.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -14,25 +14,79 @@
 
 namespace duckdb {
 
+class AttachedDatabase;
 class Binder;
 class CatalogEntry;
+class DropStatement;
 class LogicalOperator;
 
-namespace Visibility {
+//! What is visible, frozen: usable after planning, by the filters of catalog listings at execution
+struct VisibleSet {
+	shared_ptr<const VisibleObjects> names;
+	//! Keys (QualifiedObjectName::Key) of the DuckLake tables and views that tag selectors select, and of their
+	//! schemas and catalogs
+	unordered_set<string> tagged_catalogs;
+	unordered_set<string> tagged_schemas;
+	unordered_set<string> tagged_entries;
 
-//! Whether the entry (a schema, or an entry of a schema) is visible
-bool IsVisible(const VisibleObjects &visible, CatalogEntry &entry);
-//! The error a lookup of an entry that does not exist raises, without suggestions
-CatalogException MissingEntry(CatalogEntry &entry);
-//! Makes the binder (and the binders it creates) treat invisible entries as missing
-void CheckLookups(Binder &binder, shared_ptr<const VisibleObjects> visible);
+	bool CatalogVisible(const string &catalog) const;
+	bool SchemaVisible(const string &catalog, const string &schema) const;
+	bool EntryVisible(const string &catalog, const string &schema, const string &name) const;
+};
+
+//! What one statement may see: the names of `visible`, and the DuckLake tables and views its tag selectors select.
+//! The tags of a catalog are read at most once per statement, when it is first asked about. The system and temp
+//! catalogs are always visible
+class Visibility {
+public:
+	Visibility(ClientContext &context, shared_ptr<const VisibleObjects> names);
+
+	bool CatalogVisible(const string &catalog);
+	bool SchemaVisible(const string &catalog, const string &schema);
+	bool EntryVisible(const string &catalog, const string &schema, const string &name);
+	//! Visible with everything in it, including what is created in it later. Tags never make a catalog or schema
+	//! fully visible
+	bool CatalogFullyVisible(const string &catalog) const;
+	bool SchemaFullyVisible(const string &catalog, const string &schema) const;
+	//! Whether a schema, or an entry of a schema, is visible. A nested schema, and what is in it, is visible only when
+	//! its catalog is fully visible: `visible` names schemas with one part
+	bool IsVisible(CatalogEntry &entry);
+	//! Reads the tags of every attached DuckLake catalog that has not been read yet, and returns what is visible
+	shared_ptr<const VisibleSet> Freeze();
+
+private:
+	//! Reads the tags of the catalog, if it is a DuckLake catalog and they were not read yet
+	void ReadTags(const string &catalog);
+	void ReadTags(AttachedDatabase &database);
+
+	ClientContext &context;
+	VisibleSet visible;
+	//! Keys of the catalogs whose tags were read (or that have none to read)
+	unordered_set<string> read_catalogs;
+};
+
+namespace VisibilityLookups {
+
+//! The `error_subtype` of the errors raised for entries that are not visible
+static constexpr const char *HIDDEN_ENTRY_SUBTYPE = "ACCESS_POLICIES_HIDDEN";
+
+//! Makes the binder, and the binders it creates, treat the entries that are not visible as missing
+void Install(Binder &binder, ClientContext &context);
+//! Table functions that take a table name and look it up outside the binder (pragma_table_info, pragma_show)
+void CheckNameArgument(ClientContext &context, Visibility &visibility, const string &function,
+                       const vector<Value> &inputs);
+//! DROP looks its entry up outside the binder, so it is checked before binding. A DROP of an entry that is not
+//! visible, or in a schema or catalog that is not, fails as if the entry were missing, and with IF EXISTS does nothing
+void CheckDrop(ClientContext &context, Visibility &visibility, DropStatement &statement);
+
+} // namespace VisibilityLookups
+
+namespace VisibilityListings {
+
 //! Puts the scan of a catalog listing (duckdb_tables, ...) in a secure view that keeps the visible rows. Returns
 //! false when the scan is not a catalog listing
-bool ProtectListing(Binder &binder, shared_ptr<const VisibleObjects> visible, unique_ptr<LogicalOperator> &slot);
-//! Table functions that look up a table by a name argument, outside the binder
-void CheckNamedTable(ClientContext &context, const VisibleObjects &visible, const string &function,
-                     const vector<Value> &inputs);
+bool ProtectListing(Binder &binder, Visibility &visibility, unique_ptr<LogicalOperator> &slot);
 
-} // namespace Visibility
+} // namespace VisibilityListings
 
 } // namespace duckdb

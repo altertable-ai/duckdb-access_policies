@@ -82,6 +82,15 @@ struct DuckLakeTableTags {
 	unordered_map<idx_t, vector<MetadataTag>> column_tags;
 };
 
+//! The tags of a table or view of a DuckLake catalog
+struct DuckLakeEntryTags {
+	//! The names of the schema and of the entry, as the transaction sees them
+	string schema;
+	string name;
+	//! The tags on the entry at the latest snapshot
+	vector<MetadataTag> tags;
+};
+
 class DuckLakeMetadata {
 public:
 	//! Whether the catalog is a DuckLake catalog
@@ -97,6 +106,10 @@ public:
 	//! clause is found by its name at the snapshot of the transaction. Throws when the tags cannot be read
 	static vector<DuckLakeTableTags> ReadTags(ClientContext &context, AttachedDatabase &ducklake,
 	                                          const vector<DuckLakeTableRequest> &tables);
+	//! Reads the tags of every table and view of one DuckLake catalog that the transaction sees. Throws when the tags
+	//! cannot be read, which includes a transaction that changed the schema of the catalog (its schema version is not
+	//! in the metadata yet)
+	static vector<DuckLakeEntryTags> ReadEntryTags(ClientContext &context, AttachedDatabase &ducklake);
 };
 
 } // namespace duckdb

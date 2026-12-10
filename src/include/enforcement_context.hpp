@@ -14,18 +14,24 @@
 #include "path_guard.hpp"
 #include "policy_config.hpp"
 #include "policy_resolver.hpp"
+#include "visibility.hpp"
 
 namespace duckdb {
 
 struct EnforcementContext {
 	EnforcementContext(ClientContext &context_p, shared_ptr<const AccessPolicies> policies_p)
 	    : context(context_p), policies(std::move(policies_p)), paths(context), resolver(context, *policies) {
+		if (policies->visible) {
+			visibility = make_uniq<Visibility>(context, policies->visible);
+		}
 	}
 
 	ClientContext &context;
 	shared_ptr<const AccessPolicies> policies;
 	PathGuard paths;
 	PolicyResolver resolver;
+	//! What the statement may see, or nullptr without `visible`
+	unique_ptr<Visibility> visibility;
 };
 
 } // namespace duckdb

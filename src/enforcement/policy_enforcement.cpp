@@ -1,5 +1,6 @@
 #include "policy_enforcement.hpp"
 
+#include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "enforcement_context.hpp"
 #include "plan_protection.hpp"
@@ -15,8 +16,12 @@ void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &stat
 	auto enforcement = AccessPoliciesState::Enforcement(input.context);
 	if (enforcement) {
 		StatementGuard::CheckStatement(*enforcement, statement);
-		if (enforcement->policies->visible) {
-			Visibility::CheckLookups(input.binder, enforcement->policies->visible);
+		if (enforcement->visibility) {
+			VisibilityLookups::Install(input.binder, input.context);
+			if (statement.type == StatementType::DROP_STATEMENT) {
+				VisibilityLookups::CheckDrop(input.context, *enforcement->visibility,
+				                             statement.Cast<DropStatement>());
+			}
 		}
 	}
 }

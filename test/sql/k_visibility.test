@@ -50,6 +50,12 @@ INSERT INTO memory.main.acl VALUES (1)
 statement ok
 CREATE VIEW memory.main.v_secret AS SELECT * FROM memory.main.secret
 
+statement ok
+CREATE MACRO memory.main.secret_macro(x) AS x
+
+statement ok
+CREATE SEQUENCE memory.main.secret_seq
+
 # K0: `visible` is validated when it is set
 statement error con_k0_empty
 SET access_policies = '{"visible": []}'
@@ -180,6 +186,116 @@ DESCRIBE memory.main.secret
 
 statement error con_v
 PREPARE read_secret AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# whatever statement names it, SQL in a string included
+statement error con_v
+SELECT * FROM query('SELECT * FROM memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+INSERT INTO memory.main.secret VALUES (2, 1)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+UPDATE memory.main.secret SET salary = 0
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+DELETE FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+DROP TABLE memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# DROP looks its entry up outside the binder: each kind fails as for a missing entry, and IF EXISTS does nothing
+statement error con_v
+DROP VIEW memory.main.nosuch
+----
+<REGEX>:Catalog Error: View with name nosuch does not exist!\n
+
+statement error con_v
+DROP VIEW memory.main.secret
+----
+<REGEX>:Catalog Error: View with name secret does not exist!\n
+
+statement error con_v
+DROP SCHEMA memory.nosuch
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n
+
+statement error con_v
+DROP SCHEMA memory.hid
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n
+
+statement error con_v
+DROP MACRO memory.main.nosuch
+----
+<REGEX>:Catalog Error: Macro Function with name nosuch does not exist!\n
+
+statement error con_v
+DROP MACRO memory.main.secret_macro
+----
+<REGEX>:Catalog Error: Macro Function with name secret_macro does not exist!\n
+
+statement error con_v
+DROP SEQUENCE memory.main.nosuch
+----
+<REGEX>:Catalog Error: Sequence with name nosuch does not exist!\n
+
+statement error con_v
+DROP SEQUENCE memory.main.secret_seq
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n
+
+statement ok con_v
+DROP TABLE IF EXISTS memory.main.secret
+
+statement ok con_v
+DROP SCHEMA IF EXISTS memory.hid CASCADE
+
+statement ok con_v
+DROP SEQUENCE IF EXISTS memory.main.secret_seq
+
+query III
+SELECT (SELECT count(*) FROM memory.main.secret), (SELECT count(*) FROM duckdb_schemas() WHERE schema_name = 'hid'),
+       (SELECT count(*) FROM duckdb_sequences() WHERE sequence_name = 'secret_seq')
+----
+1	1	1
+
+statement error con_v
+ALTER TABLE memory.main.secret ADD COLUMN y INTEGER
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+COMMENT ON TABLE memory.main.secret IS 'x'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+COPY memory.main.secret TO '__TEST_DIR__/x.csv'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# a statement prepared before the policies were set is planned again when executed
+statement ok con_prep
+PREPARE p AS SELECT * FROM memory.main.secret
+
+statement ok con_prep
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.v_secret"]},
+                                     {"schemas": ["memory.vis"]}]}$$
+
+statement error con_prep
+EXECUTE p
 ----
 <REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
 

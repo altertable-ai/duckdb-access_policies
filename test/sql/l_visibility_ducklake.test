@@ -1,0 +1,96 @@
+# name: test/sql/l_visibility_ducklake.test
+# description: L. The `visible` allow-list on DuckLake catalogs: tag selectors, DuckLake functions, transactions
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok
+CREATE TABLE lake.main.orders(id INTEGER)
+
+statement ok
+INSERT INTO lake.main.orders VALUES (1), (2)
+
+statement ok
+CREATE TABLE lake.main.audit(id INTEGER)
+
+statement ok
+CREATE SCHEMA lake.scratch
+
+statement ok con2
+EXECUTE tag_table('orders', 'domain', 'sales')
+
+# L1: a tag selector makes the tables with the tag visible, and nothing else
+statement ok con_t
+USE lake
+
+statement ok con_t
+SET access_policies = $${"visible": [{"tag": {"name": "domain", "value": "sales"}}]}$$
+
+query I con_t
+SELECT count(*) FROM lake.orders
+----
+2
+
+statement error con_t
+SELECT * FROM lake.audit
+----
+<REGEX>:Catalog Error: Table with name audit does not exist!\n(\nLINE 1: .*)?
+
+statement error con_t
+SELECT * FROM lake.users
+----
+<REGEX>:Catalog Error: Table with name users does not exist!\n(\nLINE 1: .*)?
+
+statement error con_t
+SELECT * FROM memory.main.anything
+----
+<REGEX>:Catalog Error: Table with name .*anything.* does not exist.*
+
+# tags are read again for each statement: once untagged, the table is hidden
+statement ok con2
+EXECUTE untag_table('orders', 'domain')
+
+statement error con_t
+SELECT count(*) FROM lake.orders
+----
+<REGEX>:Catalog Error: Table with name orders does not exist!\n(\nLINE 1: .*)?
+
+statement ok con2
+EXECUTE tag_table('orders', 'domain', 'sales')
+
+# L2: in a transaction that changed the schema of the catalog, the tags can't be read: the tagged tables are hidden
+# until it commits, with the error of a missing table
+statement ok con_tx
+USE lake
+
+statement ok con_tx
+SET access_policies = $${"visible": [{"schemas": ["lake.scratch"]}, {"tag": {"name": "domain", "value": "sales"}}]}$$
+
+query I con_tx
+SELECT count(*) FROM lake.main.orders
+----
+2
+
+statement ok con_tx
+BEGIN
+
+statement ok con_tx
+CREATE TABLE lake.scratch.tmp(x INTEGER)
+
+statement error con_tx
+SELECT count(*) FROM lake.main.orders
+----
+<REGEX>:Catalog Error: Table with name orders does not exist!\n(\nLINE 1: .*)?
+
+statement error con_tx
+SELECT count(*) FROM lake.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n(\nLINE 1: .*)?
+
+statement ok con_tx
+COMMIT
+
+query I con_tx
+SELECT count(*) FROM lake.main.orders
+----
+2

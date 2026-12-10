@@ -178,8 +178,8 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 		auto table = get.GetTable();
 		if (!table) {
 			// with `visible`, catalog listings only keep the visible objects
-			if (enforcement.policies->visible) {
-				Visibility::ProtectListing(binder, enforcement.policies->visible, slot.get());
+			if (enforcement.visibility) {
+				VisibilityListings::ProtectListing(binder, *enforcement.visibility, slot.get());
 			}
 			FunctionRules::Check(FunctionKind::TABLE, enforcement.paths, get.function.GetName().GetIdentifierName(),
 			                     get.parameters, get.named_parameters);

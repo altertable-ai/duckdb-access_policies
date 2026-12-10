@@ -77,9 +77,9 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	if (enforcement) {
 		FunctionRules::Check(FunctionKind::TABLE, enforcement->paths,
 		                     input.table_function.GetName().GetIdentifierName(), input.inputs, input.named_parameters);
-		if (enforcement->policies->visible) {
-			Visibility::CheckNamedTable(context, *enforcement->policies->visible,
-			                            input.table_function.GetName().GetIdentifierName(), input.inputs);
+		if (enforcement->visibility) {
+			VisibilityLookups::CheckNameArgument(context, *enforcement->visibility,
+			                                     input.table_function.GetName().GetIdentifierName(), input.inputs);
 		}
 	}
 }

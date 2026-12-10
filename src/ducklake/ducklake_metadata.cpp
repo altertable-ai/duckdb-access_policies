@@ -465,4 +465,59 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	return result;
 }
 
+// One row per table and view that the transaction sees ($1 is its schema version), with the tags on it at the latest
+// snapshot. When no snapshot has that schema version (the transaction changed the schema), a single row says so.
+static constexpr const char *READ_ENTRY_TAGS_SQL = R"(
+latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
+current_snapshot AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots WHERE schema_version = $1),
+entries AS (
+	SELECT table_id AS object_id, schema_id, table_name AS entry_name, begin_snapshot, end_snapshot FROM tables
+	UNION ALL
+	SELECT view_id, schema_id, view_name, begin_snapshot, end_snapshot FROM views
+)
+SELECT true AS snapshot_found, s.schema_name, e.entry_name,
+	(SELECT list({'key': g.key, 'value': g.value}) FROM entry_tags g, latest
+	 WHERE g.object_id = e.object_id
+		AND g.begin_snapshot <= latest.snapshot_id AND (g.end_snapshot IS NULL OR latest.snapshot_id < g.end_snapshot)
+	) AS entry_tags
+FROM current_snapshot c
+JOIN entries e ON e.begin_snapshot <= c.snapshot_id AND (e.end_snapshot IS NULL OR c.snapshot_id < e.end_snapshot)
+JOIN schemas s ON s.schema_id = e.schema_id
+	AND s.begin_snapshot <= c.snapshot_id AND (s.end_snapshot IS NULL OR c.snapshot_id < s.end_snapshot)
+UNION ALL
+SELECT false, NULL, NULL, NULL FROM current_snapshot WHERE snapshot_id IS NULL
+)";
+
+vector<DuckLakeEntryTags> DuckLakeMetadata::ReadEntryTags(ClientContext &context, AttachedDatabase &ducklake) {
+	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
+	auto table = [&](const char *name, const char *metadata_table, const char *filter) {
+		return StringUtil::Format("%s AS (FROM %s%s%s),\n", name, prefix, metadata_table, filter);
+	};
+	// comments are stored as tags named "comment": they are not tags for the policies
+	auto sql = "WITH " + table("snapshots", "ducklake_snapshot", "") + table("schemas", "ducklake_schema", "") +
+	           table("tables", "ducklake_table", "") + table("views", "ducklake_view", "") +
+	           table("entry_tags", "ducklake_tag", " WHERE key <> 'comment'") + READ_ENTRY_TAGS_SQL;
+	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
+	vector<Value> parameters {schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
+	                                                   : Value(LogicalType::BIGINT)};
+	auto catalog_name = ducklake.GetName().GetIdentifierName();
+	auto what = StringUtil::Format("the tags of DuckLake catalog \"%s\"", catalog_name);
+	vector<DuckLakeEntryTags> result;
+	InternalQuery(context, sql, std::move(parameters), what, [&](const ResultRow &row) {
+		if (!row.Get("snapshot_found").GetValue<bool>()) {
+			throw InvalidInputException(PolicyError::Format(
+			    "cannot read %s: the transaction changed the schema of the catalog", what));
+		}
+		DuckLakeEntryTags entry;
+		entry.schema = row.Get("schema_name").ToString();
+		entry.name = row.Get("entry_name").ToString();
+		auto tags = row.Get("entry_tags");
+		for (auto &tag : ListEntries(tags)) {
+			entry.tags.push_back(DecodeTag(tag));
+		}
+		result.push_back(std::move(entry));
+	});
+	return result;
+}
+
 } // namespace duckdb
