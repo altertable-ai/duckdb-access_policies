@@ -257,6 +257,18 @@ void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteChec
 	if (!table.Matched()) {
 		return;
 	}
+	if (enforcement.visibility.Restricts()) {
+		// the policies are not readable with `visible`: neither their names, nor the table of a foreign key, which
+		// may not be visible
+		if (write.linked_from) {
+			throw PermissionException(PolicyError::Format(
+			    "%s on table %s is refused: a foreign key links it to a table that policies protect, so whether the "
+			    "write succeeds would tell what that table holds",
+			    write.what, *write.linked_from));
+		}
+		throw PermissionException(
+		    PolicyError::Format("%s on table %s is refused: policies protect the table", write.what, table.name));
+	}
 	auto policies = PolicyError::Names(table.PolicyNames());
 	if (write.linked_from) {
 		throw PermissionException(PolicyError::Format(

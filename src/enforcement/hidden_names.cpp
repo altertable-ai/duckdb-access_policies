@@ -4,6 +4,9 @@
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/main/client_data.hpp"
+#include "duckdb/main/database_manager.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "duckdb/parser/tableref/at_clause.hpp"
@@ -14,14 +17,27 @@
 #include "visibility.hpp"
 #include "upstream_compat.hpp"
 
+#include <random>
+
 namespace duckdb {
 
 namespace {
 
-//! Mirrors DuckDB: a name that no entry has, for the hidden name `name`. In capitals when the hidden name has capitals,
-//! so that DuckDB quotes both alike in its messages (KeywordHelper::WriteOptionallyQuoted)
-string MissingName(const string &name, idx_t index) {
-	auto missing = "access_policies_missing_" + to_string(index) + "_";
+//! A name that no entry has, for the hidden name `name`. It carries 128 random bits, drawn for each name: a session
+//! that could tell the name beforehand could create a temporary object with it, or write it in a statement and see it
+//! replaced in the error, which would tell a hidden name from a missing one. In capitals when the hidden name has
+//! capitals, so that DuckDB quotes both alike in its messages (KeywordHelper::WriteOptionallyQuoted)
+string MissingName(const string &name) {
+	static constexpr const char *HEX_DIGITS = "0123456789abcdef";
+	std::random_device random;
+	string missing = "access_policies_missing_";
+	for (idx_t word = 0; word < 4; word++) {
+		auto bits = random();
+		for (idx_t digit = 0; digit < 8; digit++) {
+			missing += HEX_DIGITS[(bits >> (digit * 4)) & 0xF];
+		}
+	}
+	missing += "_";
 	if (StringUtil::Lower(name) != name) {
 		missing = StringUtil::Upper(missing);
 	}
@@ -133,24 +149,155 @@ HiddenNames::HiddenNames(Visibility &visibility_p) : visibility(visibility_p) {
 
 HiddenNames::~HiddenNames() = default;
 
+namespace {
+
+//! Mirrors DuckDB (Binder::BindSchemaOrCatalog, bind_create.cpp): the catalogs where `schema`, the qualifier of a
+//! name of two parts, is looked up as a schema
+vector<Identifier> CatalogsOfQualifier(ClientContext &context, const Identifier &schema) {
+	auto catalogs = ClientData::Get(context).catalog_search_path->GetCatalogsForSchema(schema);
+	if (catalogs.empty()) {
+		auto default_database = DatabaseManager::TryGetDefaultDatabase(context);
+		if (!IsInvalidCatalog(default_database)) {
+			catalogs.push_back(std::move(default_database));
+		}
+	}
+	return catalogs;
+}
+
+//! What became of a name "x.t" where x is both an attached catalog and a schema
+enum class Disambiguated : uint8_t {
+	//! Not such a name, or one that is ambiguous for the session too: left as it is
+	NO,
+	//! Rewritten into the one of the two that is visible
+	TO_VISIBLE,
+	//! Neither is visible: rewritten into the schema with its catalog, which is hidden as any hidden schema is
+	TO_HIDDEN
+};
+
+//! DuckDB fails on "x.t" as ambiguous when x is both an attached catalog and a schema, with a lookup of attached
+//! databases that no extension intercepts, and its error names the schema. The name is rewritten into one that DuckDB
+//! doesn't find ambiguous: what it resolves to where the one of the two that is hidden doesn't exist
+Disambiguated DisambiguateQualifier(Visibility &visibility, StatementName &name) {
+	auto &context = visibility.GetContext();
+	auto &path = name.name.Path();
+	// "x.t", or the "x" that qualifies an entry
+	bool qualification = name.type == CatalogType::SCHEMA_ENTRY && name.qualification && path.size() == 1;
+	bool qualified = name.type != CatalogType::SCHEMA_ENTRY && !name.schema && path.size() == 2;
+	if ((!qualification && !qualified) || path[0].empty()) {
+		return Disambiguated::NO;
+	}
+	auto qualifier = path[0];
+	if (!DatabaseManager::Get(context).GetDatabase(context, qualifier)) {
+		return Disambiguated::NO;
+	}
+	optional<Identifier> schema_catalog;
+	optional<Identifier> visible_schema_catalog;
+	for (auto &catalog_name : CatalogsOfQualifier(context, qualifier)) {
+		auto catalog = Catalog::GetCatalogEntry(context, catalog_name);
+		if (!catalog || !catalog->CheckAmbiguousCatalogOrSchema(context, qualifier)) {
+			continue;
+		}
+		if (!schema_catalog) {
+			schema_catalog = catalog_name;
+		}
+		auto schema = catalog->GetSchema(context, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, QualifiedName(qualifier)),
+		                                 OnEntryNotFound::RETURN_NULL);
+		if (schema && !visible_schema_catalog && visibility.IsVisible(*schema)) {
+			visible_schema_catalog = catalog_name;
+		}
+	}
+	if (!schema_catalog) {
+		return Disambiguated::NO;
+	}
+	bool catalog_visible = visibility.CatalogVisible(qualifier.GetIdentifierName());
+	if (catalog_visible && visible_schema_catalog) {
+		// ambiguous for the session too
+		return Disambiguated::NO;
+	}
+	vector<Identifier> resolved;
+	auto result = Disambiguated::TO_VISIBLE;
+	if (catalog_visible) {
+		// what DuckDB makes of a qualifier that is a catalog only: the entry is looked up in its default schemas
+		resolved = {qualifier, Identifier()};
+	} else if (visible_schema_catalog) {
+		// the first catalog of the search path that has the schema: DuckDB would look the entry up in each of them
+		resolved = {*visible_schema_catalog, qualifier};
+	} else {
+		resolved = {*schema_catalog, qualifier};
+		result = Disambiguated::TO_HIDDEN;
+	}
+	if (qualified) {
+		resolved.push_back(name.name.Name());
+	}
+	name.name = QualifiedName::FromPath(std::move(resolved));
+	return result;
+}
+
+//! The type a lookup of an entry asks for: a lookup of a table finds views too
+CatalogType LookupTypeOf(CatalogType type) {
+	return type == CatalogType::VIEW_ENTRY ? CatalogType::TABLE_ENTRY : type;
+}
+
+} // namespace
+
 namespace HiddenRenames {
 
 bool Rename(Visibility &visibility, StatementName &name, RenamedNames &renamed) {
 	if (!name.replaceable) {
-		return false;
+		// a name of a definition (the body of a view or of a macro being created) isn't replaced, and still must not
+		// fail as ambiguous with what is hidden
+		return DisambiguateQualifier(visibility, name) != Disambiguated::NO;
+	}
+	auto disambiguation = DisambiguateQualifier(visibility, name);
+	bool disambiguated = disambiguation != Disambiguated::NO;
+	if (disambiguation == Disambiguated::TO_VISIBLE && name.qualification) {
+		// names what is visible, with a part that names no schema
+		return true;
 	}
 	auto hidden = HiddenLookups::Find(visibility, name.name, name.type, name.schema, name.at_clause);
 	auto component = RenamedComponent(name, hidden);
 	if (!component.IsValid()) {
-		return false;
+		return disambiguated;
 	}
 	auto path = name.name.Path();
 	auto &part = path[component.GetIndex()];
-	auto missing = MissingName(part.GetIdentifierName(), renamed.size());
+	auto missing = MissingName(part.GetIdentifierName());
 	renamed.emplace_back(missing, part.GetIdentifierName());
 	part = Identifier(missing);
 	name.name = QualifiedName::FromPath(std::move(path));
 	return true;
+}
+
+bool Disambiguate(Visibility &visibility, StatementName &name) {
+	return DisambiguateQualifier(visibility, name) != Disambiguated::NO;
+}
+
+optional<string> ResolveAmbiguous(Visibility &visibility, const string &written, CatalogType type) {
+	auto &context = visibility.GetContext();
+	QualifiedName name;
+	string error;
+	if (!QualifiedName::TryParse(written, name, error)) {
+		return optional<string>();
+	}
+	auto original = name;
+	StatementName statement_name {type, name, QueryLocation(), true};
+	switch (DisambiguateQualifier(visibility, statement_name)) {
+	case Disambiguated::NO:
+		return optional<string>();
+	case Disambiguated::TO_HIDDEN:
+		// neither the catalog nor the schema is visible: as for a name whose schema is missing
+		throw HiddenNames::MissingEntry(visibility, LookupTypeOf(type), original,
+		                                HiddenName {HiddenPart::SCHEMA, optional_idx(0), false});
+	case Disambiguated::TO_VISIBLE:
+		break;
+	}
+	CatalogEntryRetriever retriever(context);
+	auto entry = Catalog::GetEntry(context, EntryLookupInfo(LookupTypeOf(type), Binder::BindTableName(retriever, name)),
+	                               OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		throw CatalogException::MissingEntry(LookupTypeOf(type), original.Name(), string(), QueryErrorContext());
+	}
+	return QualifiedName(entry->ParentCatalog().GetName(), entry->ParentSchema().name, entry->name).ToString();
 }
 
 ErrorData Restore(const ErrorData &error, const RenamedNames &renamed) {
@@ -171,8 +318,10 @@ RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
 	// once the target of DROP or ALTER ... IF EXISTS is missing, the statement does nothing, whatever else it names
 	bool does_nothing = false;
 	result.shows = StatementNames::Visit(statement, [&](StatementName &name) {
-		if (!HiddenRenames::Rename(visibility, name, renamed)) {
-			return false;
+		auto renamed_before = renamed.size();
+		bool changed = HiddenRenames::Rename(visibility, name, renamed);
+		if (renamed.size() == renamed_before) {
+			return changed;
 		}
 		result.renamed.push_back(renamed.back());
 		if (name.missing_ok) {
@@ -188,6 +337,8 @@ RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
 
 void HiddenNames::AddReplacement(TableRef &replacement) {
 	if (visibility.Restricts()) {
+		StatementNames::Visit(replacement,
+		                      [&](StatementName &name) { return HiddenRenames::Disambiguate(visibility, name); });
 		replacements.push_back(replacement.Copy());
 	}
 }

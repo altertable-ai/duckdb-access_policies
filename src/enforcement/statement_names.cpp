@@ -314,6 +314,7 @@ private:
 		vector<Identifier> qualification(name.Path().begin(), name.Path().end() - parts);
 		auto written = QualifiedName::FromPath(qualification);
 		StatementName target {CatalogType::SCHEMA_ENTRY, written, QueryLocation(), true};
+		target.qualification = info.type != CatalogType::SCHEMA_ENTRY;
 		if (visit(target)) {
 			auto path = written.Path();
 			path.insert(path.end(), name.Path().end() - parts, name.Path().end());
@@ -519,7 +520,9 @@ private:
 				auto schema = show.qualified_name.Parent();
 				StatementName name {CatalogType::SCHEMA_ENTRY, schema, QueryLocation(),
 				                    Replaceable(schema, scope, false)};
-				if (visit(name)) {
+				name.qualification = true;
+				// a qualifier rewritten into its catalog alone can't be written in SHOW TABLES FROM
+				if (visit(name) && !schema.Name().empty()) {
 					auto path = schema.Path();
 					path.push_back(show.qualified_name.Name());
 					show.qualified_name = QualifiedName::FromPath(std::move(path));

@@ -307,7 +307,16 @@ admin's, the one that writes the tags) keep working as usual in the same databas
 policies and isn't restricted either.
 
 The extension only closes the paths to data that it protects. Lock down the rest of the process on the host side,
-with `enable_external_access`, `allowed_directories` and `lock_configuration`.
+with `enable_external_access`, `allowed_directories` and `lock_configuration`. Two more things are the host's:
+
+- **Check that `SET access_policies` succeeded** before handing the connection over. A value that is refused (invalid
+  JSON, an unknown key, a `visible` that hides the current schema) leaves the connection without policies, which is a
+  connection that is not restricted at all.
+- **Turn off `autoinstall_known_extensions` and `autoload_known_extensions`** (before `lock_configuration`) unless
+  the principal may load extensions: `LOAD` is refused once policies are set, but DuckDB loads a known extension by
+  itself when a statement names one of its functions, settings or file types (`FROM 'https://...'`, `sqlite_scan`,
+  `start_ui()`), and installs it first when auto-install is on. The functions of an extension loaded that way are
+  refused like any table function the extension doesn't know, but its code runs in the process.
 
 ## The `access_policies` setting
 
@@ -585,6 +594,18 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   `read_csv`, `columns` of `read_json`, the structure of `json_transform` and `from_json`, `schema` of
   `read_parquet`, `SHREDDING` of `COPY`, `to_aggregate_state`, ...) fail on a hidden type as on a missing one, at the
   same position, since every one of them goes through DuckDB's parser of type strings, which the extension wraps.
+  `make_type('name')`, which looks the type up by name on its own, is checked the same way.
+- **A catalog and a schema of the same name**: DuckDB fails on `x.t` as ambiguous when `x` is both an attached catalog
+  and a schema. When only one of the two is visible the name resolves to it, and when neither is it fails as for a
+  missing schema, so the error doesn't tell that the hidden one exists. This holds for tables, functions, types (also
+  in strings and in `make_type`), the sequences of `nextval`, `currval` and `setval`, the tables that
+  `pragma_table_info`, `query` and `query_table` take as strings, the targets of `CREATE`, `ALTER`, `DROP`, `INSERT`,
+  `UPDATE`, `DELETE` and `COPY`, prepared statements and the bodies of macros. See below for the two cases left.
+- **Hidden names are replaced by names that can't be guessed**: the name of a missing object that stands for a hidden
+  one while DuckDB binds the statement has 128 random bits, drawn for each name, so a statement can neither write
+  that name itself nor create a temporary object that has it.
+- **Refused writes don't name the policies**: a write to a protected table is refused with
+  `is refused: policies protect the table`, without the names of the masks and row filters.
 - **The policies are not readable**: `current_setting('access_policies')`, `SHOW access_policies` and
   `duckdb_settings()` behave as for a setting that doesn't exist, since the policies name the objects that row filters
   read and that `visible` lists. `EXPLAIN` shows which kinds of policies apply to a table, without their names. The
@@ -610,11 +631,23 @@ What `visible` doesn't hide:
   scalar macro or type named there is found, and its value on constants can show in the result or the error
   (`PRAGMA table_info(lake.private.m('x'))`). PRAGMA values can't contain subqueries, so no table is read this way.
   Don't rely on `visible` to keep the definitions of macros and types secret.
-- **A hidden catalog with the name of a visible schema**: DuckDB resolves `x.t`, where `x` can be a schema of the
-  default catalog or a catalog, with a lookup of attached databases that no extension can intercept
-  (`Binder::BindSchemaOrCatalog`). When a visible schema `x` and a hidden catalog `x` both exist, the name fails with
-  DuckDB's `Ambiguous reference to catalog or schema "x"`, which tells that the hidden catalog exists (not what is in
-  it). Don't give hidden catalogs the names of visible schemas; fixing it needs a change in DuckDB.
+- **A catalog and a schema of the same name, in two places**: DuckDB resolves `x.t`, where `x` can be a schema or a
+  catalog, with a lookup of attached databases that no extension can intercept (`Binder::BindSchemaOrCatalog`), and
+  fails with `Ambiguous reference to catalog or schema "x"` when both exist. The extension rewrites such names before
+  DuckDB binds them (see above), except where it can't: in the definition of a view, since DuckDB removes the catalog
+  of the view from the names of its definition (`CREATE VIEW memory.s.v AS SELECT * FROM x.t`, and reading a view of
+  the host defined that way), and in `SHOW TABLES FROM x` when the catalog `x` is visible and the schema `x` is
+  hidden. There the error tells that a catalog or a schema `x` exists that the connection doesn't see (not what is in
+  it). Don't give a hidden catalog the name of a schema, or a hidden schema the name of a catalog.
+- **What the connection handle does outside SQL**: the extension checks statements. The calls of DuckDB's client APIs
+  that read the catalog without a statement (`duckdb_table_description_create` and `duckdb_appender_create` of the C
+  API, `Connection::TableInfo` and `Appender` of the C++ API, and what client libraries build on them) find hidden
+  tables and give their columns; the rows an appender adds to a protected table are refused when it flushes. Hand the
+  principal a way to run SQL, never the connection handle itself.
+- **Side channels of DuckLake**: `ducklake_current_snapshot()` gives the id of the latest snapshot, which counts the
+  commits to hidden tables too. A path inside the file of a hidden attached database is refused (`in the file of an
+  attached database`), where a path that doesn't exist is just not found: it tells that the file is attached, which a
+  principal who can name the file's path mostly knows.
 - **Metadata that can't be read**: a transaction that changed the schema of a DuckLake catalog can't read its metadata
   until it commits (see the limitations below), so in a catalog that is not listed whole, the tables and views that
   `visible` selects by tag or by name are hidden until then, except in fully visible schemas.
@@ -647,6 +680,9 @@ VALUES (5, 'Eve Moreau', 'eve@mail.fr', NULL, 'FR', 'free');
 -- Permission Error: access_policies: INSERT on table lake.main.customers is
 -- refused: the table is protected by "pii", "own_country"
 ```
+
+With `visible`, where the policies are not readable, the refusal doesn't name them
+(`is refused: policies protect the table`).
 
 Refused on it: `INSERT` (also `BY NAME` and `ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`,
 every `ALTER TABLE` (renames included), `COMMENT ON` (also of its indexes), `CREATE INDEX`, `DROP` (also `IF EXISTS`,
@@ -956,7 +992,7 @@ columns by writing to its metadata tables.
 | `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
 | `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path`, `RESET` |
 | `k_visibility_paths.test` | `visible`: names resolved only once bound (computed strings, macro parameters, types in strings), objects of the host that use hidden ones, listings however reached, plans, profiles and JSON errors |
-| `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, the catalog-or-schema ambiguity (pinned) |
+| `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, a catalog and a schema of the same name, replacement names that can't be guessed, `make_type` |
 | `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
 | `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
 | `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |

@@ -352,3 +352,20 @@ DROP SCHEMA memory.k22_open
 
 statement ok con_k22
 DROP SCHEMA memory.k22_empty
+
+# K26: the refusal of a write to a table that policies protect doesn't name the policies, which the session can't read
+statement error con_v
+INSERT INTO memory.main.customers VALUES (9, 'z@x.io')
+----
+<REGEX>:Permission Error: access_policies: INSERT on table memory\.main\.customers is refused: policies protect the table\n?
+
+statement error con_v
+UPDATE memory.main.customers SET email = 'z'
+----
+<REGEX>:Permission Error: access_policies: UPDATE on table memory\.main\.customers is refused: policies protect the table\n?
+
+statement error con_v
+DELETE FROM memory.main.customers
+----
+<REGEX>:Permission Error: access_policies: DELETE on table memory\.main\.customers is refused: policies protect the table\n?
+

@@ -58,6 +58,18 @@ VisibleRule OwnSetting() {
 	return rule;
 }
 
+VisibleRule TypeArgument() {
+	VisibleRule rule;
+	rule.kind = VisibleRuleKind::TYPE_ARGUMENT;
+	return rule;
+}
+
+VisibleRule SequenceArgument() {
+	VisibleRule rule;
+	rule.kind = VisibleRuleKind::SEQUENCE_ARGUMENT;
+	return rule;
+}
+
 VisibleRule NameArgument() {
 	VisibleRule rule;
 	rule.kind = VisibleRuleKind::NAME_ARGUMENT;
@@ -310,6 +322,13 @@ const case_insensitive_map_t<FunctionRule> &ScalarRules() {
 	    {"json_serialize_plan", Refused("it returns the optimized plan inside the boundary of protected tables, which "
 	                                    "depends on the statistics of the rows the policies hide")},
 	    {"current_setting", Allowed(OwnSetting())},
+	    // it binds the type it is given by name with a binder of its own, which finds hidden types
+	    {"make_type", Allowed(TypeArgument())},
+	    // they resolve the name of the sequence from a string, where DuckDB finds a name ambiguous with a hidden
+	    // catalog or schema
+	    {"nextval", Allowed(SequenceArgument())},
+	    {"currval", Allowed(SequenceArgument())},
+	    {"setval", Allowed(SequenceArgument())},
 	};
 	return rules;
 }
@@ -338,6 +357,10 @@ const char *VisibleKindName(VisibleRuleKind kind) {
 		return "name argument";
 	case VisibleRuleKind::CATALOG_ARGUMENT:
 		return "catalog argument";
+	case VisibleRuleKind::TYPE_ARGUMENT:
+		return "type argument";
+	case VisibleRuleKind::SEQUENCE_ARGUMENT:
+		return "sequence argument";
 	case VisibleRuleKind::REFUSED:
 		return "refused";
 	}
@@ -385,7 +408,17 @@ void FunctionRules::CheckScalar(EnforcementContext &enforcement, BindScalarFunct
 	auto name = input.GetBoundFunction().GetName().GetIdentifierName();
 	Check(enforcement, FunctionKind::SCALAR, name, {}, {});
 	if (enforcement.visibility.Restricts()) {
-		VisibilityRules::CheckScalar(RuleFor(FunctionKind::SCALAR, name).visible, input);
+		VisibilityRules::CheckScalar(enforcement.visibility, RuleFor(FunctionKind::SCALAR, name).visible, input);
+	}
+}
+
+void FunctionRules::ResolveArguments(EnforcementContext &enforcement, const string &name, vector<Value> &inputs) {
+	if (!enforcement.visibility.Restricts()) {
+		return;
+	}
+	auto &rule = RuleFor(FunctionKind::TABLE, name);
+	if (rule.access != FunctionAccess::REFUSED) {
+		VisibilityRules::ResolveArguments(enforcement.visibility, rule.visible, inputs);
 	}
 }
 

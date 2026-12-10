@@ -73,6 +73,10 @@ enum class VisibleRuleKind : uint8_t {
 	NAME_ARGUMENT,
 	//! Its first argument is the name of a catalog
 	CATALOG_ARGUMENT,
+	//! Its first argument is the name of a type, which the function looks up outside the binder of the statement
+	TYPE_ARGUMENT,
+	//! Its first argument is the name of a sequence, which the function resolves from a string
+	SEQUENCE_ARGUMENT,
 	//! Refused when `visible` is set
 	REFUSED
 };
@@ -115,6 +119,9 @@ public:
 	//! After the scan of a table function in `slot` binds: Check, then (with `visible`) a catalog listing keeps the
 	//! rows of visible objects only
 	static void CheckScan(EnforcementContext &enforcement, Binder &binder, unique_ptr<LogicalOperator> &slot);
+	//! Before a table function binds, with `visible`: a table name it is given that DuckDB finds ambiguous with a
+	//! hidden catalog or schema is rewritten into the name the session resolves it to
+	static void ResolveArguments(EnforcementContext &enforcement, const string &name, vector<Value> &inputs);
 	//! The names of the scalar functions that have a rule, whose binds are checked
 	static vector<string> ScalarFunctionsWithRules();
 	//! Registers access_policies_function_rules()

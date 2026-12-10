@@ -188,8 +188,19 @@ optional<HiddenName> FindSchema(Visibility &visibility, const QualifiedName &wri
 		}
 		return HiddenName {HiddenPart::CATALOG, 0, true};
 	}
-	CatalogEntryRetriever retriever(context);
-	auto name = Binder::ResolveCatalog(retriever, written);
+	QualifiedName name;
+	if (written.Path().size() == 2) {
+		// the name of a schema with one qualifier: a catalog if there is one, the parent schema if not. Not what
+		// Binder::ResolveCatalog makes of the name of an entry, whose qualifier may be ambiguous
+		auto path = written.Path();
+		if (!Catalog::GetCatalogEntry(context, path[0])) {
+			path.insert(path.begin(), Identifier());
+		}
+		name = QualifiedName::FromPath(std::move(path));
+	} else {
+		CatalogEntryRetriever retriever(context);
+		name = Binder::ResolveCatalog(retriever, written);
+	}
 	bool names_catalog = name.Path().size() == written.Path().size();
 	auto &catalog = name.Path().front();
 	if (!Catalog::GetCatalogEntry(context, catalog)) {
@@ -259,8 +270,9 @@ optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &writ
 	if (!name.Catalog().empty() && visibility.CatalogHidden(name.Catalog())) {
 		return parts.Hidden(HiddenPart::CATALOG);
 	}
-	if (written.Path().size() >= 2) {
-		// a qualification that is no catalog was taken for one (s.t): it may name a hidden schema
+	if (written.Path().size() >= 2 && !written.Path()[written.Path().size() - 2].empty()) {
+		// a qualification that is no catalog was taken for one (s.t): it may name a hidden schema. Not one that names
+		// its catalog alone ([catalog, <no schema>, entry])
 		return FindSchema(visibility, written.Parent());
 	}
 	return optional<HiddenName>();

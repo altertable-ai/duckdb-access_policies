@@ -44,6 +44,10 @@ Other code follows how DuckDB resolves names. It is marked `Mirrors DuckDB` wher
 | `NameScope` (`statement_names.cpp`) | the binds of view, table and ALTER definitions, with search paths of their own |
 | `NameWalker::IndexTable` (`statement_names.cpp`) | `Binder::Bind(CreateStatement)` (`bind_create.cpp`) |
 | `WrittenParts` (`hidden_lookups.cpp`) | `Binder::BindSchemaOrCatalog`, `Binder::BindTableName` |
+| `CatalogsOfQualifier`, `DisambiguateQualifier` (`hidden_names.cpp`) | `Binder::BindSchemaOrCatalog` (`bind_create.cpp`): which names it finds ambiguous, and what it makes of a qualifier that is a catalog only (`[catalog, <no schema>, name]`) |
+| `HiddenLookups::FindSchema` (`hidden_lookups.cpp`) | `Binder::ResolveCatalog`: the first of several qualifiers is a catalog when one is attached under that name |
+| `TypeStrings::FailOnHiddenTypes`, on a rewritten name (`type_strings.cpp`) | `ParseLogicalTypeInternal` (`type_manager.cpp`) |
+| `TYPE_ARGUMENT`, `SEQUENCE_ARGUMENT` (`visibility_rules.cpp`) | `make_type` (`type_functions.cpp`), `nextval`, `currval`, `setval` (`nextval.cpp`): the name is their first argument, a constant string |
 | `FUNCTION_TYPES` (`hidden_lookups.cpp`) | the function lookups of `Catalog::GetEntry` |
 | `MissingName` (`hidden_names.cpp`) | `KeywordHelper::WriteOptionallyQuoted` |
 | `DeferMissingSchema`, `CheckCreateSchema` (`visibility_guard.cpp`) | `DuckCatalog::DropSchema`, `DuckCatalog::CreateSchema` (`duck_catalog.cpp`) |

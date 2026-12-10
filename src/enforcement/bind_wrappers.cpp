@@ -74,8 +74,9 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	}
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (enforcement) {
-		FunctionRules::Check(*enforcement, FunctionKind::TABLE, input.table_function.GetName().GetIdentifierName(),
-		                     input.inputs, input.named_parameters);
+		auto name = input.table_function.GetName().GetIdentifierName();
+		FunctionRules::ResolveArguments(*enforcement, name, input.inputs);
+		FunctionRules::Check(*enforcement, FunctionKind::TABLE, name, input.inputs, input.named_parameters);
 	}
 }
 

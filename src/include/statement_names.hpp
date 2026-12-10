@@ -42,6 +42,9 @@ struct StatementName {
 	bool missing_ok = false;
 	//! For a table reference that reads a table at another snapshot (FROM t AT (...)): its AT clause
 	optional_ptr<AtClause> at_clause;
+	//! Whether the name is the qualification of an entry (the "x" of CREATE TABLE x.t), which DuckDB resolves as it
+	//! resolves the qualifier of a name
+	bool qualification = false;
 };
 
 //! Called on each name; returns whether it changed the name

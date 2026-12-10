@@ -13,12 +13,14 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "function_rules.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "hidden_lookups.hpp"
 #include "hidden_names.hpp"
 #include "own_setting.hpp"
 #include "policy_errors.hpp"
 #include "type_oids.hpp"
 #include "upstream_compat.hpp"
+#include "type_strings.hpp"
 #include "visibility.hpp"
 
 namespace duckdb {
@@ -396,6 +398,8 @@ void CheckArguments(Visibility &visibility, const VisibleRule &rule, const strin
 	case VisibleRuleKind::UNAFFECTED:
 	case VisibleRuleKind::LISTING:
 	case VisibleRuleKind::OWN_SETTING:
+	case VisibleRuleKind::TYPE_ARGUMENT:
+	case VisibleRuleKind::SEQUENCE_ARGUMENT:
 		return;
 	case VisibleRuleKind::REFUSED:
 		PolicyError::Refuse(what, rule.refusal);
@@ -412,9 +416,67 @@ void CheckArguments(Visibility &visibility, const VisibleRule &rule, const strin
 	}
 }
 
-void CheckScalar(const VisibleRule &rule, BindScalarFunctionInput &input) {
-	if (rule.kind == VisibleRuleKind::OWN_SETTING) {
+void ResolveArguments(Visibility &visibility, const VisibleRule &rule, vector<Value> &inputs) {
+	if (rule.kind != VisibleRuleKind::NAME_ARGUMENT || inputs.empty() || inputs[0].IsNull()) {
+		return;
+	}
+	auto resolved = HiddenRenames::ResolveAmbiguous(visibility, inputs[0].ToString(), CatalogType::TABLE_ENTRY);
+	if (resolved) {
+		inputs[0] = Value(*resolved);
+	}
+}
+
+namespace {
+
+//! The first argument of a scalar function, when it is the constant string that the function reads a name from
+optional<string> NameArgumentOf(BindScalarFunctionInput &input) {
+	auto name = input.GetArguments().empty() ? optional<Value>() : input.TryGetConstant(0);
+	if (!name || name->IsNull() || name->type() != LogicalType::VARCHAR) {
+		// the function raises its own error
+		return optional<string>();
+	}
+	return name->GetValue<string>();
+}
+
+//! The name of an entry of `type` in the first argument, with the one the session resolves it to written in its
+//! place when DuckDB finds it ambiguous with a hidden catalog or schema
+optional<string> ResolvedNameArgument(Visibility &visibility, BindScalarFunctionInput &input, CatalogType type) {
+	auto name = NameArgumentOf(input);
+	if (!name) {
+		return name;
+	}
+	auto resolved = HiddenRenames::ResolveAmbiguous(visibility, *name, type);
+	if (!resolved) {
+		return name;
+	}
+	auto &argument = input.GetArguments()[0];
+	auto alias = argument->GetAlias();
+	argument = make_uniq<BoundConstantExpression>(Value(*resolved));
+	argument->SetAlias(alias);
+	return resolved;
+}
+
+} // namespace
+
+void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunctionInput &input) {
+	switch (rule.kind) {
+	case VisibleRuleKind::OWN_SETTING:
 		OwnSetting::CheckCurrentSetting(input);
+		return;
+	case VisibleRuleKind::TYPE_ARGUMENT: {
+		// as make_type() binds: the name of the type is its first argument, a constant string
+		auto name = ResolvedNameArgument(visibility, input, CatalogType::TYPE_ENTRY);
+		if (name) {
+			TypeStrings::FailOnHiddenTypeName(visibility, *name);
+		}
+		return;
+	}
+	case VisibleRuleKind::SEQUENCE_ARGUMENT:
+		// a hidden sequence fails on the lookups of the binder
+		ResolvedNameArgument(visibility, input, CatalogType::SEQUENCE_ENTRY);
+		return;
+	default:
+		return;
 	}
 }
 

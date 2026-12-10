@@ -322,17 +322,351 @@ CREATE SCHEMA IF NOT EXISTS memory.hid
 ----
 <REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
 
-# K23: a known limitation, pinned. A name "x.t" may name a schema x of the default catalog or a catalog x, and DuckDB
-# resolves which (Binder::BindSchemaOrCatalog) with a lookup of attached databases that extensions can't intercept: when
-# a visible schema and a hidden catalog have the same name, the name is ambiguous, and the error tells that the hidden
-# catalog exists. Mitigation: don't give hidden catalogs the names of visible schemas (see the README)
+# K23: a name "x.t" may name a schema x or a catalog x, and DuckDB fails on it as ambiguous when both exist
+# (Binder::BindSchemaOrCatalog), with a lookup of attached databases that extensions can't intercept. When only one of
+# the two is visible the name resolves to it, and when neither is it fails as for a missing schema: the error never
+# tells that the hidden one exists
+
+# a hidden catalog with the name of a visible schema, and one with the name of a hidden schema
 statement ok
 ATTACH ':memory:' AS vis
 
-statement error con_v
+statement ok
+CREATE TABLE vis.main.other(i INTEGER)
+
+statement ok
+ATTACH ':memory:' AS hid
+
+query I con_v
 SELECT * FROM vis.ok
+----
+1
+
+statement error con_v
+SELECT * FROM vis.other
+----
+<REGEX>:Catalog Error: Table with name other does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM vis.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM nosuchschema.inside
+----
+<REGEX>:Catalog Error: Table with name "nosuchschema\.inside" does not exist because schema "nosuchschema" does not exist\.\n?(\nLINE 1: .*)?
+
+# types, in SQL and in strings, sequences and the tables that functions take as strings
+query T con_v
+SELECT 'red'::vis.color
+----
+red
+
+statement error con_v
+SELECT 'ok'::hid.mood
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n?(\nLINE 1: .*)?
+
+statement ok
+COPY (SELECT 'red' AS c) TO '{TEST_DIR}/k23_color.csv'
+
+query T con_v
+SELECT c FROM read_csv('{TEST_DIR}/k23_color.csv', columns = {'c': 'vis.color'})
+----
+red
+
+statement error con_v
+SELECT c FROM read_csv('{TEST_DIR}/k23_color.csv', columns = {'c': 'hid.mood'})
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n?(\nLINE 1: .*)?
+
+query T con_v
+SELECT make_type('vis.color')::VARCHAR
+----
+ENUM('red')
+
+statement error con_v
+SELECT make_type('hid.mood')
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n?(\nLINE 1: .*)?
+
+query II con_v
+SELECT nextval('vis.ok_seq') > 0, currval('vis.ok_seq') > 0
+----
+true	true
+
+statement error con_v
+SELECT nextval('hid.nosuch_seq')
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT nextval('nosuchschema.nosuch_seq')
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?(\nLINE 1: .*)?
+
+query T con_v
+SELECT name FROM pragma_table_info('vis.ok')
+----
+a
+
+statement error con_v
+SELECT * FROM pragma_table_info('vis.other')
+----
+<REGEX>:Catalog Error: Table with name other does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM pragma_table_info('hid.inside')
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?(\nLINE 1: .*)?
+
+query I con_v
+SELECT * FROM query_table('vis.ok')
+----
+1
+
+query I con_v
+SELECT * FROM query('SELECT a FROM vis.ok')
+----
+1
+
+statement error con_v
+SELECT * FROM query_table('hid.inside')
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?(\nLINE 1: .*)?
+
+# statements that name their target, prepared statements and the bodies of macros
+statement ok con_v
+CREATE TABLE vis.made(i INTEGER)
+
+statement ok con_v
+INSERT INTO vis.made VALUES (1)
+
+statement ok con_v
+ALTER TABLE vis.made ADD COLUMN j INTEGER
+
+query T con_v
+SELECT name FROM (SHOW TABLES FROM vis) ORDER BY name
+----
+made
+ok
+
+statement ok con_v
+CREATE MACRO vis.made_macro() AS TABLE SELECT a FROM vis.ok
+
+query I con_v
+SELECT * FROM vis.made_macro()
+----
+1
+
+statement ok con_v
+DROP MACRO TABLE vis.made_macro
+
+statement ok con_v
+DROP TABLE vis.made
+
+statement ok con_v
+PREPARE ambiguous AS SELECT a FROM vis.ok
+
+query I con_v
+EXECUTE ambiguous
+----
+1
+
+statement ok con_v
+DEALLOCATE ambiguous
+
+statement error con_v
+CREATE TABLE hid.made(i INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+DROP TABLE hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+SHOW TABLES FROM hid
+----
+<REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "memory\.hid" found\.\n?(\nLINE 1: .*)?
+
+# the rewritten name is nowhere to be seen
+statement error con_v
+EXPLAIN SELECT * FROM hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?(\nLINE 1: .*)?
+
+# to the host the name is ambiguous, as it is in stock DuckDB
+statement error
+SELECT * FROM vis.ok
+----
+<REGEX>:Binder Error: Ambiguous reference to catalog or schema "vis" - use a fully qualified path like 'memory\.vis'.*
+
+# a known limitation, pinned: DuckDB removes the catalog of a view from the names of its definition, so the name stays
+# ambiguous in the definition of a view (see the README)
+statement error con_v
+CREATE VIEW vis.made_view AS SELECT * FROM vis.ok
 ----
 <REGEX>:Binder Error: Ambiguous reference to catalog or schema "vis" - use a fully qualified path like 'memory\.vis'.*
 
 statement ok
 DETACH vis
+
+statement ok
+DETACH hid
+
+# a visible catalog with a hidden schema of its name: the name is the catalog's, also in a name of three parts
+statement ok
+CREATE SCHEMA memory.memory
+
+statement ok
+CREATE TABLE memory.memory.inside(i INTEGER)
+
+query I con_v
+SELECT count(*) FROM memory.customers
+----
+1
+
+statement error con_v
+SELECT * FROM memory.inside
+----
+<REGEX>:Catalog Error: Table with name inside does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM memory.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?(\nLINE 1: .*)?
+
+query I con_v
+SELECT * FROM memory.vis.ok
+----
+1
+
+query T con_v
+SELECT 'red'::memory.vis.color
+----
+red
+
+statement error con_v
+SELECT 1::memory.nosuchschema.mood
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT make_type('memory.nosuchschema.mood')
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n?(\nLINE 1: .*)?
+
+query IT con_v
+SELECT * FROM query_table('memory.customers')
+----
+1	a@x.io
+
+statement ok con_v
+CREATE TABLE memory.vis.made(i INTEGER)
+
+statement ok con_v
+CREATE VIEW memory.vis.made_view AS SELECT i FROM memory.vis.made
+
+statement ok con_v
+DROP VIEW memory.vis.made_view
+
+statement ok con_v
+DROP TABLE memory.vis.made
+
+statement ok
+DROP SCHEMA memory CASCADE
+
+# K24: the names that replace hidden ones can't be guessed, so a statement can neither write one, to read what it is
+# written back as in an error, nor create a temporary object of that name, to see a hidden name resolve to it
+statement error con_v
+SELECT * FROM (SELECT access_policies_missing_0_zz FROM memory.vis.ok) AS a, hiddendb.main.t
+----
+<REGEX>:Binder Error: Referenced column "access_policies_missing_0_zz" not found in FROM clause!.*
+
+statement error con_v
+SELECT * FROM (SELECT access_policies_missing_0_zz FROM memory.vis.ok) AS a, memory.main.secret
+----
+<REGEX>:Binder Error: Referenced column "access_policies_missing_0_zz" not found in FROM clause!.*
+
+statement ok con_v
+CREATE TEMP MACRO access_policies_missing_0_(x) AS x
+
+statement ok con_v
+CREATE TEMP TABLE access_policies_missing_0_(i INTEGER)
+
+statement error con_v
+SELECT memory.main.secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT main.secret_table()
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_table does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?(\nLINE 1: .*)?
+
+statement ok con_v
+DROP MACRO access_policies_missing_0_
+
+statement ok con_v
+DROP TABLE access_policies_missing_0_
+
+# K25: make_type() looks the type up by the name in its string, with lookups of its own: a hidden type fails as a
+# missing one
+statement error con_v
+SELECT make_type('memory.main.secret_type')
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT make_type('secret_type')
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT make_type('nosuch_type')
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT make_type('memory.hid.mood')
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT make_type('hiddendb.main.x')
+----
+<REGEX>:Catalog Error: Type with name "hiddendb\.main\.x" does not exist because schema "hiddendb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT make_type('nosuchdb.main.x')
+----
+<REGEX>:Catalog Error: Type with name "nosuchdb\.main\.x" does not exist because schema "nosuchdb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+query TTT con_v
+SELECT make_type('memory.vis.color')::VARCHAR, make_type('INTEGER')::VARCHAR, make_type('DECIMAL', 10, 2)::VARCHAR
+----
+ENUM('red')	INTEGER	DECIMAL(10,2)
+
+query T
+SELECT make_type('memory.main.secret_type')::VARCHAR
+----
+ENUM('a')
+
+query TT con_v
+SELECT function_name, visible_rule FROM access_policies_function_rules() WHERE function_name IN ('make_type', 'nextval') ORDER BY ALL
+----
+make_type	type argument
+nextval	sequence argument
