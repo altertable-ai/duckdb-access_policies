@@ -17,11 +17,14 @@
 namespace duckdb {
 
 class PathGuard;
+class Visibility;
 
 class SettingRules {
 public:
-	//! Refuses a SET (`value` given) or RESET (`value` NULL) of a setting that may not be changed
-	static void Check(PathGuard &paths, const string &name, SetScope scope, optional_ptr<const Value> value);
+	//! Refuses a SET (`value` given) or RESET (`value` NULL) of a setting that may not be changed. With `visible`
+	//! (`visibility` given), SET schema and SET search_path fail for a hidden catalog or schema as for a missing one
+	static void Check(ClientContext &context, PathGuard &paths, optional_ptr<Visibility> visibility, const string &name,
+	                  SetScope scope, optional_ptr<const Value> value);
 	//! The settings that may be changed, as a table function: access_policies_setting_rules()
 	static void Register(ExtensionLoader &loader);
 };

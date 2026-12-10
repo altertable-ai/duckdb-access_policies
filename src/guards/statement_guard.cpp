@@ -513,12 +513,14 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 		break;
 	case LogicalOperatorType::LOGICAL_SET: {
 		auto &set = op.Cast<LogicalSet>();
-		SettingRules::Check(enforcement.paths, set.name.GetIdentifierName(), set.scope, set.value);
+		SettingRules::Check(enforcement.context, enforcement.paths, enforcement.visibility.get(),
+		                    set.name.GetIdentifierName(), set.scope, set.value);
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_RESET: {
 		auto &reset = op.Cast<LogicalReset>();
-		SettingRules::Check(enforcement.paths, reset.name.GetIdentifierName(), reset.scope, nullptr);
+		SettingRules::Check(enforcement.context, enforcement.paths, enforcement.visibility.get(),
+		                    reset.name.GetIdentifierName(), reset.scope, nullptr);
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_PRAGMA: {

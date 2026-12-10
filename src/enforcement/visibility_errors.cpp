@@ -29,6 +29,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
 namespace duckdb {
@@ -41,6 +42,7 @@ namespace {
 class ReferenceCollector {
 public:
 	vector<NameReference> references;
+	vector<reference<ShowRef>> shows;
 
 	void Statement(SQLStatement &statement) {
 		switch (statement.type) {
@@ -218,6 +220,9 @@ private:
 			}
 			break;
 		}
+		case TableReferenceType::SHOW_REF:
+			shows.push_back(ref.Cast<ShowRef>());
+			break;
 		default:
 			break;
 		}
@@ -277,6 +282,12 @@ optional_idx Position(const unordered_map<string, string> &extra_info) {
 }
 
 } // namespace
+
+vector<reference<ShowRef>> Shows(SQLStatement &statement) {
+	ReferenceCollector collector;
+	collector.Statement(statement);
+	return std::move(collector.shows);
+}
 
 vector<NameReference> References(SQLStatement &statement, const vector<unique_ptr<TableRef>> &replacements) {
 	ReferenceCollector collector;

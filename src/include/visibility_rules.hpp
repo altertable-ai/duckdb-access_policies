@@ -59,6 +59,8 @@ struct VisibilityRule {
 	const char *reason = nullptr;
 	//! CATALOG_ARGUMENT: throws the error of the function for a catalog that is not attached
 	void (*missing_catalog)(const string &name) = nullptr;
+	//! LISTING: a column with the name of a setting: the row of the policies' own setting is dropped
+	const char *setting = nullptr;
 };
 
 class VisibilityRules {
@@ -74,6 +76,11 @@ public:
 	//! After the scan of a listing binds: puts it in a secure view that keeps the rows of visible objects. Returns
 	//! whether the scan was a listing
 	static bool ProtectListing(Binder &binder, Visibility &visibility, unique_ptr<LogicalOperator> &slot);
+	//! The scalar functions whose bind is checked with `visible`: current_setting
+	static const vector<string> &CheckedScalarFunctions();
+	//! Before a checked scalar function binds: current_setting() of the policies' own setting fails as for an unknown
+	//! setting
+	static void CheckScalar(BindScalarFunctionInput &input);
 };
 
 } // namespace duckdb

@@ -122,6 +122,9 @@ SELECT count(*) FROM ducklake_snapshots('lake')
 <REGEX>:Permission Error: access_policies: .*ducklake_snapshots.*
 
 statement ok con_lake
+USE lake
+
+statement ok con_lake
 SET access_policies = '{"visible": [{"catalogs": ["lake"]}]}'
 
 query I con_lake

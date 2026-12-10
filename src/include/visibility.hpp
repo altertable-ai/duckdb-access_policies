@@ -120,6 +120,15 @@ void CheckDefinition(ClientContext &context, Visibility &visibility, SchemaCatal
 //! visible, the statement is bound without its constraints and defaults (which DuckDB binds after foreign keys): if it
 //! binds, it then fails as if the table were missing (Visibility::ThrowDefinitionError)
 void CheckForeignKeys(ClientContext &context, Visibility &visibility, CreateTableInfo &table);
+//! SET schema (and USE), SET search_path: a hidden catalog or schema fails as a missing one. `schema` tells SET schema
+//! from SET search_path
+void CheckSearchPath(ClientContext &context, Visibility &visibility, const string &value, bool schema);
+//! `visible` is set only where the connection's current schema and search path are visible: the session would
+//! otherwise resolve names in a schema it can't see
+void CheckSessionPath(ClientContext &context, Visibility &visibility);
+//! SHOW of the policies' own setting shows what SHOW of an unknown setting does: DuckDB then describes a table of that
+//! name, or (with show_behavior = 'setting') raises its error
+void HideOwnSetting(ClientContext &context, SQLStatement &statement);
 
 } // namespace VisibilityLookups
 

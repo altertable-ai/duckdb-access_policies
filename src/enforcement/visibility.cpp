@@ -5,9 +5,12 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
+#include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/common/enums/show_behavior.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/main/settings.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/constraints/foreign_key_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
@@ -21,6 +24,7 @@
 #include "duckdb/parser/statement/select_statement.hpp"
 #include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
+#include "policy_errors.hpp"
 #include "session_state.hpp"
 #include "visibility_errors.hpp"
 
@@ -418,6 +422,67 @@ void CheckForeignKeys(ClientContext &context, Visibility &visibility, CreateTabl
 			}
 		}
 		return;
+	}
+}
+
+void CheckSearchPath(ClientContext &context, Visibility &visibility, const string &value, bool schema) {
+	auto set_type = schema ? CatalogSetPathType::SET_SCHEMA : CatalogSetPathType::SET_SCHEMAS;
+	vector<CatalogSearchEntry> written;
+	CatalogSearchPath resolved(context);
+	try {
+		written = schema ? vector<CatalogSearchEntry> {CatalogSearchEntry::Parse(value)}
+		                 : CatalogSearchEntry::ParseList(value);
+		resolved.Set(written, set_type);
+	} catch (const std::exception &ex) {
+		if (MustRethrow(ex)) {
+			throw;
+		}
+		// DuckDB raises its own error when the setting is set
+		return;
+	}
+	auto &paths = resolved.GetSetPaths();
+	for (idx_t i = 0; i < paths.size() && i < written.size(); i++) {
+		auto &entry = paths[i];
+		auto found =
+		    Catalog::GetSchema(context, entry.GetCatalog(), entry.GetSchemaPath(), OnEntryNotFound::RETURN_NULL);
+		if (found && !visibility.IsVisible(*found)) {
+			throw CatalogException("%s: No catalog + schema named \"%s\" found.",
+			                       schema ? "SET schema" : "SET search_path", written[i].ToString());
+		}
+	}
+}
+
+void CheckSessionPath(ClientContext &context, Visibility &visibility) {
+	auto &search_path = *ClientData::Get(context).catalog_search_path;
+	auto check = [&](CatalogSearchEntry entry, const string &what) {
+		if (entry.GetCatalog().empty()) {
+			entry.SetCatalog(DatabaseManager::GetDefaultDatabase(context));
+		}
+		auto found =
+		    Catalog::GetSchema(context, entry.GetCatalog(), entry.GetSchemaPath(), OnEntryNotFound::RETURN_NULL);
+		if (found && !visibility.IsVisible(*found)) {
+			PolicyError::InvalidSetting(StringUtil::Format(
+			    "%s %s is not visible: list it, or USE a visible schema first", what, entry.ToString()));
+		}
+	};
+	check(search_path.GetDefault(), "the current schema");
+	for (auto &entry : search_path.GetSetPaths()) {
+		check(entry, "the search path entry");
+	}
+}
+
+void HideOwnSetting(ClientContext &context, SQLStatement &statement) {
+	for (auto &show_ref : VisibilityErrors::Shows(statement)) {
+		auto &show = show_ref.get();
+		if (show.show_type != ShowType::SHOW || show.query || show.qualified_name.Path().size() != 1 ||
+		    !StringUtil::CIEquals(show.GetTableName().GetIdentifierName(), ACCESS_POLICIES_SETTING)) {
+			continue;
+		}
+		if (Settings::Get<ShowBehaviorSetting>(context) == ShowBehaviorType::SETTING) {
+			throw CatalogException("Setting with name \"%s\" does not exist", show.qualified_name.ToString());
+		}
+		// describes a table of that name, without falling back to the setting
+		show.show_type = ShowType::DESCRIBE;
 	}
 }
 

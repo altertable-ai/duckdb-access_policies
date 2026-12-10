@@ -22,7 +22,8 @@ namespace duckdb {
 // calls the callback of its slot. The wrapper only depends on its own address, so functions that other extensions
 // copy from the catalog after it was wrapped still reach their original callback.
 static constexpr idx_t TABLE_SLOT_COUNT = 1024;
-//! Only the few refused scalar functions are wrapped (see FunctionRules::RefusedScalarFunctions)
+//! Only the few refused scalar functions, and those `visible` checks, are wrapped (see
+//! FunctionRules::RefusedScalarFunctions and VisibilityRules::CheckedScalarFunctions)
 static constexpr idx_t SCALAR_SLOT_COUNT = 16;
 
 namespace {
@@ -181,8 +182,12 @@ template <idx_t SLOT>
 static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input) {
 	auto enforcement = AccessPoliciesState::Enforcement(input.GetClientContext());
 	if (enforcement) {
-		FunctionRules::Check(FunctionKind::SCALAR, enforcement->paths,
-		                     input.GetBoundFunction().GetName().GetIdentifierName(), {}, {});
+		auto name = input.GetBoundFunction().GetName().GetIdentifierName();
+		FunctionRules::Check(FunctionKind::SCALAR, enforcement->paths, name, {}, {});
+		auto &checked = VisibilityRules::CheckedScalarFunctions();
+		if (enforcement->visibility && std::find(checked.begin(), checked.end(), name) != checked.end()) {
+			VisibilityRules::CheckScalar(input);
+		}
 	}
 	auto original = GetGuards().scalar_binds.originals[SLOT];
 	return original ? original(input) : nullptr;
@@ -225,7 +230,10 @@ static void WrapTableFunctions(Guards &guards, SchemaCatalogEntry &schema) {
 }
 
 static void WrapScalarFunctions(Guards &guards, DatabaseInstance &db, SchemaCatalogEntry &schema) {
-	for (auto &name : FunctionRules::RefusedScalarFunctions()) {
+	auto names = FunctionRules::RefusedScalarFunctions();
+	auto &checked = VisibilityRules::CheckedScalarFunctions();
+	names.insert(names.end(), checked.begin(), checked.end());
+	for (auto &name : names) {
 		auto entry = schema.GetEntry(CatalogTransaction::GetSystemTransaction(db), CatalogType::SCALAR_FUNCTION_ENTRY,
 		                             Identifier(name));
 		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {

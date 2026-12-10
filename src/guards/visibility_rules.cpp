@@ -97,6 +97,10 @@ const case_insensitive_map_t<VisibilityRule> &Rules() {
 		auto dependencies = Listing({});
 		dependencies.entry_oids = {"objid", "refobjid"};
 		result["duckdb_dependencies"] = dependencies;
+		// the settings: the policies are not readable
+		auto settings = Listing({});
+		settings.setting = "name";
+		result["duckdb_settings"] = settings;
 		// functions that look a table up by the name they are given
 		result["pragma_table_info"] = NameArgument(0);
 		result["pragma_show"] = NameArgument(0);
@@ -134,8 +138,7 @@ const case_insensitive_map_t<VisibilityRule> &Rules() {
 		      "duckdb_extension_repositories", "duckdb_extensions", "duckdb_external_resource_types",
 		      "duckdb_external_resources", "duckdb_grammar_extensions", "duckdb_keywords", "duckdb_memory",
 		      "duckdb_optimizers", "duckdb_prepared_statements", "duckdb_secret_type_parameters", "duckdb_secret_types",
-		      "duckdb_settings", "duckdb_variables", "pragma_collations", "pragma_platform", "pragma_user_agent",
-		      "pragma_version",
+		      "duckdb_variables", "pragma_collations", "pragma_platform", "pragma_user_agent", "pragma_version",
 		      // pragmas
 		      "collations", "database_list", "database_size", "disable_object_cache", "enable_object_cache",
 		      "disable_optimizer", "enable_optimizer", "disable_print_progress_bar", "enable_print_progress_bar",
@@ -169,6 +172,7 @@ struct ListingFilter {
 	vector<idx_t> entry_oids;
 	optional_idx internal;
 	vector<array<optional_idx, 3>> name_columns;
+	optional_idx setting;
 };
 
 struct ListingFilterData : public FunctionData {
@@ -216,9 +220,18 @@ void VisibleRows(DataChunk &args, ExpressionState &state, Vector &result) {
 		}
 	}
 
+	optional<NameIterator> settings;
+	if (filter.setting.IsValid()) {
+		settings.emplace(args.data[filter.setting.GetIndex()]);
+	}
+
 	auto writer = FlatVector::Writer<bool>(result, count);
 	for (idx_t row = 0; row < count; row++) {
 		bool keep = true;
+		if (settings) {
+			auto setting = (*settings)[row];
+			keep = !setting.IsValid() || !StringUtil::CIEquals(setting.GetValue().GetString(), ACCESS_POLICIES_SETTING);
+		}
 		for (auto &oids : entry_oids) {
 			auto oid = (*oids)[row];
 			keep = keep && oid.IsValid() && filter.visible_entries.count(oid.GetValue());
@@ -412,6 +425,9 @@ bool VisibilityRules::ProtectListing(Binder &binder, Visibility &visibility, uni
 		}
 		filter->name_columns.push_back(columns);
 	}
+	if (rule->setting) {
+		filter->setting = argument(rule->setting);
+	}
 
 	get.ResolveOperatorTypes();
 	auto bindings = get.GetColumnBindings();
@@ -430,6 +446,19 @@ bool VisibilityRules::ProtectListing(Binder &binder, Visibility &visibility, uni
 	scan_filter->ResolveOperatorTypes();
 	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + function, std::move(scan_filter));
 	return true;
+}
+
+const vector<string> &VisibilityRules::CheckedScalarFunctions() {
+	static const vector<string> functions {"current_setting"};
+	return functions;
+}
+
+void VisibilityRules::CheckScalar(BindScalarFunctionInput &input) {
+	// as current_setting() binds: its argument is a constant name
+	auto name = input.GetNonNullConstant(0).GetValue<Identifier>();
+	if (StringUtil::CIEquals(name.GetIdentifierName(), ACCESS_POLICIES_SETTING)) {
+		throw Catalog::UnrecognizedConfigurationError(input.GetClientContext(), name);
+	}
 }
 
 } // namespace duckdb

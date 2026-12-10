@@ -13,6 +13,7 @@
 #include "duckdb.hpp"
 #include "duckdb/common/optional.hpp"
 #include "duckdb/common/query_location.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
 #include "visibility.hpp"
 
 namespace duckdb {
@@ -31,6 +32,8 @@ struct NameReference {
 
 //! The names of catalog entries in a statement, and in the table references given
 vector<NameReference> References(SQLStatement &statement, const vector<unique_ptr<TableRef>> &replacements);
+//! The SHOW and DESCRIBE references of the statement
+vector<reference<ShowRef>> Shows(SQLStatement &statement);
 
 //! The error that DuckDB raises when `written`, a name of an entry of the type named `type_name` ("Table", "Scalar
 //! Function", ...), is missing: the entry itself, or (HiddenPart::SCHEMA) its schema or catalog

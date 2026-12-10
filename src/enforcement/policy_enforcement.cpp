@@ -21,6 +21,7 @@ void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &stat
 		StatementGuard::CheckStatement(*enforcement, statement);
 		if (enforcement->visibility) {
 			VisibilityLookups::Install(input.binder, input.context);
+			VisibilityLookups::HideOwnSetting(input.context, statement);
 			auto &created = statement.type == StatementType::EXPLAIN_STATEMENT
 			                    ? *statement.Cast<ExplainStatement>().stmt
 			                    : statement;

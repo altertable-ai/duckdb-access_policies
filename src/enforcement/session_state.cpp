@@ -61,7 +61,12 @@ void AccessPoliciesState::Latch(ClientContext &context, const Value &value) {
 		// RESET of a setting that has no value: nothing to do
 		return;
 	}
-	policies = AccessPolicies::Parse(context, StringValue::Get(value));
+	auto parsed = AccessPolicies::Parse(context, StringValue::Get(value));
+	if (parsed->visible) {
+		Visibility visibility(context, parsed->visible);
+		VisibilityLookups::CheckSessionPath(context, visibility);
+	}
+	policies = std::move(parsed);
 }
 
 void AccessPoliciesState::StatementBegin(ClientContext &context) {

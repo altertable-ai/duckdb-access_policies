@@ -7,6 +7,7 @@
 #include "path_guard.hpp"
 #include "policy_errors.hpp"
 #include "rules_listing.hpp"
+#include "visibility.hpp"
 
 namespace duckdb {
 
@@ -40,7 +41,8 @@ const case_insensitive_map_t<SettingAccess> &Rules() {
 
 } // namespace
 
-void SettingRules::Check(PathGuard &paths, const string &name, SetScope scope, optional_ptr<const Value> value) {
+void SettingRules::Check(ClientContext &context, PathGuard &paths, optional_ptr<Visibility> visibility,
+                         const string &name, SetScope scope, optional_ptr<const Value> value) {
 	if (scope == SetScope::VARIABLE) {
 		// policies cannot read variables
 		return;
@@ -62,6 +64,10 @@ void SettingRules::Check(PathGuard &paths, const string &name, SetScope scope, o
 	}
 	if (rule->second == SettingAccess::CHECK_PATH && value && !value->IsNull()) {
 		paths.Check(value->ToString(), what);
+	}
+	bool schema = StringUtil::CIEquals(option->name, "schema");
+	if (visibility && value && !value->IsNull() && (schema || StringUtil::CIEquals(option->name, "search_path"))) {
+		VisibilityLookups::CheckSearchPath(context, *visibility, value->ToString(), schema);
 	}
 }
 
