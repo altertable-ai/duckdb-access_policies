@@ -56,14 +56,10 @@ void CheckCatalogArgument(Visibility &visibility, const VisibleRule &rule, const
 		return;
 	}
 	if (!visibility.CatalogVisible(catalog)) {
-		auto error = rule.kind == VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT
-		                 ? UpstreamCompat::CatalogFunctionError::DUCKLAKE
-		                 : UpstreamCompat::CatalogFunctionError::CATALOG;
-		throw UpstreamCompat::MissingCatalog(error, catalog);
+		throw UpstreamCompat::MissingCatalog(rule.catalog_error, catalog);
 	}
-	if (rule.reason && !visibility.CatalogFullyVisible(catalog)) {
-		// the function names the schemas and tables of the catalog
-		PolicyError::Refuse(what, rule.reason);
+	if (rule.whole_catalog_reason && !visibility.CatalogFullyVisible(catalog)) {
+		PolicyError::Refuse(what, rule.whole_catalog_reason);
 	}
 }
 
@@ -402,16 +398,15 @@ void CheckArguments(Visibility &visibility, const VisibleRule &rule, const strin
 	case VisibleRuleKind::OWN_SETTING:
 		return;
 	case VisibleRuleKind::REFUSED:
-		PolicyError::Refuse(what, rule.reason);
+		PolicyError::Refuse(what, rule.refusal);
 	case VisibleRuleKind::NAME_ARGUMENT:
-		if (rule.argument < inputs.size()) {
-			CheckNameArgument(visibility, inputs[rule.argument]);
+		if (!inputs.empty()) {
+			CheckNameArgument(visibility, inputs[0]);
 		}
 		return;
 	case VisibleRuleKind::CATALOG_ARGUMENT:
-	case VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT:
-		if (rule.argument < inputs.size()) {
-			CheckCatalogArgument(visibility, rule, what, inputs[rule.argument]);
+		if (!inputs.empty()) {
+			CheckCatalogArgument(visibility, rule, what, inputs[0]);
 		}
 		return;
 	}

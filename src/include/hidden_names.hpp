@@ -20,15 +20,30 @@
 
 namespace duckdb {
 
+struct LookupError;
 class ShowRef;
 class SQLStatement;
+struct StatementName;
 class TableRef;
 class Visibility;
 
+//! Names that replaced hidden ones, as (missing, hidden)
+using RenamedNames = vector<pair<string, string>>;
+
+//! The steps of making a hidden name fail as a missing one: replace it before DuckDB binds, then write it back into
+//! DuckDB's error
+namespace HiddenRenames {
+//! Replaces the hidden part of the name, if it is written and the name resolves as the session resolves names, by a
+//! name that no entry has, and records the pair
+bool Rename(Visibility &visibility, StatementName &name, RenamedNames &renamed);
+//! The error with the names that replaced hidden ones written back
+ErrorData Restore(const ErrorData &error, const RenamedNames &renamed);
+} // namespace HiddenRenames
+
 //! What HiddenNames::Rename did to one statement
 struct RenamedStatement {
-	//! The hidden names it replaced by missing ones, as (missing, hidden), in the order of the statement
-	vector<pair<string, string>> renamed;
+	//! The hidden names it replaced by missing ones, in the order of the statement
+	RenamedNames renamed;
 	//! Whether a replaced name must make the statement fail: true unless the target of DROP or ALTER ... IF EXISTS was
 	//! replaced, as the statement then does nothing
 	bool must_fail = false;
@@ -61,11 +76,16 @@ public:
 	                                     const HiddenName &hidden, QueryLocation location = QueryLocation());
 
 private:
+	struct HiddenReference;
+
 	optional<ErrorData> RebuildHidden(SQLStatement &statement, const ErrorData &error) const;
+	//! The first name, in the statement and then in its replacements, that the error of the lookup is about, and that
+	//! hides something the statement didn't rename
+	optional<HiddenReference> FindHiddenReference(SQLStatement &statement, const LookupError &lookup) const;
 
 	Visibility &visibility;
-	//! What Rename replaced, as (missing, hidden), in every statement planned
-	vector<pair<string, string>> renamed;
+	//! What Rename replaced in every statement planned
+	RenamedNames renamed;
 	vector<unique_ptr<TableRef>> replacements;
 };
 

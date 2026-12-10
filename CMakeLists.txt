@@ -34,6 +34,7 @@ set(EXTENSION_SOURCES
     src/enforcement/own_setting.cpp
     src/enforcement/statement_names.cpp
     src/enforcement/type_oids.cpp
+    src/enforcement/type_strings.cpp
     src/enforcement/upstream_compat.cpp
     src/enforcement/visibility.cpp
     src/enforcement/visibility_guard.cpp

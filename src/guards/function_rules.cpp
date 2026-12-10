@@ -7,6 +7,7 @@
 #include "path_guard.hpp"
 #include "policy_errors.hpp"
 #include "rules_listing.hpp"
+#include "upstream_compat.hpp"
 #include "visibility_rules.hpp"
 
 namespace duckdb {
@@ -57,33 +58,34 @@ VisibleRule OwnSetting() {
 	return rule;
 }
 
-VisibleRule NameArgument(idx_t argument) {
+VisibleRule NameArgument() {
 	VisibleRule rule;
 	rule.kind = VisibleRuleKind::NAME_ARGUMENT;
-	rule.argument = argument;
 	return rule;
 }
 
-//! The catalog given as the first argument. With `whole_catalog_reason`, refused unless the whole catalog is visible
-VisibleRule CatalogArgument(VisibleRuleKind kind, const char *whole_catalog_reason) {
+//! A catalog looked up as DuckDB (`error` CATALOG) or DuckLake does. With `whole_catalog_reason`, refused unless the
+//! whole catalog is visible
+VisibleRule CatalogArgument(UpstreamCompat::CatalogFunctionError error, const char *whole_catalog_reason) {
 	VisibleRule rule;
-	rule.kind = kind;
-	rule.reason = whole_catalog_reason;
+	rule.kind = VisibleRuleKind::CATALOG_ARGUMENT;
+	rule.catalog_error = error;
+	rule.whole_catalog_reason = whole_catalog_reason;
 	return rule;
 }
 
-VisibleRule CatalogArgument(const char *whole_catalog_reason = nullptr) {
-	return CatalogArgument(VisibleRuleKind::CATALOG_ARGUMENT, whole_catalog_reason);
+VisibleRule CatalogArgument() {
+	return CatalogArgument(UpstreamCompat::CatalogFunctionError::CATALOG, nullptr);
 }
 
 VisibleRule DuckLakeCatalogArgument(const char *whole_catalog_reason = nullptr) {
-	return CatalogArgument(VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT, whole_catalog_reason);
+	return CatalogArgument(UpstreamCompat::CatalogFunctionError::DUCKLAKE, whole_catalog_reason);
 }
 
 VisibleRule RefusedWhenVisible(const char *reason) {
 	VisibleRule rule;
 	rule.kind = VisibleRuleKind::REFUSED;
-	rule.reason = reason;
+	rule.refusal = reason;
 	return rule;
 }
 
@@ -258,8 +260,8 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"pragma_database_size", Allowed(Listing({{"database_name", nullptr, nullptr}}))},
 	    {"pragma_metadata_info", Allowed(CatalogArgument())},
 	    {"pragma_platform", Allowed()},
-	    {"pragma_show", Allowed(NameArgument(0))},
-	    {"pragma_table_info", Allowed(NameArgument(0))},
+	    {"pragma_show", Allowed(NameArgument())},
+	    {"pragma_table_info", Allowed(NameArgument())},
 	    {"pragma_user_agent", Allowed()},
 	    {"pragma_version", Allowed()},
 	    // pragmas
@@ -335,7 +337,6 @@ const char *VisibleKindName(VisibleRuleKind kind) {
 	case VisibleRuleKind::NAME_ARGUMENT:
 		return "name argument";
 	case VisibleRuleKind::CATALOG_ARGUMENT:
-	case VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT:
 		return "catalog argument";
 	case VisibleRuleKind::REFUSED:
 		return "refused";

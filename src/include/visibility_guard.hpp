@@ -12,20 +12,15 @@
 #pragma once
 
 #include "duckdb.hpp"
-#include "duckdb/common/enums/set_scope.hpp"
 #include "hidden_lookups.hpp"
 #include "hidden_names.hpp"
 
 namespace duckdb {
 
-struct AlterInfo;
 class Binder;
-class CatalogEntry;
 struct CreateInfo;
-struct DropInfo;
 struct EnforcementContext;
 class LogicalOperator;
-class SchemaCatalogEntry;
 class SQLStatement;
 class Visibility;
 
@@ -58,21 +53,11 @@ void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &stat
 //! replaced by a missing one, or that DuckDB bound with lookups of its own where nothing checks it again
 void PostBind(EnforcementContext &enforcement, Binder &binder, LogicalOperator &root);
 
-//! An entry is created in `schema` only when the schema is fully visible, where the new entry is visible to its
-//! creator. The definition of a view or table is bound again with the lookups that hide entries
-void CheckCreate(EnforcementContext &enforcement, SchemaCatalogEntry &schema, CatalogType type);
-//! A schema is created only in a fully visible catalog. A nested schema in a hidden schema fails as in a missing one,
-//! and so does a schema in a hidden catalog: DuckDB then reads the catalog's name as the name of a schema
-void CheckCreateSchema(EnforcementContext &enforcement, const CreateInfo &info, const string &catalog);
-//! ALTER of `entry` (when it exists): renamed only in a fully visible schema; the types, defaults and conversions it
-//! adds name nothing hidden; refused when an object that is not visible depends on the entry
-void CheckAlter(EnforcementContext &enforcement, AlterInfo &info, optional_ptr<CatalogEntry> entry);
-//! DROP of `entry` (when it exists) in `catalog`: CASCADE only in a fully visible catalog; refused when an object that
-//! is not visible depends on the entry
-void CheckDrop(EnforcementContext &enforcement, DropInfo &info, const string &catalog,
-               optional_ptr<CatalogEntry> entry);
-//! SET schema (and USE), SET search_path: a hidden catalog or schema fails as a missing one
-void CheckSetting(EnforcementContext &enforcement, const string &name, SetScope scope, optional_ptr<const Value> value);
+//! Once the statement is bound, on each operator of its plan: DDL creates, renames and drops only where its creator
+//! sees the result (CREATE in a fully visible schema or catalog, the definitions it adds bound again with the lookups
+//! that hide entries, no CASCADE outside a fully visible catalog, nothing that a hidden object depends on), and SET or
+//! RESET of the schema or search path lands on a visible schema
+void CheckOperator(EnforcementContext &enforcement, LogicalOperator &op);
 //! `visible` is set only where the connection's current schema and search path are visible: the session would
 //! otherwise resolve names in a schema it can't see
 void CheckSessionPath(Visibility &visibility);

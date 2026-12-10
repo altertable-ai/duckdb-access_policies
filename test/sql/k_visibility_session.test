@@ -139,3 +139,89 @@ statement error con_k6_path
 SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
 ----
 <REGEX>:Invalid Input Error: Invalid value for "access_policies": the search path entry memory\.hid is not visible: list it, or USE a visible schema first\n?
+
+# a schema name without its catalog is resolved as DuckDB resolves it: `main` is the default catalog's, not the
+# visible `main` of temp or system
+statement error con_k6_vis
+SET schema = 'main'
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "main" found\.\n?
+
+statement error con_k6_vis
+SET search_path = 'main'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "main" found\.\n?
+
+statement error con_k6_vis
+SET search_path = 'memory.vis,main'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "main" found\.\n?
+
+statement error con_k6_vis
+USE memory
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory" found\.\n?
+
+# RESET goes back to the default schema, which must be visible too
+statement error con_k6_vis
+RESET schema
+----
+<REGEX>:Permission Error: access_policies: RESET schema is refused while policies are set: .*
+
+statement error con_k6_vis
+RESET search_path
+----
+<REGEX>:Permission Error: access_policies: RESET search_path is refused while policies are set: .*
+
+query I con_k6_vis
+SELECT current_schema()
+----
+vis
+
+query I con_k6_vis
+SELECT count(*) FROM ok
+----
+1
+
+# where the default schema is visible, RESET works
+statement ok con_v
+USE memory.vis
+
+statement ok con_v
+RESET schema
+
+query I con_v
+SELECT current_schema()
+----
+main
+
+# the names of SET search_path are compared like DuckDB names, quoted or not
+statement error con_v
+SET search_path = 'MEMORY.HID'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "MEMORY\.HID" found\.\n?
+
+statement error con_v
+SET search_path = 'memory.vis,"memory"."hid"'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "memory\.hid" found\.\n?
+
+statement error con_v
+SET search_path = 'hiddendb.main'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "hiddendb\.main" found\.\n?
+
+statement error con_v
+SET search_path = 'hiddendb'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "hiddendb" found\.\n?
+
+statement error con_v
+SET SESSION schema = 'hid'
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hid" found\.\n?
+
+statement error con_v
+USE "hiddendb"."main"
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hiddendb\.main" found\.\n?

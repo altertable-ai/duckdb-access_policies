@@ -57,6 +57,8 @@ static constexpr const char *SUBTYPE = "error_subtype";
 static constexpr const char *NAME = "name";
 static constexpr const char *TYPE = "type";
 static constexpr const char *POSITION = "position";
+//! The [offset, length] of the error, which DuckDB sets with POSITION
+static constexpr const char *LOCATION = "location";
 static constexpr const char *CANDIDATES = "candidates";
 //! The SUBTYPE of the error of a missing entry
 static constexpr const char *MISSING_ENTRY = "MISSING_ENTRY";

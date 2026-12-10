@@ -162,6 +162,10 @@ public:
 		    [&](TableRef &child) { RefFound(child, scope); });
 	}
 
+	void ParsedType(LogicalType &type) {
+		Type(type, NameScope::SESSION);
+	}
+
 	vector<reference<ShowRef>> TakeShows() {
 		return std::move(shows);
 	}
@@ -231,7 +235,10 @@ private:
 	}
 
 	void Alter(AlterInfo &info) {
-		switch (info.GetCatalogType()) {
+		// COMMENT ON COLUMN knows whether it names a table or a view only once it is bound, and raises an internal
+		// error when asked before: DuckDB looks its entry up as a table (SetColumnCommentInfo::TryResolveCatalogEntry)
+		auto type = info.type == AlterType::SET_COLUMN_COMMENT ? CatalogType::TABLE_ENTRY : info.GetCatalogType();
+		switch (type) {
 		case CatalogType::TABLE_ENTRY:
 		case CatalogType::VIEW_ENTRY:
 			Target(info.GetQualifiedNameMutable(), CatalogType::TABLE_ENTRY, info.if_not_found);
@@ -535,6 +542,11 @@ vector<reference<ShowRef>> Visit(SQLStatement &statement, const StatementNameVis
 void Visit(TableRef &ref, const StatementNameVisitor &visit) {
 	NameWalker walker(visit);
 	walker.Ref(ref, NameScope::SESSION);
+}
+
+void Visit(LogicalType &type, const StatementNameVisitor &visit) {
+	NameWalker walker(visit);
+	walker.ParsedType(type);
 }
 
 } // namespace StatementNames

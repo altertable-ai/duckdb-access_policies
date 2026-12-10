@@ -89,3 +89,207 @@ DROP TABLE memory.vis.vdep
 
 statement ok con_k8
 DROP SEQUENCE memory.vis.vdep_seq
+
+# a write to a hidden table that a policy protects fails as for a missing table, without naming the policy
+statement error con_k8
+INSERT INTO memory.main.nosuch VALUES (1, 1)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_k8
+INSERT INTO memory.main.secret VALUES (1, 1)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+UPDATE memory.main.secret SET salary = 0
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_k8
+DELETE FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+TRUNCATE memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_k8
+TRUNCATE memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+MERGE INTO memory.main.nosuch USING (SELECT 1 AS id) s ON s.id = nosuch.id WHEN MATCHED THEN DELETE
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?.*
+
+statement error con_k8
+MERGE INTO memory.main.secret USING (SELECT 1 AS id) s ON s.id = secret.id WHEN MATCHED THEN DELETE
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?.*
+
+statement error con_k8
+MERGE INTO memory.vis.vdep_seq_target USING memory.main.secret s ON true WHEN MATCHED THEN DELETE
+----
+<REGEX>:Catalog Error: Table with name .* does not exist!.*
+
+statement error con_k8
+INSERT INTO memory.main.customers SELECT id, 'x' FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_k8
+UPDATE memory.main.pk SET id = id WHERE id IN (SELECT id FROM memory.main.secret)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_k8
+COPY (SELECT * FROM memory.main.secret) TO '{TEST_DIR}/k8_out.csv'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+# the indexes, columns and comments of hidden objects fail as those of missing ones
+statement error con_k8
+DROP INDEX memory.main.nosuch_index
+----
+<REGEX>:Catalog Error: Index with name nosuch_index does not exist!\n?
+
+statement error con_k8
+DROP INDEX memory.main.secret_salary
+----
+<REGEX>:Catalog Error: Index with name secret_salary does not exist!\n?
+
+statement error con_k8
+DROP INDEX secret_salary
+----
+<REGEX>:Catalog Error: Index with name secret_salary does not exist!\n?
+
+statement ok con_k8
+DROP INDEX IF EXISTS memory.main.secret_salary
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'secret_salary'
+----
+1
+
+statement error con_k8
+COMMENT ON INDEX memory.main.nosuch_index IS 'x'
+----
+<REGEX>:Catalog Error: Index with name nosuch_index does not exist!\n?
+
+statement error con_k8
+COMMENT ON INDEX memory.main.secret_salary IS 'x'
+----
+<REGEX>:Catalog Error: Index with name secret_salary does not exist!\n?
+
+statement error con_k8
+COMMENT ON COLUMN memory.main.nosuch.salary IS 'x'
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_k8
+COMMENT ON COLUMN memory.main.secret.salary IS 'x'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+COMMENT ON SEQUENCE memory.main.nosuch_seq IS 'x'
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_k8
+COMMENT ON SEQUENCE memory.main.secret_seq IS 'x'
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_k8
+COMMENT ON TYPE memory.main.nosuch_type IS 'x'
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?
+
+statement error con_k8
+COMMENT ON TYPE memory.main.secret_type IS 'x'
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?
+
+statement error con_k8
+ALTER SEQUENCE memory.main.nosuch_seq RESTART
+----
+<REGEX>:.*nosuch_seq.*
+
+statement error con_k8
+ALTER SEQUENCE memory.main.secret_seq RESTART
+----
+<REGEX>:.*secret_seq.*
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE comment IS NOT NULL AND comment <> ''
+----
+0
+
+# K21: a foreign key to a hidden table, from a visible one: whether a write succeeds would tell whether a hidden row
+# holds the key, so INSERT, UPDATE and COPY FROM on the referencing table are refused, whatever the key
+statement ok con_k21
+SET access_policies = '{"visible": [{"tables": ["memory.main.fk_child"]}]}'
+
+statement error con_k21
+INSERT INTO memory.main.fk_child VALUES (1, 1)
+----
+<REGEX>:Permission Error: access_policies: INSERT on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+INSERT INTO memory.main.fk_child VALUES (2, 1)
+----
+<REGEX>:Permission Error: access_policies: INSERT on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+UPDATE memory.main.fk_child SET pid = 1
+----
+<REGEX>:Permission Error: access_policies: UPDATE on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+COPY memory.main.fk_child FROM '{TEST_DIR}/k21.csv'
+----
+<REGEX>:Permission Error: access_policies: COPY FROM on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+MERGE INTO memory.main.fk_child USING (SELECT 1 AS pid) s ON s.pid = fk_child.pid WHEN NOT MATCHED THEN INSERT VALUES (1, 1)
+----
+<REGEX>:Permission Error: access_policies: .* on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+query I
+SELECT count(*) FROM memory.main.fk_child
+----
+0
+
+# COMMENT ON COLUMN of visible tables and views works (DuckDB resolves whether it names a table or a view when it binds)
+statement ok
+CREATE TABLE memory.vis.commented(x INTEGER)
+
+statement ok
+CREATE VIEW memory.vis.commented_view AS SELECT 1 AS y
+
+statement ok con_k8
+COMMENT ON COLUMN memory.vis.commented.x IS 'cx'
+
+statement ok con_k8
+COMMENT ON COLUMN memory.vis.commented_view.y IS 'cy'
+
+query II con_k8
+SELECT column_name, comment FROM duckdb_columns() WHERE table_name LIKE 'commented%' ORDER BY ALL
+----
+x	cx
+y	cy
+
+statement error con_k8
+COMMENT ON COLUMN memory.hid.inside.a IS 'x'
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_k8
+COMMENT ON COLUMN memory.vis.commented.nosuch IS 'x'
+----
+<REGEX>:.*nosuch.*

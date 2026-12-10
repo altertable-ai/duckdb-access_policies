@@ -83,6 +83,9 @@ struct WrittenParts {
 			} else if (SameName(path[0], full[0])) {
 				catalog = 0;
 			}
+		} else if (path.size() == 2 && full.size() == 2) {
+			// "x.t" where x names no catalog: x is the schema, and the catalog is left to the search path
+			schema = 0;
 		}
 	}
 

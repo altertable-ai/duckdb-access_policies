@@ -13,6 +13,7 @@
 #include "policy_enforcement.hpp"
 #include "policy_functions.hpp"
 #include "session_state.hpp"
+#include "type_strings.hpp"
 
 namespace duckdb {
 
@@ -44,6 +45,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 
 	ExtensionCallback::Register(config, make_shared_ptr<AccessPoliciesExtensionCallback>());
 	BindWrappers::WrapFunctions(db);
+	TypeStrings::WrapParsing(db);
 }
 
 void AccessPoliciesExtension::Load(ExtensionLoader &loader) {

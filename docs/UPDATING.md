@@ -48,6 +48,10 @@ Other code follows how DuckDB resolves names. It is marked `Mirrors DuckDB` wher
 | `MissingName` (`hidden_names.cpp`) | `KeywordHelper::WriteOptionallyQuoted` |
 | `DeferMissingSchema`, `CheckCreateSchema` (`visibility_guard.cpp`) | `DuckCatalog::DropSchema`, `DuckCatalog::CreateSchema` (`duck_catalog.cpp`) |
 | `OwnSetting::HideInShow` (`own_setting.cpp`) | `Binder::Bind(ShowRef)` (`bind_showref.cpp`) |
+| `CallsTableMacroAt` (`hidden_names.cpp`) | `Binder::Bind(TableFunctionRef &)` (`bind_table_function.cpp`), which locates every error of a table macro's body on its call |
+| `FailOnHiddenTypes` (`type_strings.cpp`) | `TransformStringToUnboundType`, `ParseLogicalTypeInternal` (`type_manager.cpp`) |
+| `PathEntry`, `CheckReset` (`visibility_guard.cpp`) | `CatalogSearchPath::Set`, `CatalogSearchPath::Reset` (`catalog_search_path.cpp`) |
+| `NameWalker::Alter`, COMMENT ON COLUMN (`statement_names.cpp`) | `SetColumnCommentInfo::TryResolveCatalogEntry` (`comment_on_column_info.cpp`) |
 
 The `test/sql/k_visibility*.test` files compare each of these errors with the one DuckDB raises for a missing object: a
 difference after a bump fails there.
@@ -59,7 +63,7 @@ dependencies. Each is checked again some other way:
 
 | DuckDB call | What checks it |
 |-------------|----------------|
-| `bind_create_table.cpp`, `Binder::BindCreateTableInfo` (both calls) | `VisibilityGuard::CheckCreate` binds the definition again with the hiding lookups |
+| `bind_create_table.cpp`, `Binder::BindCreateTableInfo` (both calls) | `CheckCreate` (`visibility_guard.cpp`) binds the definition again with the hiding lookups |
 | `bind_create.cpp`, `Binder::BindView` | the same, for views |
 | `bind_create.cpp`, the bodies of macros (both calls, only with `enable_macro_dependencies`) | refused with that setting |
 | `bind_create.cpp`, CREATE TRIGGER | triggers are refused |
@@ -69,3 +73,11 @@ dependencies. Each is checked again some other way:
 After a bump, `grep -rn SetCatalogLookupCallback duckdb/src`: a new call needs a row here and a check. Until it has
 one, `VisibilityGuard::PostBind` refuses a statement whose binder ended with a callback that isn't the extension's,
 unless the statement is one of the compensated CREATEs.
+
+## Type strings
+DuckDB parses the types that functions take as strings (`TransformStringToLogicalType`) with a binder of its own,
+without the lookups of the statement. `TypeStrings::WrapParsing` (`type_strings.cpp`) replaces `TypeManager::parse_function`, which
+is private, through an explicit template instantiation (the one way C++ allows to name a private member): the build
+breaks if DuckDB renames it or changes its type. If DuckDB stops parsing every type string through it, `grep -rn
+"ParseLogicalType\|TransformStringToLogicalType" duckdb/src duckdb/extension` lists the callers, and the type-string
+cases of `k_visibility_paths.test` fail.

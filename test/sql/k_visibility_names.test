@@ -1,0 +1,323 @@
+# name: test/sql/k_visibility_names.test
+# description: K. `visible`: what only looks like a hidden name keeps working, and errors suggest no hidden name
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K14: hidden names are replaced where they name catalog entries, and nowhere else. A CTE, an alias, a column, a struct
+# field, a lambda or macro parameter, a string, a comment that has the name of a hidden object is left as it is
+query I con_v
+WITH secret AS (SELECT 7 AS v) SELECT v FROM secret
+----
+7
+
+query I con_v
+WITH secret AS (SELECT 7 AS v) SELECT (SELECT max(v) FROM secret)
+----
+7
+
+query I con_v
+WITH RECURSIVE secret(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM secret WHERE n < 3) SELECT sum(n) FROM secret
+----
+6
+
+query I con_v
+WITH secret AS MATERIALIZED (SELECT 7 AS v) SELECT v FROM secret
+----
+7
+
+# a CTE doesn't make a qualified name resolve to it
+statement error con_v
+WITH nosuch AS (SELECT 7 AS v) SELECT v FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: .*
+
+statement error con_v
+WITH secret AS (SELECT 7 AS v) SELECT v FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+# a CTE of a subquery is not in scope outside of it
+statement error con_v
+SELECT * FROM (WITH nosuch AS (SELECT 1 AS v) SELECT v FROM nosuch), nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM (WITH secret AS (SELECT 1 AS v) SELECT v FROM secret), secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+query I con_v
+SELECT secret.id FROM memory.main.customers AS secret
+----
+1
+
+query I con_v
+SELECT hid.x FROM (SELECT 3 AS x) AS hid
+----
+3
+
+query I con_v
+SELECT hid.inside FROM (SELECT {'inside': 42} AS hid)
+----
+42
+
+query I con_v
+SELECT hiddendb.main.t FROM (SELECT {'main': {'t': 5}} AS hiddendb)
+----
+5
+
+query I con_v
+SELECT secret FROM (SELECT 4 AS secret)
+----
+4
+
+query I con_v
+SELECT secret_macro FROM (SELECT 4 AS secret_macro)
+----
+4
+
+query I con_v
+SELECT list_transform([1, 2], lambda secret: secret + 1)
+----
+[2, 3]
+
+statement ok con_v
+CREATE TEMP MACRO plus_one(secret) AS secret + 1
+
+query I con_v
+SELECT plus_one(1)
+----
+2
+
+query II con_v
+SELECT 'memory.main.secret' AS s, 'secret_type' AS t
+----
+memory.main.secret	secret_type
+
+query I con_v
+SELECT count(*) FROM memory.main.customers WHERE email <> 'memory.main.secret' -- memory.main.secret
+----
+1
+
+statement error con_v
+SELECT 'secret'::INTEGER
+----
+<REGEX>:Conversion Error: Could not convert string 'secret' to INT32\n?.*
+
+query I con_v
+SELECT COLUMNS('secret|id') FROM memory.main.customers
+----
+1
+
+statement ok con_v
+PREPARE by_param AS SELECT $secret AS v
+
+query I con_v
+EXECUTE by_param(secret := 9)
+----
+9
+
+# a table function's named parameter with the name of a hidden object
+query I con_v
+SELECT count(*) FROM range(3) AS secret(secret)
+----
+3
+
+# temporary objects take hidden names, and hide them as they would any
+statement ok con_v
+CREATE TEMP MACRO secret_macro(x) AS x + 100
+
+query I con_v
+SELECT secret_macro(1)
+----
+101
+
+statement error con_v
+SELECT memory.main.secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: .*
+
+statement ok con_v
+CREATE TEMP TABLE hid(inside INTEGER)
+
+statement ok con_v
+INSERT INTO hid VALUES (8)
+
+query I con_v
+SELECT hid.inside FROM hid
+----
+8
+
+# hid.inside names the schema memory.hid, which the session doesn't see: the table hid of temp is not looked at, as
+# where memory.hid doesn't exist
+statement error con_v
+SELECT * FROM hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: .*
+
+# K15: errors suggest no name for misspelled hidden objects, of any kind
+statement error con_v
+SELECT secret_macr(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macr does not exist!\n\nLINE 1: SELECT secret_macr\(1\)\n               \^+\n?
+
+statement error con_v
+SELECT 'a'::secret_typ
+----
+<REGEX>:Catalog Error: Type with name secret_typ does not exist!\n\nLINE 1: SELECT 'a'::secret_typ\n                    \^+\n?
+
+statement error con_v
+SELECT nextval('secret_se')
+----
+<REGEX>:Catalog Error: Sequence with name secret_se does not exist!\n?
+
+statement error con_v
+SELECT * FROM secret_tabl()
+----
+<REGEX>:Catalog Error: Table Function with name secret_tabl does not exist!\n\nLINE 1: SELECT \* FROM secret_tabl\(\)\n                      \^+\n?
+
+statement error con_v
+SELECT * FROM hiddend.main.t
+----
+<REGEX>:Catalog Error: Table with name "hiddend\.main\.t" does not exist because schema "hiddend\.main" does not exist\.\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM memory.hi.inside
+----
+<REGEX>:Catalog Error: Table with name "hi\.inside" does not exist because schema "hi" does not exist\.\n\nLINE 1: .*
+
+statement error con_v
+USE hiddend
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hiddend" found\.\n?
+
+statement error con_v
+USE memory.hi
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory\.hi" found\.\n?
+
+statement error con_v
+DROP SCHEMA memory.hi
+----
+<REGEX>:Catalog Error: Schema with name hi does not exist!\n?
+
+statement error con_v
+DROP INDEX memory.main.secret_salar
+----
+<REGEX>:Catalog Error: Index with name secret_salar does not exist!\n?
+
+statement error con_v
+SELECT * FROM pragma_table_info('secre')
+----
+<REGEX>:Catalog Error: Table with name secre does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM memory.main.customers WHERE id IN (SELECT id FROM memory.main.ac)
+----
+<REGEX>:Catalog Error: Table with name ac does not exist!\n\nLINE 1: .*
+
+# a misspelled column of a visible table names only its columns
+statement error con_v
+SELECT emial FROM memory.main.customers
+----
+<REGEX>:Binder Error: Referenced column "emial" not found in FROM clause!\nCandidate bindings: "email"\n\nLINE 1: .*
+
+# K16: the arguments and names of statements that are refused or checked before anything is looked up give the same
+# error for a hidden object as for a missing one
+statement error con_v
+CHECKPOINT nosuchdb
+----
+<REGEX>:Permission Error: access_policies: table function checkpoint is refused while policies are set: .*
+
+statement error con_v
+FORCE CHECKPOINT nosuchdb
+----
+<REGEX>:Permission Error: access_policies: table function force_checkpoint is refused while policies are set: .*
+
+statement error con_v
+DETACH nosuchdb
+----
+<REGEX>:Permission Error: access_policies: DETACH is refused .*
+
+statement error con_v
+COPY FROM DATABASE nosuchdb TO memory
+----
+<REGEX>:Permission Error: access_policies: COPY_DATABASE is refused .*
+
+statement error con_v
+SELECT * FROM pragma_metadata_info('nosuchdb')
+----
+<REGEX>:Binder Error: Catalog "nosuchdb" does not exist!\n\nLINE 1: SELECT \* FROM pragma_metadata_info\(.*
+
+
+statement error con_v
+CHECKPOINT hiddendb
+----
+<REGEX>:Permission Error: access_policies: table function checkpoint is refused while policies are set: .*
+
+statement error con_v
+FORCE CHECKPOINT hiddendb
+----
+<REGEX>:Permission Error: access_policies: table function force_checkpoint is refused while policies are set: .*
+
+statement error con_v
+DETACH hiddendb
+----
+<REGEX>:Permission Error: access_policies: DETACH is refused .*
+
+statement error con_v
+COPY FROM DATABASE hiddendb TO memory
+----
+<REGEX>:Permission Error: access_policies: COPY_DATABASE is refused .*
+
+statement error con_v
+SELECT * FROM pragma_metadata_info('hiddendb')
+----
+<REGEX>:Binder Error: Catalog "hiddendb" does not exist!\n\nLINE 1: SELECT \* FROM pragma_metadata_info\(.*
+
+
+statement error con_v
+ANALYZE memory.main.nosuch
+----
+<REGEX>:Permission Error: access_policies: VACUUM is refused .*
+
+statement error con_v
+VACUUM memory.main.nosuch
+----
+<REGEX>:Permission Error: access_policies: VACUUM is refused .*
+
+
+statement error con_v
+ANALYZE memory.main.secret
+----
+<REGEX>:Permission Error: access_policies: VACUUM is refused .*
+
+statement error con_v
+VACUUM memory.main.secret
+----
+<REGEX>:Permission Error: access_policies: VACUUM is refused .*
+
+
+statement error con_v
+CREATE SCHEMA memory.brand_new
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+CREATE SCHEMA memory.hid
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+CREATE SCHEMA IF NOT EXISTS memory.brand_new
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+CREATE SCHEMA IF NOT EXISTS memory.hid
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*

@@ -151,3 +151,104 @@ query I con_lake
 SELECT count(*) > 0 FROM ducklake_snapshots('lake')
 ----
 true
+
+# L4: a tag on a column doesn't make its table visible; a tag selector without a value matches any value
+statement ok con2
+EXECUTE tag_column('audit', 'id', 'domain', 'sales')
+
+statement error con_t
+SELECT * FROM lake.audit
+----
+<REGEX>:Catalog Error: Table with name audit does not exist!\n(\nLINE 1: .*)?
+
+query I con_t
+SELECT table_name FROM duckdb_tables() ORDER BY ALL
+----
+orders
+
+statement ok con2
+EXECUTE tag_table('other', 'domain', 'finance')
+
+statement ok con_any
+USE lake
+
+statement ok con_any
+SET access_policies = $${"visible": [{"tag": {"name": "domain"}}]}$$
+
+query I con_any
+SELECT table_name FROM duckdb_tables() ORDER BY ALL
+----
+orders
+other
+
+# L5: a statement prepared while a table was visible is checked again when executed, after the table lost its tag
+statement ok con_t
+PREPARE count_orders AS SELECT count(*) FROM lake.orders
+
+query I con_t
+EXECUTE count_orders
+----
+2
+
+statement ok con2
+EXECUTE untag_table('orders', 'domain')
+
+statement error con_t
+EXECUTE count_orders
+----
+<REGEX>:Catalog Error: Table with name .*orders.* does not exist.*
+
+statement ok con2
+EXECUTE tag_table('orders', 'domain', 'sales')
+
+query I con_t
+EXECUTE count_orders
+----
+2
+
+# L6: time travel to a hidden table fails as for a missing one
+statement error con_t
+SELECT * FROM lake.nosuch AT (VERSION => 1)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist at version 1!\n(\nLINE 1: .*)?
+
+statement error con_t
+SELECT * FROM lake.audit AT (VERSION => 1)
+----
+<REGEX>:Catalog Error: Table with name audit does not exist at version 1!\n(\nLINE 1: .*)?
+
+# L7: the metadata catalog of a hidden DuckLake catalog fails as a missing catalog, and isn't listed
+statement error con_memory
+SELECT * FROM __ducklake_metadata_nosuch.ducklake_table
+----
+<REGEX>:Catalog Error: Table with name "__ducklake_metadata_nosuch\.ducklake_table" does not exist because schema "__ducklake_metadata_nosuch" does not exist\.\n(\nLINE 1: .*)?
+
+statement error con_memory
+SELECT * FROM __ducklake_metadata_lake.ducklake_table
+----
+<REGEX>:Catalog Error: Table with name "__ducklake_metadata_lake\.ducklake_table" does not exist because schema "__ducklake_metadata_lake" does not exist\.\n(\nLINE 1: .*)?
+
+statement error con_memory
+SELECT * FROM __ducklake_metadata_lake.main.ducklake_tag
+----
+<REGEX>:Catalog Error: Table with name "__ducklake_metadata_lake\.main\.ducklake_tag" does not exist because schema "__ducklake_metadata_lake\.main" does not exist\.\n(\nLINE 1: .*)?
+
+query I con_memory
+SELECT database_name FROM duckdb_databases() ORDER BY ALL
+----
+memory
+system
+temp
+
+# where the DuckLake catalog is visible, its metadata catalog, which `visible` doesn't list, is still hidden
+query I con_lake
+SELECT database_name FROM duckdb_databases() ORDER BY ALL
+----
+lake
+system
+temp
+
+statement error con_lake
+SELECT * FROM __ducklake_metadata_lake.ducklake_table
+----
+<REGEX>:Catalog Error: Table with name "__ducklake_metadata_lake\.ducklake_table" does not exist because schema "__ducklake_metadata_lake" does not exist\.\n(\nLINE 1: .*)?

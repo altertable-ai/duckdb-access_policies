@@ -50,6 +50,9 @@ namespace StatementNames {
 vector<reference<ShowRef>> Visit(SQLStatement &statement, const StatementNameVisitor &visit);
 //! Visits the names of catalog entries of a table reference (one that a table function replaced itself with)
 void Visit(TableRef &ref, const StatementNameVisitor &visit);
+//! Visits the names of types in a parsed type (one that DuckDB parses from a string, which resolves as the session
+//! resolves names)
+void Visit(LogicalType &type, const StatementNameVisitor &visit);
 
 } // namespace StatementNames
 

@@ -22,6 +22,10 @@ class Binder;
 struct EnforcementContext;
 class LogicalOperator;
 
+namespace UpstreamCompat {
+enum class CatalogFunctionError : uint8_t;
+} // namespace UpstreamCompat
+
 enum class FunctionKind : uint8_t { TABLE, PRAGMA, SCALAR };
 
 enum class FunctionAccess : uint8_t {
@@ -65,12 +69,10 @@ enum class VisibleRuleKind : uint8_t {
 	LISTING,
 	//! It reads settings: the policies' own setting is hidden, as an unknown one
 	OWN_SETTING,
-	//! An argument is the name of a table, which the function looks up outside the binder
+	//! Its first argument is the name of a table, which the function looks up outside the binder
 	NAME_ARGUMENT,
-	//! An argument is the name of a catalog, which the function looks up as DuckDB does
+	//! Its first argument is the name of a catalog
 	CATALOG_ARGUMENT,
-	//! An argument is the name of a catalog, which the function looks up as DuckLake does
-	DUCKLAKE_CATALOG_ARGUMENT,
 	//! Refused when `visible` is set
 	REFUSED
 };
@@ -80,11 +82,13 @@ struct VisibleRule {
 	VisibleRuleKind kind = VisibleRuleKind::UNAFFECTED;
 	//! LISTING
 	ListingRule listing;
-	//! NAME_ARGUMENT and the catalog arguments: the index of the argument
-	idx_t argument = 0;
-	//! REFUSED: why. The catalog arguments: when set, the function is refused unless the whole catalog is visible, for
-	//! this reason
-	const char *reason = nullptr;
+	//! REFUSED: why
+	const char *refusal = nullptr;
+	//! CATALOG_ARGUMENT: the error the function raises for a catalog that doesn't exist (DuckDB's or DuckLake's)
+	UpstreamCompat::CatalogFunctionError catalog_error {};
+	//! CATALOG_ARGUMENT: when set, the function names the schemas and tables of the catalog, and is refused for this
+	//! reason unless the whole catalog is visible
+	const char *whole_catalog_reason = nullptr;
 };
 
 struct FunctionRule {

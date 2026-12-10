@@ -111,7 +111,8 @@ static const char *RefusalReason(StatementType type) {
 //===--------------------------------------------------------------------===//
 static void CheckNotMetadataCatalog(EnforcementContext &enforcement, const string &catalog, const string &what) {
 	if (!enforcement.visibility.CatalogVisible(catalog)) {
-		// a hidden catalog fails as a missing one when it is looked up
+		// with `visible`, refusing a hidden metadata catalog would tell that it exists: it fails as a missing one when
+		// it is looked up
 		return;
 	}
 	if (DuckLakeMetadata::IsMetadataCatalog(enforcement.context, catalog)) {
@@ -123,16 +124,6 @@ void StatementGuard::CheckNotMetadata(EnforcementContext &enforcement, TableCata
 	CheckNotMetadataCatalog(enforcement, table.ParentCatalog().GetName().GetIdentifierName(), what);
 }
 
-//! What an ALTER, DROP, CREATE OR REPLACE or COPY FROM names
-struct NamedTarget {
-	//! The catalog of the name ("a.b" may name a schema or a catalog, as the binder decides)
-	string catalog;
-	//! The entry it names, if it exists (schemas are not looked up)
-	optional_ptr<CatalogEntry> entry;
-	//! The table that the entry is, or belongs to (an index)
-	optional_ptr<TableCatalogEntry> table;
-};
-
 static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const QualifiedName &name) {
 	// tables and views share a catalog set: the entry found may be a view
 	auto entry =
@@ -143,9 +134,7 @@ static optional_ptr<TableCatalogEntry> LookupTable(ClientContext &context, const
 	return nullptr;
 }
 
-//! What a name of an entry of kind `type` refers to
-static NamedTarget ResolveTarget(ClientContext &context, const QualifiedName &name_p,
-                                 CatalogType type = CatalogType::TABLE_ENTRY) {
+NamedTarget StatementGuard::ResolveTarget(ClientContext &context, const QualifiedName &name_p, CatalogType type) {
 	auto name = name_p;
 	Binder::BindSchemaOrCatalog(context, name);
 	NamedTarget target;
@@ -254,14 +243,13 @@ static void AddDataWrite(EnforcementContext &enforcement, TableCatalogEntry &tab
 }
 
 //! A write or DDL on an entry by name: checked if the entry is a table or part of one
-static NamedTarget AddWriteByName(EnforcementContext &enforcement, const QualifiedName &name, const string &what,
-                                  vector<WriteCheck> &writes, CatalogType type = CatalogType::TABLE_ENTRY) {
-	auto target = ResolveTarget(enforcement.context, name, type);
+static void AddWriteByName(EnforcementContext &enforcement, const QualifiedName &name, const string &what,
+                           vector<WriteCheck> &writes, CatalogType type = CatalogType::TABLE_ENTRY) {
+	auto target = StatementGuard::ResolveTarget(enforcement.context, name, type);
 	CheckNotMetadataCatalog(enforcement, target.catalog, what);
 	if (target.table) {
 		AddWrite(enforcement, *target.table, what, writes);
 	}
-	return target;
 }
 
 void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteCheck &write) {
@@ -288,7 +276,7 @@ static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
 	if (info.is_from) {
 		// the file is read while COPY binds, so the table it writes to is checked first (a hidden one was renamed to a
 		// missing one, which COPY then fails on)
-		auto table = ResolveTarget(enforcement.context, info.GetQualifiedName()).table;
+		auto table = StatementGuard::ResolveTarget(enforcement.context, info.GetQualifiedName()).table;
 		if (table) {
 			vector<WriteCheck> writes;
 			AddDataWrite(enforcement, *table, what, RowWrite::INSERT, writes);
@@ -332,7 +320,6 @@ static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable
 	auto name =
 	    QualifiedName(info.schema.ParentCatalog().GetName(), info.schema.name, info.base->GetQualifiedName().Name());
 	CheckNotMetadataCatalog(enforcement, name.Catalog().GetIdentifierName(), "CREATE TABLE");
-	VisibilityGuard::CheckCreate(enforcement, info.schema, CatalogType::TABLE_ENTRY);
 	if (info.base->on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
 		AddWriteByName(enforcement, name, "CREATE OR REPLACE TABLE", writes);
 	}
@@ -351,14 +338,10 @@ static void CheckCreateTable(EnforcementContext &enforcement, LogicalCreateTable
 }
 
 static void CheckCreate(EnforcementContext &enforcement, LogicalCreate &create) {
-	auto catalog = create.schema ? create.schema->ParentCatalog().GetName().GetIdentifierName()
-	                             : ResolveTarget(enforcement.context, create.info->GetQualifiedName()).catalog;
+	auto catalog = create.schema
+	                   ? create.schema->ParentCatalog().GetName().GetIdentifierName()
+	                   : StatementGuard::ResolveTarget(enforcement.context, create.info->GetQualifiedName()).catalog;
 	CheckNotMetadataCatalog(enforcement, catalog, "CREATE");
-	if (create.info->type == CatalogType::SCHEMA_ENTRY) {
-		VisibilityGuard::CheckCreateSchema(enforcement, *create.info, catalog);
-	} else if (create.schema) {
-		VisibilityGuard::CheckCreate(enforcement, *create.schema, create.info->type);
-	}
 }
 
 static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vector<WriteCheck> &writes) {
@@ -366,8 +349,7 @@ static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vec
 	if (info.type == AlterType::ALTER_DATABASE) {
 		PolicyError::Refuse("ALTER DATABASE", "renaming databases could change what the policies apply to");
 	}
-	auto target = AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes, info.GetCatalogType());
-	VisibilityGuard::CheckAlter(enforcement, info, target.entry);
+	AddWriteByName(enforcement, info.GetQualifiedName(), "ALTER", writes, info.GetCatalogType());
 }
 
 //! Secrets are shared by every connection of the database, and decide where and with which credentials files are read
@@ -400,9 +382,8 @@ static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector
 	}
 	auto &context = enforcement.context;
 	auto what = info.cascade ? "DROP ... CASCADE" : "DROP";
-	auto target = ResolveTarget(context, info.GetQualifiedName(), info.type);
+	auto target = StatementGuard::ResolveTarget(context, info.GetQualifiedName(), info.type);
 	CheckNotMetadataCatalog(enforcement, target.catalog, what);
-	VisibilityGuard::CheckDrop(enforcement, info, target.catalog, target.entry);
 	if (info.cascade) {
 		// CASCADE also drops what depends on the entry (a table whose default uses a sequence, whose column has a
 		// type), in any schema of its catalog
@@ -458,9 +439,7 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 		break;
 	case LogicalOperatorType::LOGICAL_SET: {
 		auto &set = op.Cast<LogicalSet>();
-		auto name = set.name.GetIdentifierName();
-		SettingRules::Check(enforcement.paths, name, set.scope, set.value);
-		VisibilityGuard::CheckSetting(enforcement, name, set.scope, set.value);
+		SettingRules::Check(enforcement.paths, set.name.GetIdentifierName(), set.scope, set.value);
 		break;
 	}
 	case LogicalOperatorType::LOGICAL_RESET: {
@@ -491,12 +470,9 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 		enforcement.paths.Check(op.Cast<LogicalCopyToFile>().file_path, "COPY TO");
 		break;
 	// DDL
-	case LogicalOperatorType::LOGICAL_CREATE_INDEX: {
-		auto &table = op.Cast<LogicalCreateIndex>().table;
-		VisibilityGuard::CheckCreate(enforcement, table.ParentSchema(), CatalogType::INDEX_ENTRY);
-		AddWrite(enforcement, table, "CREATE INDEX", writes);
+	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+		AddWrite(enforcement, op.Cast<LogicalCreateIndex>().table, "CREATE INDEX", writes);
 		break;
-	}
 	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
 		CheckCreateTable(enforcement, op.Cast<LogicalCreateTable>(), writes);
 		break;
@@ -541,6 +517,8 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 	case LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR:
 		RefuseStatement(StatementType::EXTENSION_STATEMENT);
 	}
+	// what `visible` adds, once the operator passed the checks above
+	VisibilityGuard::CheckOperator(enforcement, op);
 }
 
 } // namespace duckdb

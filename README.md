@@ -572,7 +572,12 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
 - **The current schema stays visible**: `USE`, `SET schema` and `SET search_path` fail on a hidden catalog or schema
   as on a missing one, and `SET access_policies` with a `visible` that hides the connection's current schema or an
   entry of its search path is refused. A host that sets `visible` on a fresh connection whose current schema is
-  `memory.main` and doesn't list it runs `USE` first.
+  `memory.main` and doesn't list it runs `USE` first. `RESET schema` and `RESET search_path` are refused when the
+  default schema they would go back to is hidden.
+- **Types named in strings**: the types that functions take as strings (`columns`, `types` and `hive_types` of
+  `read_csv`, `columns` of `read_json`, the structure of `json_transform` and `from_json`, `schema` of
+  `read_parquet`, `SHREDDING` of `COPY`, `to_aggregate_state`, ...) fail on a hidden type as on a missing one, at the
+  same position, since every one of them goes through DuckDB's parser of type strings, which the extension wraps.
 - **The policies are not readable**: `current_setting('access_policies')`, `SHOW access_policies` and
   `duckdb_settings()` behave as for a setting that doesn't exist, since the policies name the objects that row filters
   read and that `visible` lists. `EXPLAIN` shows which kinds of policies apply to a table, without their names. The
@@ -930,7 +935,10 @@ columns by writing to its metadata tables.
 | `k_visibility_lookups.test` | `visible`: every way to name a hidden object fails as for a missing one (each hidden case next to the same missing case), without suggestions |
 | `k_visibility_listings.test` | `visible`: catalog listings, table functions, the policies' own setting |
 | `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
-| `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path` |
+| `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path`, `RESET` |
+| `k_visibility_paths.test` | `visible`: names resolved only once bound (computed strings, macro parameters, types in strings), objects of the host that use hidden ones, listings however reached, plans, profiles and JSON errors |
+| `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs |
+| `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
 | `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
 | `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden |
 | `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files |

@@ -19,12 +19,20 @@
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_index.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_drop.hpp"
+#include "duckdb/planner/operator/logical_reset.hpp"
+#include "duckdb/planner/operator/logical_set.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 #include "enforcement_context.hpp"
 #include "hidden_names.hpp"
 #include "hidden_lookups.hpp"
 #include "own_setting.hpp"
+#include "statement_guard.hpp"
 #include "policy_errors.hpp"
 #include "upstream_compat.hpp"
 #include "visibility.hpp"
@@ -198,15 +206,146 @@ bool IsRename(const AlterInfo &info) {
 	        info.Cast<AlterViewInfo>().alter_view_type == AlterViewType::RENAME_VIEW);
 }
 
-//! SET schema (`schema`) or SET search_path to `value`
-void CheckSearchPath(Visibility &visibility, const string &value, bool schema) {
+//! An entry is created in `schema` only when the schema is fully visible, where the new entry is visible to its
+//! creator. The definition of a view or table is bound again with the lookups that hide entries
+void CheckCreate(EnforcementContext &enforcement, SchemaCatalogEntry &schema, CatalogType type) {
+	CheckVisibleSchema(enforcement.visibility, schema, "CREATE");
+	if (type == CatalogType::VIEW_ENTRY || type == CatalogType::TABLE_ENTRY) {
+		CheckDefinition(enforcement, schema);
+	} else if ((type == CatalogType::MACRO_ENTRY || type == CatalogType::TABLE_MACRO_ENTRY) &&
+	           Settings::Get<EnableMacroDependenciesSetting>(enforcement.context)) {
+		// DuckDB then binds the body of the macro with lookups of its own, which don't hide what is not visible
+		PolicyError::Refuse("CREATE MACRO", "with enable_macro_dependencies, its body could name objects that are "
+		                                    "not visible");
+	}
+}
+
+//! A schema is created only in a fully visible catalog. A nested schema in a hidden schema fails as in a missing one,
+//! and so does a schema in a hidden catalog: DuckDB then reads the catalog's name as the name of a schema
+void CheckCreateSchema(EnforcementContext &enforcement, const CreateInfo &info, const string &catalog_name) {
+	auto &visibility = enforcement.visibility;
+	auto &context = enforcement.context;
+	// mirrors DuckDB (DuckCatalog::CreateSchema, duck_catalog.cpp), which looks the parent of a nested schema up only
+	// when it creates it: the name is [catalog, parent schemas..., schema, <no name>], and a catalog that doesn't
+	// exist is read as a schema of the default catalog
+	auto parent = info.GetQualifiedName().Parent().Parent();
+	auto catalog = catalog_name;
+	if (!visibility.CatalogVisible(catalog)) {
+		catalog = DatabaseManager::GetDefaultDatabase(context).GetIdentifierName();
+		parent = QualifiedName::FromPath({Identifier(catalog), Identifier(catalog_name)});
+	}
+	if (parent.Path().size() > 1) {
+		auto &root = parent.Path()[1];
+		auto attached = Catalog::GetCatalogEntry(context, Identifier(catalog));
+		auto schema = attached ? attached->GetSchema(context, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, parent),
+		                                             OnEntryNotFound::RETURN_NULL)
+		                       : nullptr;
+		if (!schema || !visibility.IsVisible(*schema)) {
+			throw UpstreamCompat::NotACatalogOrSchema(root);
+		}
+	}
+	if (!visibility.CatalogFullyVisible(catalog)) {
+		PolicyError::Refuse("CREATE SCHEMA in catalog " + catalog, PARTLY_VISIBLE_REASON);
+	}
+}
+
+//! CREATE of a sequence, view, schema, macro or type
+void CheckCreate(EnforcementContext &enforcement, LogicalCreate &create) {
+	auto &info = *create.info;
+	if (info.type == CatalogType::SCHEMA_ENTRY) {
+		auto catalog = create.schema
+		                   ? create.schema->ParentCatalog().GetName().GetIdentifierName()
+		                   : StatementGuard::ResolveTarget(enforcement.context, info.GetQualifiedName()).catalog;
+		CheckCreateSchema(enforcement, info, catalog);
+	} else if (create.schema) {
+		CheckCreate(enforcement, *create.schema, info.type);
+	}
+}
+
+//! ALTER of an entry that exists: renamed only in a fully visible schema; the types, defaults and conversions it adds
+//! name nothing hidden; refused when an object that is not visible depends on the entry
+void CheckAlter(EnforcementContext &enforcement, AlterInfo &info) {
+	if (info.type == AlterType::ALTER_DATABASE) {
+		return;
+	}
+	auto entry =
+	    StatementGuard::ResolveTarget(enforcement.context, info.GetQualifiedName(), info.GetCatalogType()).entry;
+	if (!entry) {
+		return;
+	}
+	if (IsRename(info)) {
+		// the entry takes a name, which `visible` may not list
+		CheckVisibleSchema(enforcement.visibility, entry->ParentSchema(), "ALTER ... RENAME");
+	}
+	CheckAlterDefinition(enforcement, info, *entry);
+	if (info.type != AlterType::SET_COMMENT && info.type != AlterType::SET_COLUMN_COMMENT) {
+		// a comment never fails on what depends on the entry
+		CheckDependents(enforcement, *entry, "ALTER");
+	}
+}
+
+//! DROP: CASCADE only in a fully visible catalog; refused when an object that is not visible depends on the entry
+void CheckDrop(EnforcementContext &enforcement, DropInfo &info) {
+	if (info.type == CatalogType::PREPARED_STATEMENT) {
+		// DEALLOCATE (StatementGuard refuses a DROP of anything else that isn't an entry of a schema)
+		return;
+	}
+	auto target = StatementGuard::ResolveTarget(enforcement.context, info.GetQualifiedName(), info.type);
+	if (info.cascade) {
+		if (!enforcement.visibility.CatalogFullyVisible(target.catalog)) {
+			PolicyError::Refuse("DROP ... CASCADE", "it could drop or name objects that are not visible");
+		}
+		return;
+	}
+	if (target.entry && info.type != CatalogType::SCHEMA_ENTRY) {
+		CheckDependents(enforcement, *target.entry, "DROP");
+	}
+}
+
+//! The setting `name`, set or reset in `scope`, when it is the schema or the search path: how DuckDB sets it
+optional<CatalogSetPathType> SetPathTypeOf(const Identifier &name, SetScope scope) {
+	if (scope == SetScope::VARIABLE) {
+		return optional<CatalogSetPathType>();
+	}
+	auto option = DBConfig::GetOptionByName(name);
+	if (option && StringUtil::CIEquals(option->name, "schema")) {
+		return CatalogSetPathType::SET_SCHEMA;
+	}
+	if (option && StringUtil::CIEquals(option->name, "search_path")) {
+		return CatalogSetPathType::SET_SCHEMAS;
+	}
+	return optional<CatalogSetPathType>();
+}
+
+//! Mirrors DuckDB (CatalogSearchPath::Set, catalog_search_path.cpp): entry `i` of a search path, with its catalog.
+//! DuckDB keeps an entry without its catalog only when the default catalog of the path resolves it: the default
+//! database for the first entry, and the catalog of the first entry for the others. (Without a catalog, the schema
+//! would be looked up on the search path, where `main` is the visible schema of temp)
+CatalogSearchEntry PathEntry(ClientContext &context, const vector<CatalogSearchEntry> &paths, idx_t i) {
+	auto entry = paths[i];
+	if (entry.GetCatalog().empty()) {
+		entry.SetCatalog(i == 0 || paths[0].GetCatalog().empty() ? DatabaseManager::GetDefaultDatabase(context)
+		                                                         : paths[0].GetCatalog());
+	}
+	return entry;
+}
+
+//! Whether the schema of a search path entry (with its catalog) exists and is hidden
+bool PathHidden(Visibility &visibility, const CatalogSearchEntry &entry) {
+	auto schema = Catalog::GetSchema(visibility.GetContext(), entry.GetCatalog(), entry.GetSchemaPath(),
+	                                 OnEntryNotFound::RETURN_NULL);
+	return schema && !visibility.IsVisible(*schema);
+}
+
+//! SET schema (and USE) or SET search_path to `value`: a hidden catalog or schema fails as a missing one
+void CheckSearchPath(Visibility &visibility, const string &value, CatalogSetPathType set_type) {
 	auto &context = visibility.GetContext();
-	auto set_type = schema ? CatalogSetPathType::SET_SCHEMA : CatalogSetPathType::SET_SCHEMAS;
 	vector<CatalogSearchEntry> written;
 	CatalogSearchPath resolved(context);
 	try {
-		written = schema ? vector<CatalogSearchEntry> {CatalogSearchEntry::Parse(value)}
-		                 : CatalogSearchEntry::ParseList(value);
+		written = set_type == CatalogSetPathType::SET_SCHEMA
+		              ? vector<CatalogSearchEntry> {CatalogSearchEntry::Parse(value)}
+		              : CatalogSearchEntry::ParseList(value);
 		resolved.Set(written, set_type);
 	} catch (const std::exception &ex) {
 		if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
@@ -217,12 +356,20 @@ void CheckSearchPath(Visibility &visibility, const string &value, bool schema) {
 	}
 	auto &paths = resolved.GetSetPaths();
 	for (idx_t i = 0; i < paths.size() && i < written.size(); i++) {
-		auto &entry = paths[i];
-		auto found =
-		    Catalog::GetSchema(context, entry.GetCatalog(), entry.GetSchemaPath(), OnEntryNotFound::RETURN_NULL);
-		if (found && !visibility.IsVisible(*found)) {
+		if (PathHidden(visibility, PathEntry(context, paths, i))) {
 			throw UpstreamCompat::MissingSearchPath(set_type, written[i].ToString());
 		}
+	}
+}
+
+//! RESET schema or search_path: refused when the default schema it goes back to is hidden. RESET of either one
+//! empties the search path (SchemaSetting::ResetLocal, SearchPathSetting::ResetLocal), whose default is then the
+//! default schema of the default database
+void CheckReset(Visibility &visibility, CatalogSetPathType set_type) {
+	CatalogSearchPath reset(visibility.GetContext());
+	if (PathHidden(visibility, PathEntry(visibility.GetContext(), {reset.GetDefault()}, 0))) {
+		auto name = set_type == CatalogSetPathType::SET_SCHEMA ? "schema" : "search_path";
+		PolicyError::Refuse(string("RESET ") + name, "the default schema is not visible");
 	}
 }
 
@@ -280,114 +427,64 @@ void PostBind(EnforcementContext &enforcement, Binder &binder, LogicalOperator &
 	}
 }
 
-void CheckCreate(EnforcementContext &enforcement, SchemaCatalogEntry &schema, CatalogType type) {
+void CheckOperator(EnforcementContext &enforcement, LogicalOperator &op) {
 	if (!enforcement.visibility.Restricts()) {
 		return;
 	}
-	CheckVisibleSchema(enforcement.visibility, schema, "CREATE");
-	if (type == CatalogType::VIEW_ENTRY || type == CatalogType::TABLE_ENTRY) {
-		CheckDefinition(enforcement, schema);
-	} else if ((type == CatalogType::MACRO_ENTRY || type == CatalogType::TABLE_MACRO_ENTRY) &&
-	           Settings::Get<EnableMacroDependenciesSetting>(enforcement.context)) {
-		// DuckDB then binds the body of the macro with lookups of its own, which don't hide what is not visible
-		PolicyError::Refuse("CREATE MACRO", "with enable_macro_dependencies, its body could name objects that are "
-		                                    "not visible");
-	}
-}
-
-void CheckCreateSchema(EnforcementContext &enforcement, const CreateInfo &info, const string &catalog_name) {
-	auto &visibility = enforcement.visibility;
-	if (!visibility.Restricts()) {
-		return;
-	}
-	auto &context = enforcement.context;
-	// mirrors DuckDB (DuckCatalog::CreateSchema, duck_catalog.cpp), which looks the parent of a nested schema up only
-	// when it creates it: the name is [catalog, parent schemas..., schema, <no name>], and a catalog that doesn't
-	// exist is read as a schema of the default catalog
-	auto parent = info.GetQualifiedName().Parent().Parent();
-	auto catalog = catalog_name;
-	if (!visibility.CatalogVisible(catalog)) {
-		catalog = DatabaseManager::GetDefaultDatabase(context).GetIdentifierName();
-		parent = QualifiedName::FromPath({Identifier(catalog), Identifier(catalog_name)});
-	}
-	if (parent.Path().size() > 1) {
-		auto &root = parent.Path()[1];
-		auto attached = Catalog::GetCatalogEntry(context, Identifier(catalog));
-		auto schema = attached ? attached->GetSchema(context, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, parent),
-		                                             OnEntryNotFound::RETURN_NULL)
-		                       : nullptr;
-		if (!schema || !visibility.IsVisible(*schema)) {
-			throw UpstreamCompat::NotACatalogOrSchema(root);
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_SET: {
+		auto &set = op.Cast<LogicalSet>();
+		auto set_type = SetPathTypeOf(set.name, set.scope);
+		if (set_type && !set.value.IsNull()) {
+			CheckSearchPath(enforcement.visibility, set.value.ToString(), *set_type);
 		}
+		break;
 	}
-	if (!visibility.CatalogFullyVisible(catalog)) {
-		PolicyError::Refuse("CREATE SCHEMA in catalog " + catalog, PARTLY_VISIBLE_REASON);
-	}
-}
-
-void CheckAlter(EnforcementContext &enforcement, AlterInfo &info, optional_ptr<CatalogEntry> entry) {
-	if (!enforcement.visibility.Restricts() || !entry) {
-		return;
-	}
-	if (IsRename(info)) {
-		// the entry takes a name, which `visible` may not list
-		CheckVisibleSchema(enforcement.visibility, entry->ParentSchema(), "ALTER ... RENAME");
-	}
-	CheckAlterDefinition(enforcement, info, *entry);
-	if (info.type != AlterType::SET_COMMENT && info.type != AlterType::SET_COLUMN_COMMENT) {
-		// a comment never fails on what depends on the entry
-		CheckDependents(enforcement, *entry, "ALTER");
-	}
-}
-
-void CheckDrop(EnforcementContext &enforcement, DropInfo &info, const string &catalog,
-               optional_ptr<CatalogEntry> entry) {
-	if (!enforcement.visibility.Restricts()) {
-		return;
-	}
-	if (info.cascade) {
-		if (!enforcement.visibility.CatalogFullyVisible(catalog)) {
-			PolicyError::Refuse("DROP ... CASCADE", "it could drop or name objects that are not visible");
+	case LogicalOperatorType::LOGICAL_RESET: {
+		auto &reset = op.Cast<LogicalReset>();
+		auto set_type = SetPathTypeOf(reset.name, reset.scope);
+		if (set_type) {
+			CheckReset(enforcement.visibility, *set_type);
 		}
-		return;
+		break;
 	}
-	if (entry && info.type != CatalogType::SCHEMA_ENTRY) {
-		CheckDependents(enforcement, *entry, "DROP");
-	}
-}
-
-void CheckSetting(EnforcementContext &enforcement, const string &name, SetScope scope,
-                  optional_ptr<const Value> value) {
-	if (!enforcement.visibility.Restricts() || scope == SetScope::VARIABLE || !value || value->IsNull()) {
-		return;
-	}
-	auto option = DBConfig::GetOptionByName(Identifier(name));
-	if (!option) {
-		return;
-	}
-	bool schema = StringUtil::CIEquals(option->name, "schema");
-	if (schema || StringUtil::CIEquals(option->name, "search_path")) {
-		CheckSearchPath(enforcement.visibility, value->ToString(), schema);
+	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+		CheckCreate(enforcement, op.Cast<LogicalCreateIndex>().table.ParentSchema(), CatalogType::INDEX_ENTRY);
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		CheckCreate(enforcement, op.Cast<LogicalCreateTable>().info->schema, CatalogType::TABLE_ENTRY);
+		break;
+	case LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
+	case LogicalOperatorType::LOGICAL_CREATE_VIEW:
+	case LogicalOperatorType::LOGICAL_CREATE_SCHEMA:
+	case LogicalOperatorType::LOGICAL_CREATE_MACRO:
+	case LogicalOperatorType::LOGICAL_CREATE_TYPE:
+		CheckCreate(enforcement, op.Cast<LogicalCreate>());
+		break;
+	case LogicalOperatorType::LOGICAL_ALTER:
+		CheckAlter(enforcement, *op.Cast<LogicalAlter>().info);
+		break;
+	case LogicalOperatorType::LOGICAL_DROP:
+		CheckDrop(enforcement, *op.Cast<LogicalDrop>().info);
+		break;
+	default:
+		break;
 	}
 }
 
 void CheckSessionPath(Visibility &visibility) {
 	auto &context = visibility.GetContext();
 	auto &search_path = *ClientData::Get(context).catalog_search_path;
-	auto check = [&](CatalogSearchEntry entry, const string &what) {
-		if (entry.GetCatalog().empty()) {
-			entry.SetCatalog(DatabaseManager::GetDefaultDatabase(context));
-		}
-		auto found =
-		    Catalog::GetSchema(context, entry.GetCatalog(), entry.GetSchemaPath(), OnEntryNotFound::RETURN_NULL);
-		if (found && !visibility.IsVisible(*found)) {
+	auto check = [&](const CatalogSearchEntry &entry, const string &what) {
+		if (PathHidden(visibility, entry)) {
 			PolicyError::InvalidSetting(StringUtil::Format(
 			    "%s %s is not visible: list it, or USE a visible schema first", what, entry.ToString()));
 		}
 	};
-	check(search_path.GetDefault(), "the current schema");
-	for (auto &entry : search_path.GetSetPaths()) {
-		check(entry, "the search path entry");
+	check(PathEntry(context, {search_path.GetDefault()}, 0), "the current schema");
+	auto &paths = search_path.GetSetPaths();
+	for (idx_t i = 0; i < paths.size(); i++) {
+		check(PathEntry(context, paths, i), "the search path entry");
 	}
 }
 
