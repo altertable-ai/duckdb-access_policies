@@ -15,9 +15,21 @@ void PolicyError::InvalidSetting(const string &message) {
 	throw InvalidInputException("Invalid value for \"%s\": %s", ACCESS_POLICIES_SETTING, message);
 }
 
+bool PolicyError::IsUnrecoverable(const ErrorData &error) {
+	switch (error.Type()) {
+	case ExceptionType::INTERRUPT:
+	case ExceptionType::OUT_OF_MEMORY:
+	case ExceptionType::FATAL:
+	case ExceptionType::INTERNAL:
+		return true;
+	default:
+		return false;
+	}
+}
+
 void PolicyError::RethrowBind(std::exception &ex, const string &what) {
 	ErrorData error(ex);
-	if (error.Type() == ExceptionType::PERMISSION || error.Type() == ExceptionType::INTERRUPT) {
+	if (error.Type() == ExceptionType::PERMISSION || IsUnrecoverable(error)) {
 		throw;
 	}
 	throw BinderException(Format("cannot apply %s: %s", what, error.RawMessage()));

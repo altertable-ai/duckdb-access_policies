@@ -271,17 +271,41 @@ static Value RequestValue(idx_t index, const DuckLakeTableRequest &request) {
 	                                     std::move(at_version), std::move(at_time)});
 }
 
+//! A common table expression that reads a metadata table of the catalog
+struct MetadataCTE {
+	const char *name;
+	const char *metadata_table;
+	//! comments are stored as tags named "comment": they are not tags for the policies
+	bool tags;
+};
+
+//! The common table expressions `ctes`, over the metadata tables of `ducklake`
+static string MetadataCTEs(ClientContext &context, AttachedDatabase &ducklake, const vector<MetadataCTE> &ctes) {
+	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
+	string result;
+	for (auto &cte : ctes) {
+		result += StringUtil::Format("%s AS (FROM %s%s%s),\n", cte.name, prefix, cte.metadata_table,
+		                             cte.tags ? " WHERE key <> 'comment'" : "");
+	}
+	return result;
+}
+
+//! The schema version of the transaction ($1): one it made itself is not in the metadata, so nothing is found at it
+static Value SchemaVersionParameter(ClientContext &context, AttachedDatabase &ducklake) {
+	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
+	return schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
+	                                : Value(LogicalType::BIGINT);
+}
+
 //! The common table expressions that READ_TAGS_SQL reads: the metadata tables of the catalog, and the requests ($2)
 static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake) {
-	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
-	auto table = [&](const char *name, const char *metadata_table, const char *filter) {
-		return StringUtil::Format("%s AS (FROM %s%s%s),\n", name, prefix, metadata_table, filter);
-	};
-	// comments are stored as tags named "comment": they are not tags for the policies
-	return table("snapshots", "ducklake_snapshot", "") + table("schemas", "ducklake_schema", "") +
-	       table("tables", "ducklake_table", "") + table("columns", "ducklake_column", "") +
-	       table("table_tags", "ducklake_tag", " WHERE key <> 'comment'") +
-	       table("column_tags", "ducklake_column_tag", " WHERE key <> 'comment'") +
+	return MetadataCTEs(context, ducklake,
+	                    {{"snapshots", "ducklake_snapshot", false},
+	                     {"schemas", "ducklake_schema", false},
+	                     {"tables", "ducklake_table", false},
+	                     {"columns", "ducklake_column", false},
+	                     {"table_tags", "ducklake_tag", true},
+	                     {"column_tags", "ducklake_column_tag", true}}) +
 	       StringUtil::Format("requests AS (SELECT unnest($2::%s[], recursive := true)),\n", RequestType().ToString());
 }
 
@@ -444,10 +468,7 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	for (idx_t i = 0; i < tables.size(); i++) {
 		requests.push_back(RequestValue(i, tables[i]));
 	}
-	// the transaction's schema version: one it made itself is not in the metadata, so nothing is found at it
-	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
-	vector<Value> parameters {schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
-	                                                   : Value(LogicalType::BIGINT),
+	vector<Value> parameters {SchemaVersionParameter(context, ducklake),
 	                          Value::LIST(RequestType(), std::move(requests))};
 
 	auto sql = "WITH RECURSIVE\n" + ReadTagsInputs(context, ducklake) + READ_TAGS_SQL;
@@ -489,17 +510,15 @@ SELECT false, NULL, NULL, NULL FROM current_snapshot WHERE snapshot_id IS NULL
 )";
 
 vector<DuckLakeEntryTags> DuckLakeMetadata::ReadEntryTags(ClientContext &context, AttachedDatabase &ducklake) {
-	auto prefix = GetMetadataLocation(context, ducklake).Prefix();
-	auto table = [&](const char *name, const char *metadata_table, const char *filter) {
-		return StringUtil::Format("%s AS (FROM %s%s%s),\n", name, prefix, metadata_table, filter);
-	};
-	// comments are stored as tags named "comment": they are not tags for the policies
-	auto sql = "WITH " + table("snapshots", "ducklake_snapshot", "") + table("schemas", "ducklake_schema", "") +
-	           table("tables", "ducklake_table", "") + table("views", "ducklake_view", "") +
-	           table("entry_tags", "ducklake_tag", " WHERE key <> 'comment'") + READ_ENTRY_TAGS_SQL;
-	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
-	vector<Value> parameters {schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
-	                                                   : Value(LogicalType::BIGINT)};
+	auto sql = "WITH " +
+	           MetadataCTEs(context, ducklake,
+	                        {{"snapshots", "ducklake_snapshot", false},
+	                         {"schemas", "ducklake_schema", false},
+	                         {"tables", "ducklake_table", false},
+	                         {"views", "ducklake_view", false},
+	                         {"entry_tags", "ducklake_tag", true}}) +
+	           READ_ENTRY_TAGS_SQL;
+	vector<Value> parameters {SchemaVersionParameter(context, ducklake)};
 	auto catalog_name = ducklake.GetName().GetIdentifierName();
 	auto what = StringUtil::Format("the tags of DuckLake catalog \"%s\"", catalog_name);
 	vector<DuckLakeEntryTags> result;

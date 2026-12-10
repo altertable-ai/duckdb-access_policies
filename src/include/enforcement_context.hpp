@@ -11,6 +11,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "hidden_names.hpp"
 #include "path_guard.hpp"
 #include "policy_config.hpp"
 #include "policy_resolver.hpp"
@@ -20,19 +21,19 @@ namespace duckdb {
 
 struct EnforcementContext {
 	EnforcementContext(ClientContext &context_p, shared_ptr<const AccessPolicies> policies_p)
-	    : context(context_p), policies(std::move(policies_p)), paths(context), resolver(context, *policies) {
-		if (policies->visible) {
-			visibility = make_uniq<Visibility>(context, policies->visible);
-			paths.SetVisibility(*visibility);
-		}
+	    : context(context_p), policies(std::move(policies_p)),
+	      visibility(policies->visible ? make_uniq<Visibility>(context, policies->visible) : nullptr),
+	      paths(context, visibility.get()), resolver(context, *policies) {
 	}
 
 	ClientContext &context;
 	shared_ptr<const AccessPolicies> policies;
-	PathGuard paths;
-	PolicyResolver resolver;
 	//! What the statement may see, or nullptr without `visible`
 	unique_ptr<Visibility> visibility;
+	//! With `visible`: the hidden names of the statement, from its bind to its errors
+	HiddenNamesState hidden_names;
+	PathGuard paths;
+	PolicyResolver resolver;
 };
 
 } // namespace duckdb

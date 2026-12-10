@@ -1,0 +1,57 @@
+//===----------------------------------------------------------------------===//
+//                         access_policies
+//
+// statement_names.hpp
+//
+// The names of catalog entries in a parsed statement: tables, functions, types, the targets of DDL, the schema of
+// SHOW TABLES FROM. Each one is visited where the statement stores it, so that it can be read or replaced.
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "duckdb.hpp"
+#include "duckdb/common/query_location.hpp"
+#include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
+
+namespace duckdb {
+
+class SQLStatement;
+class TableRef;
+
+//! A name of a catalog entry in a parsed statement, as written
+struct StatementName {
+	//! The kind of entry the name is looked up as: a table (or view), a scalar function, a table function, a type, a
+	//! schema, ... A DDL target has the kind of what it alters or drops
+	CatalogType type;
+	//! The name in the statement. Changing it changes the statement
+	QualifiedName &name;
+	//! Where DuckDB locates the errors of the name, if it does
+	QueryLocation location;
+	//! Whether the name resolves as the session resolves names, and may be replaced by another one. It doesn't in the
+	//! bodies of macros, which DuckDB stores as written; nor when it may name a CTE (a table without its schema); nor
+	//! in the definitions that DuckDB binds in another schema (views, table columns, ALTER TABLE) unless it names its
+	//! catalog
+	bool replaceable;
+	//! For a name without a schema that DuckDB looks up in a schema of its own (the table of a foreign key): that
+	//! schema
+	optional_ptr<const QualifiedName> schema;
+	//! The target of DROP or ALTER ... IF EXISTS: a missing one makes the statement do nothing
+	bool missing_ok = false;
+};
+
+//! Called on each name; returns whether it changed the name
+using StatementNameVisitor = std::function<bool(StatementName &name)>;
+
+namespace StatementNames {
+
+//! Visits the names of catalog entries of the statement, then those of the table references given (the references
+//! that table functions replace themselves with)
+void Visit(SQLStatement &statement, const StatementNameVisitor &visit);
+void Visit(TableRef &ref, const StatementNameVisitor &visit);
+//! The SHOW and DESCRIBE references of the statement
+vector<reference<ShowRef>> Shows(SQLStatement &statement);
+
+} // namespace StatementNames
+
+} // namespace duckdb

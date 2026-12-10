@@ -903,6 +903,7 @@ SDKROOT=$(xcrun --show-sdk-path) make tidy-check
 
 Tests are [sqllogictest](https://duckdb.org/dev/sqllogictest/intro.html) files in `test/sql/`. `make test` runs each
 of them twice: as is, then with `test/configs/optimizer_off.json`, which turns the optimizer off on every connection.
+`test/sql/setup/visibility.test_template` creates the objects and the connection of the `visible` tests.
 `test/sql/setup/ducklake_users.test_template` attaches a DuckLake catalog and prepares statements that tag and untag
 columns by writing to its metadata tables.
 
@@ -918,7 +919,13 @@ columns by writing to its metadata tables.
 | `h_snapshots.test` | tables resolved at the snapshot the transaction reads, renames, time zones of `AT (TIMESTAMP)` |
 | `i_time_travel.test` | `AT (TIMESTAMP)` reads refused when the snapshot DuckLake reads can't be told |
 | `j_metadata_connection.test` | macros, global settings and secrets don't change how the metadata is read |
-| `k_visibility.test` | `visible`: lookups and their errors (each hidden case next to the same missing case), listings, table functions, DDL, `USE` and `search_path`, the policies' own setting |
+| `k_visibility.test` | `visible`: validation, visible objects working, policies reading hidden tables |
+| `k_visibility_lookups.test` | `visible`: every way to name a hidden object fails as for a missing one (each hidden case next to the same missing case), without suggestions |
+| `k_visibility_listings.test` | `visible`: catalog listings, table functions, the policies' own setting |
+| `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
+| `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path` |
+| `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
+| `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden |
 | `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files |
 
 ### Layout

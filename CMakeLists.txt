@@ -29,8 +29,13 @@ set(EXTENSION_SOURCES
     src/enforcement/policy_guard.cpp
     src/enforcement/policy_resolver.cpp
     src/enforcement/session_state.cpp
+    src/enforcement/hidden_names.cpp
+    src/enforcement/own_setting.cpp
+    src/enforcement/statement_names.cpp
+    src/enforcement/type_oids.cpp
+    src/enforcement/upstream_compat.cpp
     src/enforcement/visibility.cpp
-    src/enforcement/visibility_errors.cpp
+    src/enforcement/visibility_guard.cpp
     src/extension/access_policies_extension.cpp
     src/functions/policy_functions.cpp
     src/guards/function_rules.cpp

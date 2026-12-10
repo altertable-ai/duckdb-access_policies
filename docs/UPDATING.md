@@ -14,3 +14,23 @@ move to newer versions:
 # API changes
 The extension uses DuckDB's internal C++ API, which changes between versions without a change log. When a bump breaks
 the build, the history of the header that changed and DuckDB's release notes usually show what replaced it.
+
+# Behavior copied from DuckDB
+With `visible`, a hidden object must fail exactly as a missing one, so a few errors and binding steps of DuckDB are
+reproduced where the extension raises them itself. They are all in `src/enforcement/upstream_compat.cpp`, each next to
+the DuckDB function it copies. After a bump, compare each with its source:
+
+| Copy | DuckDB source |
+|------|---------------|
+| `MissingSchemaOfEntry` | `Catalog::LookupEntry` (`catalog.cpp`) |
+| `NotACatalogOrSchema` | `DuckCatalog::CreateSchema` (`duck_catalog.cpp`) |
+| `MissingSearchPath` | `CatalogSearchPath::Set` (`catalog_search_path.cpp`) |
+| `MissingShowSetting` | `Binder::Bind(ShowRef)` (`bind_showref.cpp`) |
+| `MissingCatalog` | `Catalog::GetCatalog` (`catalog.cpp`), DuckLake's `base_metadata_function.cpp` |
+| `WithoutSuggestions` | `StringUtil::CandidatesErrorMessage` (`string_util.cpp`) |
+| `ViewSearchPath` | `Binder::BindView` (`bind_create.cpp`) |
+| `BindTableDefinition` | `Binder::BindCreateTableInfo` (`bind_create_table.cpp`) |
+| `BuiltInTypeOid` | `DuckDBTypesFunction` (`duckdb_types.cpp`) |
+
+The `test/sql/k_visibility*.test` files compare each of these errors with the one DuckDB raises for a missing object: a
+difference after a bump fails there.

@@ -236,12 +236,8 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context, optional_ptr<Vi
 	return result;
 }
 
-PathGuard::PathGuard(ClientContext &context_p) : context(context_p) {
-}
-
-void PathGuard::SetVisibility(Visibility &visibility_p) {
-	visibility = &visibility_p;
-	closed.reset();
+PathGuard::PathGuard(ClientContext &context_p, optional_ptr<Visibility> visibility_p)
+    : context(context_p), visibility(visibility_p) {
 }
 
 const vector<ClosedPath> &PathGuard::ClosedPaths() {

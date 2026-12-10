@@ -73,7 +73,8 @@ struct RowFilterPolicy {
 	PolicyExpression filter;
 };
 
-//! The objects a connection may see (the `visible` allow-list), as keys of their names
+//! The objects a connection may see (the `visible` allow-list, with the system and temp catalogs), as keys of their
+//! names. Visibility adds the tables and views that the tag selectors select
 struct VisibleObjects {
 	//! Keys (QualifiedObjectName::Key) of the listed catalogs, schemas (catalog.schema) and entries
 	//! (catalog.schema.name): visible with everything in them
@@ -89,7 +90,7 @@ struct VisibleObjects {
 	//! Lists a catalog (1 part), schema (2 parts) or entry (3 parts)
 	void Add(const vector<string> &parts);
 
-	//! Whether the names listed make it visible. Tags, and the catalogs that are always visible, are not considered
+	//! Whether the names listed make it visible
 	bool CatalogListed(const string &catalog) const;
 	bool SchemaListed(const string &catalog, const string &schema) const;
 	bool EntryListed(const string &catalog, const string &schema, const string &name) const;

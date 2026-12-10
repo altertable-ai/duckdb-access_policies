@@ -1,0 +1,91 @@
+# name: test/sql/k_visibility_writes.test
+# description: K. `visible`: writes and DDL whose policies or dependents are hidden
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K8: writes and DDL whose policies or dependents are hidden. COPY FROM a hidden table fails as for a missing one,
+# without naming its policies; a DROP, an ALTER or a write that an object the session can't see depends on is refused
+# without naming it (only that some object depends on it can be told)
+statement ok
+CREATE TABLE memory.main.pk(id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO memory.main.pk VALUES (1), (2)
+
+statement ok
+CREATE SEQUENCE memory.vis.dep_seq
+
+statement ok
+CREATE TYPE memory.vis.dep_type AS ENUM ('x')
+
+statement ok
+CREATE TABLE memory.main.hid_dep(id INTEGER DEFAULT nextval('memory.vis.dep_seq'), c memory.vis.dep_type,
+                                 r INTEGER REFERENCES memory.main.pk(id))
+
+statement ok
+INSERT INTO memory.main.hid_dep VALUES (1, 'x', 1)
+
+statement ok
+CREATE SEQUENCE memory.vis.vdep_seq
+
+statement ok
+CREATE TABLE memory.vis.vdep(id INTEGER DEFAULT nextval('memory.vis.vdep_seq'))
+
+statement ok con_k8
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.pk"]}, {"schemas": ["memory.vis"]}],
+  "masks": [{"name": "salary_mask", "columns": ["memory.main.secret.salary"], "default": "NULL"},
+            {"name": "dep_mask", "columns": ["memory.main.hid_dep.r"], "default": "NULL"}]}$$
+
+statement error con_k8
+COPY memory.main.secret FROM '__TEST_DIR__/k8.csv'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+DROP SEQUENCE memory.vis.dep_seq
+----
+<REGEX>:Permission Error: access_policies: DROP on sequence memory\.vis\.dep_seq is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+DROP TYPE memory.vis.dep_type
+----
+<REGEX>:Permission Error: access_policies: DROP on type memory\.vis\.dep_type is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+DROP TABLE memory.main.pk
+----
+<REGEX>:Permission Error: access_policies: DROP on table memory\.main\.pk is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+ALTER TABLE memory.main.pk RENAME COLUMN id TO id2
+----
+<REGEX>:Permission Error: access_policies: ALTER on table memory\.main\.pk is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+DELETE FROM memory.main.pk WHERE id = 1
+----
+<REGEX>:Permission Error: access_policies: DELETE on table memory\.main\.pk is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k8
+UPDATE memory.main.pk SET id = 3 WHERE id = 2
+----
+<REGEX>:Permission Error: access_policies: UPDATE on table memory\.main\.pk is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+# an insert into the referenced table can't break the foreign key, so it tells nothing, and works
+statement ok con_k8
+INSERT INTO memory.main.pk VALUES (9)
+
+# dependents the session sees are named, as by stock DuckDB
+statement error con_k8
+DROP SEQUENCE memory.vis.vdep_seq
+----
+<REGEX>:Dependency Error: .*vdep.*
+
+statement ok con_k8
+DROP TABLE memory.vis.vdep
+
+statement ok con_k8
+DROP SEQUENCE memory.vis.vdep_seq

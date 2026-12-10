@@ -38,7 +38,7 @@ public:
 	//! Refuses a write or DDL on a table that a policy protects
 	static void CheckWrite(EnforcementContext &enforcement, const WriteCheck &write);
 	//! Refuses any use of a table of the metadata catalog of a DuckLake catalog
-	static void CheckNotMetadata(ClientContext &context, TableCatalogEntry &table, const string &what);
+	static void CheckNotMetadata(EnforcementContext &enforcement, TableCatalogEntry &table, const string &what);
 };
 
 } // namespace duckdb

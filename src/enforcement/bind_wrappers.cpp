@@ -22,8 +22,7 @@ namespace duckdb {
 // calls the callback of its slot. The wrapper only depends on its own address, so functions that other extensions
 // copy from the catalog after it was wrapped still reach their original callback.
 static constexpr idx_t TABLE_SLOT_COUNT = 1024;
-//! Only the few refused scalar functions, and those `visible` checks, are wrapped (see
-//! FunctionRules::RefusedScalarFunctions and VisibilityRules::CheckedScalarFunctions)
+//! Only the few scalar functions that have a rule are wrapped (see FunctionRules::ScalarFunctionsWithRules)
 static constexpr idx_t SCALAR_SLOT_COUNT = 16;
 
 namespace {
@@ -166,7 +165,7 @@ static unique_ptr<TableRef> GuardedBindReplace(ClientContext &context, TableFunc
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (result && input.binder && enforcement && enforcement->visibility) {
 		// the errors of what the replacement names are located in its own SQL
-		enforcement->visibility->AddReplacement(result->Copy());
+		enforcement->hidden_names.replacements.push_back(result->Copy());
 	}
 	return result;
 }
@@ -184,8 +183,7 @@ static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input
 	if (enforcement) {
 		auto name = input.GetBoundFunction().GetName().GetIdentifierName();
 		FunctionRules::Check(FunctionKind::SCALAR, enforcement->paths, name, {}, {});
-		auto &checked = VisibilityRules::CheckedScalarFunctions();
-		if (enforcement->visibility && std::find(checked.begin(), checked.end(), name) != checked.end()) {
+		if (enforcement->visibility) {
 			VisibilityRules::CheckScalar(input);
 		}
 	}
@@ -230,10 +228,7 @@ static void WrapTableFunctions(Guards &guards, SchemaCatalogEntry &schema) {
 }
 
 static void WrapScalarFunctions(Guards &guards, DatabaseInstance &db, SchemaCatalogEntry &schema) {
-	auto names = FunctionRules::RefusedScalarFunctions();
-	auto &checked = VisibilityRules::CheckedScalarFunctions();
-	names.insert(names.end(), checked.begin(), checked.end());
-	for (auto &name : names) {
+	for (auto &name : FunctionRules::ScalarFunctionsWithRules()) {
 		auto entry = schema.GetEntry(CatalogTransaction::GetSystemTransaction(db), CatalogType::SCALAR_FUNCTION_ENTRY,
 		                             Identifier(name));
 		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {

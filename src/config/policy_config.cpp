@@ -395,6 +395,9 @@ static shared_ptr<const VisibleObjects> ParseVisible(const JSONValue &value) {
 	if (index == 0) {
 		PolicyError::InvalidSetting("\"visible\" cannot be empty");
 	}
+	// built-in functions, and what the session creates for itself
+	result->Add({SYSTEM_CATALOG});
+	result->Add({TEMP_CATALOG});
 	return std::move(result);
 }
 

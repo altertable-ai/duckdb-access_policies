@@ -185,8 +185,7 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 			                     get.parameters, get.named_parameters);
 			continue;
 		}
-		StatementGuard::CheckNotMetadata(enforcement.context, *table,
-		                                 "reading table " + table->name.GetIdentifierName());
+		StatementGuard::CheckNotMetadata(enforcement, *table, "reading table " + table->name.GetIdentifierName());
 		optional<TableVersion> version;
 		if (get.at_clause) {
 			version = TableVersion::Parse(enforcement.context, get.at_clause->Unit().GetIdentifierName(),

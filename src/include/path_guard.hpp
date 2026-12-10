@@ -27,7 +27,8 @@ struct ClosedPath {
 //! statement of a connection with policies can attach or detach a database
 class PathGuard {
 public:
-	explicit PathGuard(ClientContext &context);
+	//! With `visible` (`visibility` given), the errors don't name the catalogs that are not visible
+	PathGuard(ClientContext &context, optional_ptr<Visibility> visibility);
 
 	//! Throws when `path`, or any path the glob pattern `path` can match, is a closed path or lies under one.
 	//! `what` names the operation in the error
@@ -35,8 +36,6 @@ public:
 	//! Checks every string found in the value, including inside lists and structs. Refuses a value of a type that could
 	//! carry a path in a form this cannot read (VARIANT, BLOB, ...)
 	void CheckValue(const Value &value, const string &what);
-	//! With `visible`: the errors don't name the catalogs that are not visible
-	void SetVisibility(Visibility &visibility);
 
 private:
 	const vector<ClosedPath> &ClosedPaths();

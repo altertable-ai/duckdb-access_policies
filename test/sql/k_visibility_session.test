@@ -1,0 +1,141 @@
+# name: test/sql/k_visibility_session.test
+# description: K. `visible`: USE, SET schema and SET search_path
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K6: USE, SET schema and SET search_path can't switch to a hidden catalog or schema, and fail as for a missing one
+statement error con_v
+USE nosuchdb
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "nosuchdb" found\.\n?
+
+statement error con_v
+USE hiddendb
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hiddendb" found\.\n?
+
+statement error con_v
+USE memory.nosuch
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory\.nosuch" found\.\n?
+
+statement error con_v
+USE memory.hid
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory\.hid" found\.\n?
+
+statement error con_v
+SET schema = 'nosuch'
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "nosuch" found\.\n?
+
+statement error con_v
+SET schema = 'hid'
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hid" found\.\n?
+
+statement error con_v
+SET search_path = 'memory.vis,memory.nosuch'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "memory\.nosuch" found\.\n?
+
+statement error con_v
+SET search_path = 'memory.vis,memory.hid'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "memory\.hid" found\.\n?
+
+statement ok con_v
+SET search_path = 'memory.vis,memory.main'
+
+query I con_v
+SELECT count(*) FROM ok
+----
+1
+
+statement ok con_v
+RESET search_path
+
+# the policies are not readable: the setting fails, and is listed, as an unknown one
+statement error con_v
+SELECT current_setting('nosuch_setting')
+----
+<REGEX>:Catalog Error: unrecognized configuration parameter "nosuch_setting"\n\n
+
+statement error con_v
+SELECT current_setting('access_policies')
+----
+<REGEX>:Catalog Error: unrecognized configuration parameter "access_policies"\n\n
+
+statement error con_v
+SHOW nosuch_setting
+----
+<REGEX>:Catalog Error: Table with name nosuch_setting does not exist!\n\nLINE 1: SHOW nosuch_setting\n {22}\^+\n?
+
+statement error con_v
+SHOW access_policies
+----
+<REGEX>:Catalog Error: Table with name access_policies does not exist!\n\nLINE 1: SHOW access_policies\n {22}\^+\n?
+
+# with show_behavior = 'setting', SHOW only shows settings
+statement ok
+SET GLOBAL show_behavior = 'setting'
+
+statement error con_v
+SHOW nosuch_setting
+----
+<REGEX>:Catalog Error: Setting with name "nosuch_setting" does not exist\n?
+
+statement error con_v
+SHOW access_policies
+----
+<REGEX>:Catalog Error: Setting with name "access_policies" does not exist\n?
+
+statement ok
+RESET GLOBAL show_behavior
+
+query I con_v
+SELECT count(*) FROM duckdb_settings() WHERE name = 'access_policies'
+----
+0
+
+query I con_plain
+SELECT count(*) FROM duckdb_settings() WHERE name = 'access_policies'
+----
+1
+
+statement ok con_principal
+SET access_policies = '{"principal": "ann", "visible": [{"catalogs": ["memory"]}]}'
+
+query T con_principal
+SELECT access_policies_principal()
+----
+ann
+
+# `visible` is set only where the connection's current schema, and its search path, are visible
+statement error con_k6_main
+SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+----
+<REGEX>:Invalid Input Error: Invalid value for "access_policies": the current schema memory\.main is not visible: list it, or USE a visible schema first\n?
+
+statement ok con_k6_vis
+USE memory.vis
+
+statement ok con_k6_vis
+SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+
+query I con_k6_vis
+SELECT count(*) FROM ok
+----
+1
+
+# the first entry of the search path is the current schema
+statement ok con_k6_path
+SET search_path = 'memory.vis,memory.hid'
+
+statement error con_k6_path
+SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+----
+<REGEX>:Invalid Input Error: Invalid value for "access_policies": the search path entry memory\.hid is not visible: list it, or USE a visible schema first\n?

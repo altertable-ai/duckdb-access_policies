@@ -4,7 +4,8 @@
 #include "bind_wrappers.hpp"
 #include "enforcement_context.hpp"
 #include "policy_errors.hpp"
-#include "visibility_errors.hpp"
+#include "hidden_names.hpp"
+#include "visibility_guard.hpp"
 
 namespace duckdb {
 
@@ -64,7 +65,7 @@ void AccessPoliciesState::Latch(ClientContext &context, const Value &value) {
 	auto parsed = AccessPolicies::Parse(context, StringValue::Get(value));
 	if (parsed->visible) {
 		Visibility visibility(context, parsed->visible);
-		VisibilityLookups::CheckSessionPath(context, visibility);
+		VisibilityGuard::CheckSessionPath(context, visibility);
 	}
 	policies = std::move(parsed);
 }
@@ -85,7 +86,7 @@ bool AccessPoliciesState::CanRequestRebind() {
 
 RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQLStatement &statement,
                                                      ErrorData &error) {
-	if (pending_error || error.Type() != ExceptionType::CATALOG) {
+	if (pending_error) {
 		// the rebind raised the pending error: it is final
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
@@ -93,16 +94,8 @@ RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQL
 	if (!enforcement || !enforcement->visibility) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	auto &visibility = *enforcement->visibility;
-	// the names that were replaced before binding (ALTER ... IF EXISTS of a hidden entry)
-	auto restored = VisibilityErrors::Restore(error, visibility.Replaced());
-	auto rewritten = VisibilityErrors::BindWithoutHidden(context, visibility, statement).error;
-	if (!rewritten) {
-		rewritten = VisibilityErrors::Rewrite(context, visibility, statement, restored);
-	}
-	if (!rewritten && restored.RawMessage() != error.RawMessage()) {
-		rewritten = std::move(restored);
-	}
+	auto rewritten =
+	    HiddenNames::Rewrite(context, *enforcement->visibility, statement, enforcement->hidden_names, error);
 	if (!rewritten) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}

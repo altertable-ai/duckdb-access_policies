@@ -37,8 +37,8 @@ public:
 	//! The enforcement context lives for one statement
 	void StatementBegin(ClientContext &context) override;
 	void QueryEnd() override;
-	//! With `visible`, catalog errors are raised again on a rebind: without suggestions, and for hidden entries as for
-	//! missing ones
+	//! With `visible`, the errors of a statement that names hidden objects are raised again on a rebind, as for missing
+	//! ones (HiddenNames::Rewrite)
 	bool CanRequestRebind() override;
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override;
 	//! Throws the error that OnPlanningError kept for the rebind, if any
