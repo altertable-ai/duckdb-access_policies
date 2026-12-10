@@ -1175,6 +1175,18 @@ SELECT count(*) FROM secret
 statement ok con_v
 DROP TABLE temp.main.secret
 
+# the plan of a visible table doesn't name the hidden tables that its policies read
+query II con_v
+EXPLAIN SELECT * FROM memory.main.customers
+----
+physical_plan	<!REGEX>:.*(secret|acl).*
+
+# it shows which policies apply, without their names: the policies are not readable
+query II con_v
+EXPLAIN SELECT * FROM memory.main.customers
+----
+physical_plan	<REGEX>:.*access_policies: memory\.main\.customers \(row filters\).*
+
 # K6: USE, SET schema and SET search_path can't switch to a hidden catalog or schema, and fail as for a missing one
 statement error con_v
 USE nosuchdb

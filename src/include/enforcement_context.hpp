@@ -23,6 +23,7 @@ struct EnforcementContext {
 	    : context(context_p), policies(std::move(policies_p)), paths(context), resolver(context, *policies) {
 		if (policies->visible) {
 			visibility = make_uniq<Visibility>(context, policies->visible);
+			paths.SetVisibility(*visibility);
 		}
 	}
 

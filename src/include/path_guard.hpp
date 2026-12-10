@@ -14,6 +14,8 @@
 
 namespace duckdb {
 
+class Visibility;
+
 struct ClosedPath {
 	//! The path, normalized: absolute, lowercased, and remote paths without their scheme
 	string path;
@@ -33,11 +35,14 @@ public:
 	//! Checks every string found in the value, including inside lists and structs. Refuses a value of a type that could
 	//! carry a path in a form this cannot read (VARIANT, BLOB, ...)
 	void CheckValue(const Value &value, const string &what);
+	//! With `visible`: the errors don't name the catalogs that are not visible
+	void SetVisibility(Visibility &visibility);
 
 private:
 	const vector<ClosedPath> &ClosedPaths();
 
 	ClientContext &context;
+	optional_ptr<Visibility> visibility;
 	optional<vector<ClosedPath>> closed;
 };
 

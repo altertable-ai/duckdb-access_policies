@@ -235,10 +235,12 @@ void PlanProtection::ProtectScan(const PendingScan &pending, vector<PendingScan>
 	}
 
 	unique_ptr<LogicalOperator> source = std::move(slot);
+	// with `visible`, the policies are not readable: the plan doesn't name them
+	bool named = !enforcement.visibility;
 	vector<string> applied;
 	if (!table.row_filters.empty()) {
 		source = ApplyRowFilters(std::move(source), pending, table, columns, next_level);
-		applied.push_back("row filters: " + FilterNames(table));
+		applied.push_back(named ? "row filters: " + FilterNames(table) : "row filters");
 	}
 
 	vector<unique_ptr<Expression>> expressions;
@@ -252,10 +254,11 @@ void PlanProtection::ProtectScan(const PendingScan &pending, vector<PendingScan>
 		auto column_name = column.name.GetIdentifierName();
 		expressions.push_back(
 		    BindMask(enforcement.context, binder, *column.mask, value, table.name + "." + column_name));
-		masked.push_back(StringUtil::Format("%s on %s", PolicyError::Names({column.mask->name}), column_name));
+		masked.push_back(named ? StringUtil::Format("%s on %s", PolicyError::Names({column.mask->name}), column_name)
+		                       : column_name);
 	}
 	if (!masked.empty()) {
-		applied.push_back("masks: " + StringUtil::Join(masked, ", "));
+		applied.push_back((named ? "masks: " : "masks on ") + StringUtil::Join(masked, ", "));
 	}
 	auto projection = make_uniq<LogicalProjection>(original_index, std::move(expressions));
 	projection->children.push_back(std::move(source));
