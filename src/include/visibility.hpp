@@ -10,6 +10,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "policy_config.hpp"
 
 namespace duckdb {
@@ -61,6 +62,16 @@ public:
 	const vector<unique_ptr<TableRef>> &Replacements() const {
 		return replacements;
 	}
+	//! The statement's CREATE, as written: DuckDB binds the definitions of views and tables with lookups of its own,
+	//! so they are bound again once the statement is bound
+	void SetDefinition(unique_ptr<CreateInfo> info);
+	optional_ptr<const CreateInfo> Definition() const {
+		return definition.get();
+	}
+	//! The error that the definition raises once the statement is bound, when a foreign key names a table that is not
+	//! visible
+	void SetDefinitionError(ErrorData error);
+	void ThrowDefinitionError();
 
 private:
 	//! Reads the tags of the catalog, if it is a DuckLake catalog and they were not read yet
@@ -72,6 +83,8 @@ private:
 	//! Keys of the catalogs whose tags were read (or that have none to read)
 	unordered_set<string> read_catalogs;
 	vector<unique_ptr<TableRef>> replacements;
+	unique_ptr<CreateInfo> definition;
+	unique_ptr<ErrorData> definition_error;
 };
 
 //! What part of a name is not visible
@@ -99,6 +112,14 @@ void CheckNameArgument(ClientContext &context, Visibility &visibility, const Val
 //! DROP looks its entry up outside the binder, so it is checked before binding. A DROP of an entry that is not
 //! visible, or in a schema or catalog that is not, fails as if the entry were missing, and with IF EXISTS does nothing
 void CheckDrop(ClientContext &context, Visibility &visibility, DropStatement &statement);
+//! Binds again, with the lookups that hide what is not visible, the definition of the view or table (column types,
+//! generated columns, CHECK constraints, defaults) that the statement creates in `schema`: a name that is not visible
+//! fails as a missing one
+void CheckDefinition(ClientContext &context, Visibility &visibility, SchemaCatalogEntry &schema);
+//! DuckDB looks the table of a foreign key up with lookups of its own. When a CREATE TABLE names one that is not
+//! visible, the statement is bound without its constraints and defaults (which DuckDB binds after foreign keys): if it
+//! binds, it then fails as if the table were missing (Visibility::ThrowDefinitionError)
+void CheckForeignKeys(ClientContext &context, Visibility &visibility, CreateTableInfo &table);
 
 } // namespace VisibilityLookups
 

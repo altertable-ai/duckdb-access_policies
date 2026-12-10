@@ -8,11 +8,17 @@
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/constraint.hpp"
+#include "duckdb/parser/constraints/foreign_key_constraint.hpp"
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/expression_binder.hpp"
+#include "duckdb/parser/statement/select_statement.hpp"
 #include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
 #include "session_state.hpp"
@@ -51,6 +57,63 @@ CatalogException HiddenEntryError(CatalogType type, const string &name) {
 	extra_info["type"] = CatalogTypeToString(type);
 	return CatalogException(extra_info,
 	                        StringUtil::Format("%s with name %s does not exist!", CatalogTypeToString(type), name));
+}
+
+//! Whether an error is the one raised for an entry that is not visible
+bool IsHiddenEntryError(const ErrorData &error) {
+	auto &extra_info = error.ExtraInfo();
+	auto subtype = extra_info.find("error_subtype");
+	return subtype != extra_info.end() && subtype->second == VisibilityLookups::HIDDEN_ENTRY_SUBTYPE;
+}
+
+//! The search path that DuckDB binds the body of a view in a schema with (Binder::BindView)
+vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema) {
+	auto &catalog = schema.ParentCatalog();
+	vector<CatalogSearchEntry> search_path;
+	search_path.push_back(CatalogSearchEntry::FromSchemaPath(catalog.GetName(), schema.GetSchemaPath()));
+	search_path.emplace_back(catalog.GetName(), Identifier(INVALID_SCHEMA), true);
+	return search_path;
+}
+
+//! Binds the definition of a table as Binder::BindCreateTableInfo does, in the same order: column types, generated
+//! columns, CHECK constraints, defaults. Foreign keys name their table outside of these, and StatementGuard checks it
+void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const CreateTableInfo &definition) {
+	auto table = unique_ptr_cast<CreateInfo, CreateTableInfo>(definition.Copy());
+	auto &columns = table->columns;
+	for (auto &column : columns.Logical()) {
+		if (column.Type().id() == LogicalTypeId::UNBOUND) {
+			binder.BindLogicalType(columns.GetColumnMutable(column.Logical()).TypeMutable());
+		}
+	}
+	vector<Identifier> names;
+	vector<LogicalType> types;
+	for (auto &column : columns.Logical()) {
+		names.push_back(column.Name());
+		types.push_back(column.Type());
+	}
+	auto table_index = binder.GenerateTableIndex();
+	binder.bind_context.AddGenericBinding(table_index, table->GetTableName(), names, types);
+	for (auto &column : columns.Logical()) {
+		if (column.Generated()) {
+			ExpressionBinder expression_binder(binder, binder.context);
+			auto expression = column.GeneratedExpression().Copy();
+			expression_binder.Bind(expression);
+		}
+	}
+	vector<unique_ptr<Constraint>> checks;
+	for (auto &constraint : table->constraints) {
+		if (constraint->type == ConstraintType::CHECK) {
+			checks.push_back(constraint->Copy());
+		}
+	}
+	binder.BindConstraints(checks, table->GetTableName(), columns);
+	vector<unique_ptr<Expression>> defaults;
+	for (auto &column : columns.Physical()) {
+		if (column.HasDefaultValue()) {
+			binder.BindDefaultValue(column, defaults, schema.ParentCatalog().GetName().GetIdentifierName(),
+			                        schema.GetSchemaPath());
+		}
+	}
 }
 
 } // namespace
@@ -122,6 +185,21 @@ bool Visibility::IsVisible(CatalogEntry &entry) {
 
 void Visibility::AddReplacement(unique_ptr<TableRef> ref) {
 	replacements.push_back(std::move(ref));
+}
+
+void Visibility::SetDefinition(unique_ptr<CreateInfo> info) {
+	definition = std::move(info);
+}
+
+void Visibility::SetDefinitionError(ErrorData error) {
+	definition_error = make_uniq<ErrorData>(std::move(error));
+}
+
+void Visibility::ThrowDefinitionError() {
+	if (definition_error) {
+		auto error = std::move(definition_error);
+		error->Throw();
+	}
 }
 
 shared_ptr<const VisibleSet> Visibility::Freeze() {
@@ -274,6 +352,72 @@ void CheckNameArgument(ClientContext &context, Visibility &visibility, const Val
 	if (part != HiddenPart::NONE) {
 		throw VisibilityErrors::MissingEntry(context, visibility, CatalogTypeToString(CatalogType::TABLE_ENTRY), name,
 		                                     part);
+	}
+}
+
+void CheckDefinition(ClientContext &context, Visibility &visibility, SchemaCatalogEntry &schema) {
+	auto definition = visibility.Definition();
+	if (!definition) {
+		return;
+	}
+	auto binder = Binder::CreateBinder(context);
+	Install(*binder, context);
+	try {
+		if (definition->type == CatalogType::VIEW_ENTRY) {
+			binder->SetCanContainNulls(true);
+			binder->EntryRetriever().SetSearchPath(ViewSearchPath(schema));
+			auto query = definition->Cast<CreateViewInfo>().query->Copy();
+			binder->Bind(*query);
+		} else if (definition->type == CatalogType::TABLE_ENTRY) {
+			auto &table = definition->Cast<CreateTableInfo>();
+			if (table.query) {
+				// DuckDB binds the query of CREATE TABLE ... AS with the statement's own lookups
+				return;
+			}
+			binder->SetSearchPath(schema.ParentCatalog(), schema.GetSchemaPath());
+			BindTableDefinition(*binder, schema, table);
+		}
+	} catch (const std::exception &ex) {
+		ErrorData error(ex);
+		if (IsHiddenEntryError(error) || MustRethrow(ex)) {
+			throw;
+		}
+		// the statement bound, so any other error is one the bind of the statement doesn't raise: a name in the
+		// definition that only binds there (a parameter of a macro, a column of the new table)
+	}
+}
+
+void CheckForeignKeys(ClientContext &context, Visibility &visibility, CreateTableInfo &table) {
+	if (table.query) {
+		return;
+	}
+	for (auto &constraint : table.constraints) {
+		if (constraint->type != ConstraintType::FOREIGN_KEY) {
+			continue;
+		}
+		auto &foreign_key = constraint->Cast<ForeignKeyConstraint>();
+		if (foreign_key.info.type != ForeignKeyType::FK_TYPE_FOREIGN_KEY_TABLE) {
+			continue;
+		}
+		// an unqualified table is looked up in the schema of the new table
+		auto written = foreign_key.referenced_table;
+		if (written.Path().empty()) {
+			written = QualifiedName(foreign_key.info.table);
+		}
+		auto name = written.Path().size() > 1 ? written : table.GetQualifiedName().WithName(written.Name());
+		auto part = FindHidden(context, visibility, name, CatalogType::TABLE_ENTRY);
+		if (part == HiddenPart::NONE) {
+			continue;
+		}
+		visibility.SetDefinitionError(ErrorData(VisibilityErrors::MissingEntry(
+		    context, visibility, CatalogTypeToString(CatalogType::TABLE_ENTRY), name, part)));
+		table.constraints.clear();
+		for (auto &column : table.columns.Physical()) {
+			if (column.HasDefaultValue()) {
+				table.columns.GetColumnMutable(column.Physical()).SetDefaultValue(nullptr);
+			}
+		}
+		return;
 	}
 }
 

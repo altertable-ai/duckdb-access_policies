@@ -1,6 +1,9 @@
 #include "policy_enforcement.hpp"
 
+#include "duckdb/parser/parsed_data/create_table_info.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/planner/operator/logical_explain.hpp"
 #include "enforcement_context.hpp"
 #include "plan_protection.hpp"
@@ -18,6 +21,17 @@ void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &stat
 		StatementGuard::CheckStatement(*enforcement, statement);
 		if (enforcement->visibility) {
 			VisibilityLookups::Install(input.binder, input.context);
+			auto &created = statement.type == StatementType::EXPLAIN_STATEMENT
+			                    ? *statement.Cast<ExplainStatement>().stmt
+			                    : statement;
+			if (created.type == StatementType::CREATE_STATEMENT) {
+				auto &info = *created.Cast<CreateStatement>().info;
+				enforcement->visibility->SetDefinition(info.Copy());
+				if (info.type == CatalogType::TABLE_ENTRY) {
+					VisibilityLookups::CheckForeignKeys(input.context, *enforcement->visibility,
+					                                    info.Cast<CreateTableInfo>());
+				}
+			}
 			if (statement.type == StatementType::DROP_STATEMENT) {
 				VisibilityLookups::CheckDrop(input.context, *enforcement->visibility, statement.Cast<DropStatement>());
 			}
@@ -35,6 +49,9 @@ void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &s
 	if (root->type == LogicalOperatorType::LOGICAL_PREPARE || root->type == LogicalOperatorType::LOGICAL_EXECUTE) {
 		// the prepared statement is planned (and checked) on its own
 		return;
+	}
+	if (enforcement->visibility) {
+		enforcement->visibility->ThrowDefinitionError();
 	}
 	PlanProtection(*enforcement, input.binder).Enforce(root);
 

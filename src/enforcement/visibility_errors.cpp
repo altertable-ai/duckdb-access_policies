@@ -12,6 +12,7 @@
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
+#include "duckdb/parser/constraints/check_constraint.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
@@ -121,6 +122,7 @@ private:
 			if (table.query) {
 				Statement(*table.query);
 			}
+			Columns(table);
 			break;
 		}
 		case CatalogType::MACRO_ENTRY:
@@ -135,6 +137,25 @@ private:
 			break;
 		default:
 			break;
+		}
+	}
+
+	//! The names in the definition of a table: the types of its columns, its generated columns, defaults and checks
+	void Columns(const CreateTableInfo &table) {
+		for (auto &column : table.columns.Logical()) {
+			if (column.Type().id() == LogicalTypeId::UNBOUND) {
+				Expression(*UnboundType::GetTypeExpression(column.Type())->Copy());
+			}
+			if (column.Generated()) {
+				Expression(*column.GeneratedExpression().Copy());
+			} else if (column.HasDefaultValue()) {
+				Expression(*column.DefaultValue().Copy());
+			}
+		}
+		for (auto &constraint : table.constraints) {
+			if (constraint->type == ConstraintType::CHECK) {
+				Expression(*constraint->Cast<CheckConstraint>().expression->Copy());
+			}
 		}
 	}
 
