@@ -33,7 +33,10 @@ struct PrivateMember {
 template struct PrivateMember<ParseFunctionMember, &TypeManager::parse_function>;
 
 //! DuckDB's parse function: the same for every database of the process
-atomic<parse_type_t> original_parse {nullptr};
+atomic<parse_type_t> &OriginalParse() {
+	static atomic<parse_type_t> original_parse {nullptr};
+	return original_parse;
+}
 
 //! When the type that DuckDB parses from `type` names a hidden type, raises DuckDB's error for that type missing
 void FailOnHiddenTypes(Visibility &visibility, const string &type) {
@@ -79,7 +82,7 @@ LogicalType GuardedParse(const string &type, ClientContext &context) {
 	if (enforcement && enforcement->visibility.Restricts()) {
 		FailOnHiddenTypes(enforcement->visibility, type);
 	}
-	return original_parse.load()(type, context);
+	return OriginalParse().load()(type, context);
 }
 
 } // namespace
@@ -91,8 +94,8 @@ void WrapParsing(DatabaseInstance &db) {
 	if (parse_function == GuardedParse) {
 		return;
 	}
-	D_ASSERT(!original_parse.load() || original_parse.load() == parse_function);
-	original_parse = parse_function;
+	D_ASSERT(!OriginalParse().load() || OriginalParse().load() == parse_function);
+	OriginalParse() = parse_function;
 	parse_function = GuardedParse;
 }
 

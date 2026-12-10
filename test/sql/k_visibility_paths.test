@@ -632,19 +632,20 @@ SELECT content LIKE '%customers%' AND content NOT LIKE '%acl%' FROM read_text('{
 ----
 true
 
-# the errors in JSON are those of missing objects too
+# the errors in JSON are those of missing objects too. DuckDB writes the keys in an order that depends on the
+# standard library, so these match the same keys and values in any order
 statement ok con_v
 SET errors_as_json = true
 
 statement error con_v
 SELECT * FROM memory.main.nosuch
 ----
-{"exception_type":"Catalog","exception_message":"Table with name nosuch does not exist!","name":"nosuch","location":"[14,18]","position":"14","type":"Table","error_subtype":"MISSING_ENTRY"}
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table with name nosuch does not exist!"|"name":"nosuch"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table with name nosuch does not exist!"|"name":"nosuch"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
 
 statement error con_v
 SELECT * FROM memory.main.secret
 ----
-{"exception_type":"Catalog","exception_message":"Table with name secret does not exist!","name":"secret","location":"[14,18]","position":"14","type":"Table","error_subtype":"MISSING_ENTRY"}
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table with name secret does not exist!"|"name":"secret"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table with name secret does not exist!"|"name":"secret"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
 
 statement error con_v
 SELECT * FROM hiddendb.main.t
