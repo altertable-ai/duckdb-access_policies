@@ -505,8 +505,8 @@ vector<DuckLakeEntryTags> DuckLakeMetadata::ReadEntryTags(ClientContext &context
 	vector<DuckLakeEntryTags> result;
 	InternalQuery(context, sql, std::move(parameters), what, [&](const ResultRow &row) {
 		if (!row.Get("snapshot_found").GetValue<bool>()) {
-			throw InvalidInputException(PolicyError::Format(
-			    "cannot read %s: the transaction changed the schema of the catalog", what));
+			throw InvalidInputException(
+			    PolicyError::Format("cannot read %s: the transaction changed the schema of the catalog", what));
 		}
 		DuckLakeEntryTags entry;
 		entry.schema = row.Get("schema_name").ToString();

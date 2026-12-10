@@ -383,7 +383,8 @@ static shared_ptr<const VisibleObjects> ParseVisible(const JSONValue &value) {
 			idx_t names = 0;
 			list->IterateArray([&](JSONValue name_value) {
 				names++;
-				auto text = GetNonEmptyString(name_value, StringUtil::Format("a name in \"%s\" of %s", selector.first, what));
+				auto text =
+				    GetNonEmptyString(name_value, StringUtil::Format("a name in \"%s\" of %s", selector.first, what));
 				result->Add(QualifiedObjectName::Parse(text, selector.second, what).parts);
 			});
 			if (names == 0) {
@@ -453,7 +454,8 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(ClientContext &context, c
 		PolicyError::InvalidSetting(StringUtil::Format("not valid JSON (%s at position %llu)", error.message,
 		                                               static_cast<uint64_t>(error.position)));
 	}
-	JSONObject members(document->GetRoot(), "the value", {"principal", "attributes", "masks", "row_filters", "visible"});
+	JSONObject members(document->GetRoot(), "the value",
+	                   {"principal", "attributes", "masks", "row_filters", "visible"});
 
 	auto result = make_shared_ptr<AccessPolicies>();
 	auto principal = members.Get("principal");

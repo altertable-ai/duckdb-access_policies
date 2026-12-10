@@ -12,6 +12,7 @@
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/tableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -21,6 +22,7 @@
 #include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
 #include "session_state.hpp"
+#include "visibility_errors.hpp"
 
 namespace duckdb {
 
@@ -53,8 +55,8 @@ CatalogException HiddenEntryError(CatalogType type, const string &name) {
 	auto extra_info = Exception::InitializeExtraInfo(VisibilityLookups::HIDDEN_ENTRY_SUBTYPE, QueryLocation());
 	extra_info["name"] = name;
 	extra_info["type"] = CatalogTypeToString(type);
-	return CatalogException(extra_info, StringUtil::Format("%s with name %s does not exist!", CatalogTypeToString(type),
-	                                                       name));
+	return CatalogException(extra_info,
+	                        StringUtil::Format("%s with name %s does not exist!", CatalogTypeToString(type), name));
 }
 
 } // namespace
@@ -67,7 +69,8 @@ bool VisibleSet::CatalogVisible(const string &catalog) const {
 }
 
 bool VisibleSet::SchemaVisible(const string &catalog, const string &schema) const {
-	return AlwaysVisible(catalog) || names->SchemaListed(catalog, schema) || tagged_schemas.count(Key({catalog, schema}));
+	return AlwaysVisible(catalog) || names->SchemaListed(catalog, schema) ||
+	       tagged_schemas.count(Key({catalog, schema}));
 }
 
 bool VisibleSet::EntryVisible(const string &catalog, const string &schema, const string &name) const {
@@ -121,6 +124,10 @@ bool Visibility::IsVisible(CatalogEntry &entry) {
 		return SchemaVisible(catalog_name, schema_name);
 	}
 	return EntryVisible(catalog_name, schema_name, entry.name.GetIdentifierName());
+}
+
+void Visibility::AddReplacement(unique_ptr<TableRef> ref) {
+	replacements.push_back(std::move(ref));
 }
 
 shared_ptr<const VisibleSet> Visibility::Freeze() {
@@ -185,23 +192,33 @@ Visibility &CurrentVisibility(ClientContext &context) {
 	return *enforcement->visibility;
 }
 
-//! Whether a name, as written, names something that is not visible: the entry, or (whether the entry exists or not)
-//! its schema or catalog. Names that don't resolve are left to DuckDB, which raises its own error
-bool NamesHidden(ClientContext &context, Visibility &visibility, const QualifiedName &written, CatalogType type) {
+} // namespace
+
+namespace VisibilityLookups {
+
+//! The schema at a path of its catalog and its (possibly nested) schema names, as DuckDB looks up an entry's schema
+static optional_ptr<SchemaCatalogEntry> LookupSchema(ClientContext &context, const QualifiedName &path) {
+	auto catalog = Catalog::GetCatalogEntry(context, path.Path().front());
+	if (!catalog) {
+		return nullptr;
+	}
+	return catalog->GetSchema(context, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, path), OnEntryNotFound::RETURN_NULL);
+}
+
+HiddenPart FindHidden(ClientContext &context, Visibility &visibility, const QualifiedName &written, CatalogType type) {
 	try {
 		CatalogEntryRetriever retriever(context);
 		if (type == CatalogType::SCHEMA_ENTRY) {
 			auto name = Binder::ResolveCatalog(retriever, written);
 			auto &catalog_name = name.Path().front();
 			if (!Catalog::GetCatalogEntry(context, catalog_name)) {
-				return false;
+				return HiddenPart::NONE;
 			}
 			if (!visibility.CatalogVisible(catalog_name.GetIdentifierName())) {
-				return true;
+				return HiddenPart::SCHEMA;
 			}
-			auto schema = Catalog::GetSchema(retriever, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, name),
-			                                 OnEntryNotFound::RETURN_NULL);
-			return schema && !visibility.IsVisible(*schema);
+			auto schema = LookupSchema(context, name);
+			return schema && !visibility.IsVisible(*schema) ? HiddenPart::ENTRY : HiddenPart::NONE;
 		}
 		auto name = Binder::BindTableName(retriever, written);
 		auto lookup = [&](CatalogType lookup_type) {
@@ -213,31 +230,33 @@ bool NamesHidden(ClientContext &context, Visibility &visibility, const Qualified
 			entry = lookup(CatalogType::TABLE_MACRO_ENTRY);
 		}
 		if (entry) {
-			return !visibility.IsVisible(*entry);
+			if (!visibility.IsVisible(entry->ParentSchema())) {
+				return HiddenPart::SCHEMA;
+			}
+			return visibility.IsVisible(*entry) ? HiddenPart::NONE : HiddenPart::ENTRY;
 		}
+		// a missing entry: its schema or catalog may be hidden
 		auto qualification = name.Parent();
 		if (qualification.Path().empty()) {
-			return false;
+			return HiddenPart::NONE;
 		}
-		auto schema = Catalog::GetSchema(retriever, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, qualification),
-		                                 OnEntryNotFound::RETURN_NULL);
+		auto schema = LookupSchema(context, qualification);
 		if (schema) {
-			return !visibility.IsVisible(*schema);
+			return visibility.IsVisible(*schema) ? HiddenPart::NONE : HiddenPart::SCHEMA;
 		}
 		auto &catalog_name = name.Catalog();
-		return !catalog_name.empty() && Catalog::GetCatalogEntry(context, catalog_name) &&
-		       !visibility.CatalogVisible(catalog_name.GetIdentifierName());
+		if (!catalog_name.empty() && Catalog::GetCatalogEntry(context, catalog_name) &&
+		    !visibility.CatalogVisible(catalog_name.GetIdentifierName())) {
+			return HiddenPart::SCHEMA;
+		}
+		return HiddenPart::NONE;
 	} catch (std::exception &ex) {
 		if (MustRethrow(ex)) {
 			throw;
 		}
-		return false;
+		return HiddenPart::NONE;
 	}
 }
-
-} // namespace
-
-namespace VisibilityLookups {
 
 void Install(Binder &binder, ClientContext &context) {
 	binder.SetCatalogLookupCallback([&context](CatalogEntry &entry) {
@@ -260,8 +279,10 @@ void CheckNameArgument(ClientContext &context, Visibility &visibility, const str
 	if (!QualifiedName::TryParse(inputs[0].ToString(), name, error)) {
 		return;
 	}
-	if (NamesHidden(context, visibility, name, CatalogType::TABLE_ENTRY)) {
-		throw HiddenEntryError(CatalogType::TABLE_ENTRY, name.Name().GetIdentifierName());
+	auto part = FindHidden(context, visibility, name, CatalogType::TABLE_ENTRY);
+	if (part != HiddenPart::NONE) {
+		throw VisibilityErrors::MissingEntry(context, visibility, CatalogTypeToString(CatalogType::TABLE_ENTRY), name,
+		                                     part);
 	}
 }
 
@@ -281,12 +302,14 @@ void CheckDrop(ClientContext &context, Visibility &visibility, DropStatement &st
 		// the statement guard refuses the others, or they drop nothing of a catalog
 		return;
 	}
-	if (!NamesHidden(context, visibility, info.GetQualifiedName(), info.type)) {
+	auto part = FindHidden(context, visibility, info.GetQualifiedName(), info.type);
+	if (part == HiddenPart::NONE) {
 		return;
 	}
 	if (info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
 		// DROP names the type it drops, a view included
-		throw HiddenEntryError(info.type, info.GetQualifiedName().Name().GetIdentifierName());
+		throw VisibilityErrors::MissingEntry(context, visibility, CatalogTypeToString(info.type),
+		                                     info.GetQualifiedName(), part);
 	}
 	// IF EXISTS: the DROP does nothing, as for a missing entry. It becomes a DEALLOCATE of a name that no prepared
 	// statement has, which DuckDB binds without looking anything up, and runs as a no-op

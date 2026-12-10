@@ -46,20 +46,21 @@ SELECT * FROM memory.main.anything
 ----
 <REGEX>:Catalog Error: Table with name .*anything.* does not exist.*
 
-# tags are read again for each statement: once untagged, the table is hidden
+# tags are read again for each statement: once untagged, the table is hidden, and so is the catalog, which no longer
+# holds anything visible: lake.orders names a schema "lake" that doesn't exist
 statement ok con2
 EXECUTE untag_table('orders', 'domain')
 
 statement error con_t
 SELECT count(*) FROM lake.orders
 ----
-<REGEX>:Catalog Error: Table with name orders does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name "lake\.orders" does not exist because schema "lake" does not exist\.\n\nLINE 1: SELECT count\(\*\) FROM lake\.orders\n                             \^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement ok con2
 EXECUTE tag_table('orders', 'domain', 'sales')
 
 # L2: in a transaction that changed the schema of the catalog, the tags can't be read: the tagged tables are hidden
-# until it commits, with the error of a missing table
+# until it commits. lake.main then holds nothing visible: its tables fail as those of a schema that doesn't exist
 statement ok con_tx
 USE lake
 
@@ -80,12 +81,12 @@ CREATE TABLE lake.scratch.tmp(x INTEGER)
 statement error con_tx
 SELECT count(*) FROM lake.main.orders
 ----
-<REGEX>:Catalog Error: Table with name orders does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name "main\.orders" does not exist because schema "main" does not exist\.\n\nLINE 1: SELECT count\(\*\) FROM lake\.main\.orders\n                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_tx
 SELECT count(*) FROM lake.main.nosuch
 ----
-<REGEX>:Catalog Error: Table with name nosuch does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name "main\.nosuch" does not exist because schema "main" does not exist\.\n\nLINE 1: SELECT count\(\*\) FROM lake\.main\.nosuch\n                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement ok con_tx
 COMMIT

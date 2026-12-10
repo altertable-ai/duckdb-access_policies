@@ -19,6 +19,7 @@ class Binder;
 class CatalogEntry;
 class DropStatement;
 class LogicalOperator;
+class TableRef;
 
 //! What is visible, frozen: usable after planning, by the filters of catalog listings at execution
 struct VisibleSet {
@@ -54,6 +55,13 @@ public:
 	//! Reads the tags of every attached DuckLake catalog that has not been read yet, and returns what is visible
 	shared_ptr<const VisibleSet> Freeze();
 
+	//! The table references that table functions replace themselves with (query, query_table): DuckDB binds them
+	//! after the statement, and locates their errors in their own SQL
+	void AddReplacement(unique_ptr<TableRef> ref);
+	const vector<unique_ptr<TableRef>> &Replacements() const {
+		return replacements;
+	}
+
 private:
 	//! Reads the tags of the catalog, if it is a DuckLake catalog and they were not read yet
 	void ReadTags(const string &catalog);
@@ -63,6 +71,16 @@ private:
 	VisibleSet visible;
 	//! Keys of the catalogs whose tags were read (or that have none to read)
 	unordered_set<string> read_catalogs;
+	vector<unique_ptr<TableRef>> replacements;
+};
+
+//! What part of a name is not visible
+enum class HiddenPart : uint8_t {
+	NONE,
+	//! The entry, in a visible schema
+	ENTRY,
+	//! Its schema or catalog, whether the entry exists or not
+	SCHEMA
 };
 
 namespace VisibilityLookups {
@@ -70,6 +88,9 @@ namespace VisibilityLookups {
 //! The `error_subtype` of the errors raised for entries that are not visible
 static constexpr const char *HIDDEN_ENTRY_SUBTYPE = "ACCESS_POLICIES_HIDDEN";
 
+//! What part of a name, as written, of an entry of `type` is not visible. A name that doesn't resolve is NONE: DuckDB
+//! raises its own error
+HiddenPart FindHidden(ClientContext &context, Visibility &visibility, const QualifiedName &written, CatalogType type);
 //! Makes the binder, and the binders it creates, treat the entries that are not visible as missing
 void Install(Binder &binder, ClientContext &context);
 //! Table functions that take a table name and look it up outside the binder (pragma_table_info, pragma_show)

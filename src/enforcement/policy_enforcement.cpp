@@ -19,8 +19,7 @@ void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &stat
 		if (enforcement->visibility) {
 			VisibilityLookups::Install(input.binder, input.context);
 			if (statement.type == StatementType::DROP_STATEMENT) {
-				VisibilityLookups::CheckDrop(input.context, *enforcement->visibility,
-				                             statement.Cast<DropStatement>());
+				VisibilityLookups::CheckDrop(input.context, *enforcement->visibility, statement.Cast<DropStatement>());
 			}
 		}
 	}

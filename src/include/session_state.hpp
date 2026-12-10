@@ -37,7 +37,8 @@ public:
 	//! The enforcement context lives for one statement
 	void StatementBegin(ClientContext &context) override;
 	void QueryEnd() override;
-	//! With `visible`, catalog errors are raised again without their suggestions, on a rebind
+	//! With `visible`, catalog errors are raised again on a rebind: without suggestions, and for hidden entries as for
+	//! missing ones
 	bool CanRequestRebind() override;
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override;
 	//! Throws the error that OnPlanningError kept for the rebind, if any
@@ -55,8 +56,8 @@ private:
 	shared_ptr<const AccessPolicies> policies;
 	//! Only used by the thread that plans the connection's queries
 	unique_ptr<EnforcementContext> enforcement;
-	//! The message and extra info of the error to raise on the rebind
-	unique_ptr<pair<string, unordered_map<string, string>>> pending_error;
+	//! The error to raise on the rebind
+	unique_ptr<ErrorData> pending_error;
 };
 
 //! The callback of the `access_policies` setting, for SET and RESET in every scope

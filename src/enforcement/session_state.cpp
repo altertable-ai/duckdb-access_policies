@@ -4,6 +4,7 @@
 #include "bind_wrappers.hpp"
 #include "enforcement_context.hpp"
 #include "policy_errors.hpp"
+#include "visibility_errors.hpp"
 
 namespace duckdb {
 
@@ -69,6 +70,7 @@ void AccessPoliciesState::StatementBegin(ClientContext &context) {
 
 void AccessPoliciesState::QueryEnd() {
 	enforcement.reset();
+	pending_error.reset();
 }
 
 bool AccessPoliciesState::CanRequestRebind() {
@@ -78,18 +80,19 @@ bool AccessPoliciesState::CanRequestRebind() {
 
 RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQLStatement &statement,
                                                      ErrorData &error) {
-	auto latched = GetPolicies();
-	if (!latched || !latched->visible || error.Type() != ExceptionType::CATALOG) {
+	if (pending_error || error.Type() != ExceptionType::CATALOG) {
+		// the rebind raised the pending error: it is final
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	auto &message = error.RawMessage();
-	auto suggestion = message.find("\nDid you mean");
-	if (suggestion == string::npos) {
+	auto enforcement = Enforcement(context);
+	if (!enforcement || !enforcement->visibility) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	auto extra_info = error.ExtraInfo();
-	extra_info.erase("candidates");
-	pending_error = make_uniq<pair<string, unordered_map<string, string>>>(message.substr(0, suggestion), extra_info);
+	auto rewritten = VisibilityErrors::Rewrite(context, *enforcement->visibility, statement, error);
+	if (!rewritten) {
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	pending_error = make_uniq<ErrorData>(std::move(*rewritten));
 	return RebindQueryInfo::ATTEMPT_TO_REBIND;
 }
 
@@ -99,7 +102,7 @@ void AccessPoliciesState::ThrowPendingError(ClientContext &context) {
 		return;
 	}
 	auto pending = std::move(state->pending_error);
-	throw CatalogException(pending->second, pending->first);
+	pending->Throw();
 }
 
 RebindQueryInfo AccessPoliciesState::OnRebindPreparedStatement(ClientContext &context,

@@ -1,7 +1,8 @@
 # name: test/sql/k_visibility.test
-# description: K. The `visible` allow-list: objects it doesn't list behave as if they didn't exist. K6 states
-# behavior that is not implemented yet, and is skipped until it is
+# description: K. The `visible` allow-list: objects it doesn't list behave as if they didn't exist
 # group: [sql]
+
+# K6 states behavior that is not implemented yet, and is skipped until it is
 
 require access_policies
 
@@ -55,6 +56,12 @@ CREATE MACRO memory.main.secret_macro(x) AS x
 
 statement ok
 CREATE SEQUENCE memory.main.secret_seq
+
+statement ok
+CREATE MACRO memory.main.secret_table() AS TABLE SELECT 1
+
+statement ok
+CREATE TYPE memory.main.secret_type AS ENUM ('a')
 
 # K0: `visible` is validated when it is set
 statement error con_k0_empty
@@ -147,115 +154,489 @@ EXECUTE count_customers
 ----
 1
 
-# K2: a hidden object can't be read, whatever names it: the error is the one of a table that doesn't exist, without
-# suggestions (with or without the position of the name: K6 asks for it)
+# K2: a hidden object can't be named, whatever the statement: its error is exactly the one that stock DuckDB raises
+# where the object was never created, position included, and suggests nothing. Each hidden case follows a missing case
 statement error con_v
 SELECT * FROM memory.main.nosuch
 ----
-<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: .*
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.nosuch\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_v
 SELECT * FROM memory.main.secret
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.secret\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM nosuch\n                      \^\^\^\^\^\^\n?
 
 statement error con_v
 SELECT * FROM secret
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM secret\n                      \^\^\^\^\^\^\n?
 
 statement error con_v
-SELECT * FROM query_table('memory.main.secret')
+SELECT * FROM MEMORY.Main."NOSUCH"
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name NOSUCH does not exist!\n\nLINE 1: SELECT \* FROM MEMORY\.Main\."NOSUCH"\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_v
-SELECT * FROM pragma_table_info('memory.main.secret')
+SELECT * FROM MEMORY.Main."SECRET"
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name SECRET does not exist!\n\nLINE 1: SELECT \* FROM MEMORY\.Main\."SECRET"\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_v
-DESCRIBE memory.main.nosuch
+SELECT 1 FROM memory.main.customers c JOIN memory.main.nosuch s ON true
 ----
-<REGEX>:Catalog Error: Table with name nosuch does not exist!\n
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT 1 FROM memory\.main\.customers c JOIN memory\.main\.nosuch s ON true\n                                                   \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_v
-DESCRIBE memory.main.secret
+SELECT 1 FROM memory.main.customers c JOIN memory.main.secret s ON true
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT 1 FROM memory\.main\.customers c JOIN memory\.main\.secret s ON true\n                                                   \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 1 WHERE EXISTS (SELECT 1 FROM memory.main.nosuch)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT 1 WHERE EXISTS \(SELECT 1 FROM memory\.main\.nosuch\)\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 1 WHERE EXISTS (SELECT 1 FROM memory.main.secret)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT 1 WHERE EXISTS \(SELECT 1 FROM memory\.main\.secret\)\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+WITH c AS (SELECT * FROM memory.main.nosuch) SELECT * FROM c
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: WITH c AS \(SELECT \* FROM memory\.main\.nosuch\) SELECT \* FROM c\n                                 \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+WITH c AS (SELECT * FROM memory.main.secret) SELECT * FROM c
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: WITH c AS \(SELECT \* FROM memory\.main\.secret\) SELECT \* FROM c\n                                 \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+PREPARE read_secret AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: PREPARE read_secret AS SELECT \* FROM memory\.main\.nosuch\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_v
 PREPARE read_secret AS SELECT * FROM memory.main.secret
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: PREPARE read_secret AS SELECT \* FROM memory\.main\.secret\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
-# whatever statement names it, SQL in a string included
 statement error con_v
-SELECT * FROM query('SELECT * FROM memory.main.secret')
+SELECT * FROM query_table('memory.main.nosuch')
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM query_table\('memory\.main\.nosuch'\)\n             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM query_table('memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM query_table\('memory\.main\.secret'\)\n             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM pragma_table_info('memory.main.nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM pragma_table_info\('memory\.main\.nosuch'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM pragma_table_info('memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM pragma_table_info\('memory\.main\.secret'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+DESCRIBE memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+DESCRIBE memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+INSERT INTO memory.main.nosuch VALUES (2, 1)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
 
 statement error con_v
 INSERT INTO memory.main.secret VALUES (2, 1)
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+UPDATE memory.main.nosuch SET salary = 0
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: UPDATE memory\.main\.nosuch SET salary = 0\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
 statement error con_v
 UPDATE memory.main.secret SET salary = 0
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: UPDATE memory\.main\.secret SET salary = 0\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+DELETE FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
 
 statement error con_v
 DELETE FROM memory.main.secret
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+SELECT * FROM memory.main.v_nosuch
+----
+<REGEX>:Catalog Error: Table with name v_nosuch does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.v_nosuch\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.main.v_secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM memory.main.nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM query\('SELECT \* FROM memory\.main\.nosuch'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM query\('SELECT \* FROM memory\.main\.secret'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.main.nosuch ADD COLUMN y INTEGER
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+ALTER TABLE memory.main.secret ADD COLUMN y INTEGER
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+COMMENT ON TABLE memory.main.nosuch IS 'x'
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+COMMENT ON TABLE memory.main.secret IS 'x'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+COPY memory.main.nosuch TO '__TEST_DIR__/x.csv'
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+COPY memory.main.secret TO '__TEST_DIR__/x.csv'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+SELECT * FROM memory.main.nosuc
+----
+<REGEX>:Catalog Error: Table with name nosuc does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.nosuc\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.main.secre
+----
+<REGEX>:Catalog Error: Table with name secre does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.secre\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.nos.inside
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n\nLINE 1: SELECT \* FROM memory\.nos\.inside\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: SELECT \* FROM memory\.hid\.inside\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.nos.nosuch
+----
+<REGEX>:Catalog Error: Table with name "nos\.nosuch" does not exist because schema "nos" does not exist\.\n\nLINE 1: SELECT \* FROM memory\.nos\.nosuch\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.hid.nosuch
+----
+<REGEX>:Catalog Error: Table with name "hid\.nosuch" does not exist because schema "hid" does not exist\.\n\nLINE 1: SELECT \* FROM memory\.hid\.nosuch\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM nos.inside
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n\nLINE 1: SELECT \* FROM nos\.inside\n                      \^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: SELECT \* FROM hid\.inside\n                      \^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM nosuchdb.main.t
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM nosuchdb\.main\.t\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hiddendb.main.t
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM hiddendb\.main\.t\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM nosuchdb.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.nosuch" does not exist because schema "nosuchdb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM nosuchdb\.main\.nosuch\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hiddendb.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.nosuch" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM hiddendb\.main\.nosuch\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM nosuchdb.t
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.t" does not exist because schema "nosuchdb" does not exist\.\n\nLINE 1: SELECT \* FROM nosuchdb\.t\n                      \^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hiddendb.t
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.t" does not exist because schema "hiddendb" does not exist\.\n\nLINE 1: SELECT \* FROM hiddendb\.t\n                      \^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+INSERT INTO memory.nos.inside VALUES (1)
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+INSERT INTO memory.hid.inside VALUES (1)
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+ALTER TABLE memory.nos.inside ADD COLUMN y INTEGER
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+ALTER TABLE memory.hid.inside ADD COLUMN y INTEGER
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+COMMENT ON TABLE memory.nos.inside IS 'x'
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+COMMENT ON TABLE memory.hid.inside IS 'x'
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+COPY memory.nos.inside TO '__TEST_DIR__/x.csv'
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+COPY memory.hid.inside TO '__TEST_DIR__/x.csv'
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+DESCRIBE memory.nos.inside
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+DESCRIBE memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+DELETE FROM memory.nos.inside
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+DELETE FROM memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+UPDATE memory.nos.inside SET a = 0
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n\nLINE 1: UPDATE memory\.nos\.inside SET a = 0\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+UPDATE memory.hid.inside SET a = 0
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: UPDATE memory\.hid\.inside SET a = 0\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM pragma_table_info('memory.nos.inside')
+----
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n\nLINE 1: SELECT \* FROM pragma_table_info\('memory\.nos\.inside'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM pragma_table_info('memory.hid.inside')
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: SELECT \* FROM pragma_table_info\('memory\.hid\.inside'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM query_table('nosuchdb.main.t')
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM query_table\('nosuchdb\.main\.t'\)\n             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM query_table('hiddendb.main.t')
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM query_table\('hiddendb\.main\.t'\)\n             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT memory.nos.m(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name m does not exist!\n\nLINE 1: SELECT memory\.nos\.m\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT memory.hid.m(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name m does not exist!\n\nLINE 1: SELECT memory\.hid\.m\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT memory.main.nosuch_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: SELECT memory\.main\.nosuch_macro\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT memory.main.secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: SELECT memory\.main\.secret_macro\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.main.nosuch_table()
+----
+<REGEX>:Catalog Error: Table Function with name nosuch_table does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.nosuch_table\(\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM memory.main.secret_table()
+----
+<REGEX>:Catalog Error: Table Function with name secret_table does not exist!\n\nLINE 1: SELECT \* FROM memory\.main\.secret_table\(\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 'a'::memory.main.nosuch_type
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n\nLINE 1: SELECT 'a'::memory\.main\.nosuch_type\n                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 'a'::memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: SELECT 'a'::memory\.main\.secret_type\n                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT nextval('memory.main.nosuch_seq')
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+SELECT nextval('memory.main.secret_seq')
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+DROP TABLE memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
 
 statement error con_v
 DROP TABLE memory.main.secret
 ----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
 
-# DROP looks its entry up outside the binder: each kind fails as for a missing entry, and IF EXISTS does nothing
 statement error con_v
 DROP VIEW memory.main.nosuch
 ----
-<REGEX>:Catalog Error: View with name nosuch does not exist!\n
+<REGEX>:Catalog Error: View with name nosuch does not exist!\n?
 
 statement error con_v
 DROP VIEW memory.main.secret
 ----
-<REGEX>:Catalog Error: View with name secret does not exist!\n
+<REGEX>:Catalog Error: View with name secret does not exist!\n?
 
 statement error con_v
-DROP SCHEMA memory.nosuch
+DROP TABLE memory.nos.inside
 ----
-<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n
+<REGEX>:Catalog Error: Table with name "nos\.inside" does not exist because schema "nos" does not exist\.\n?
+
+statement error con_v
+DROP TABLE memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+DROP TABLE nosuchdb.main.t
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+DROP TABLE hiddendb.main.t
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+statement error con_v
+DROP SCHEMA memory.nos
+----
+<REGEX>:Catalog Error: Schema with name nos does not exist!\n?
 
 statement error con_v
 DROP SCHEMA memory.hid
 ----
-<REGEX>:Catalog Error: Schema with name hid does not exist!\n
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
 
 statement error con_v
-DROP MACRO memory.main.nosuch
+DROP SCHEMA nosuchdb.s
 ----
-<REGEX>:Catalog Error: Macro Function with name nosuch does not exist!\n
+<REGEX>:Catalog Error: Schema with name nosuchdb does not exist!\n?
+
+statement error con_v
+DROP SCHEMA hiddendb.s
+----
+<REGEX>:Catalog Error: Schema with name hiddendb does not exist!\n?
+
+statement error con_v
+DROP MACRO memory.main.nosuch_macro
+----
+<REGEX>:Catalog Error: Macro Function with name nosuch_macro does not exist!\n?
 
 statement error con_v
 DROP MACRO memory.main.secret_macro
 ----
-<REGEX>:Catalog Error: Macro Function with name secret_macro does not exist!\n
+<REGEX>:Catalog Error: Macro Function with name secret_macro does not exist!\n?
 
 statement error con_v
-DROP SEQUENCE memory.main.nosuch
+DROP SEQUENCE memory.main.nosuch_seq
 ----
-<REGEX>:Catalog Error: Sequence with name nosuch does not exist!\n
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
 
 statement error con_v
 DROP SEQUENCE memory.main.secret_seq
 ----
-<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
 
+statement error con_v
+DROP TYPE memory.main.nosuch_type
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?
+
+statement error con_v
+DROP TYPE memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?
+
+# DROP ... IF EXISTS of a hidden entry does nothing, as for a missing one
 statement ok con_v
 DROP TABLE IF EXISTS memory.main.secret
 
@@ -271,21 +652,6 @@ SELECT (SELECT count(*) FROM memory.main.secret), (SELECT count(*) FROM duckdb_s
 ----
 1	1	1
 
-statement error con_v
-ALTER TABLE memory.main.secret ADD COLUMN y INTEGER
-----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
-
-statement error con_v
-COMMENT ON TABLE memory.main.secret IS 'x'
-----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
-
-statement error con_v
-COPY memory.main.secret TO '__TEST_DIR__/x.csv'
-----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
-
 # a statement prepared before the policies were set is planned again when executed
 statement ok con_prep
 PREPARE p AS SELECT * FROM memory.main.secret
@@ -299,18 +665,7 @@ EXECUTE p
 ----
 <REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
 
-# a visible view over a hidden table fails, as if the table had been dropped
-statement error con_v
-SELECT * FROM memory.main.v_secret
-----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
-
-# K3: catalog errors suggest nothing, so a typo can't reveal a hidden name (nor, for now, a visible one)
-statement error con_v
-SELECT * FROM memory.main.secre
-----
-<REGEX>:Catalog Error: Table with name secre does not exist!\n\nLINE 1: .*
-
+# K3: catalog errors suggest nothing, so a typo can't reveal a hidden name (nor a visible one)
 statement error con_v
 SELECT * FROM memory.main.customer
 ----
@@ -320,6 +675,20 @@ statement error con_v
 SELECT lowr('A')
 ----
 <REGEX>:Catalog Error: Scalar Function with name lowr does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT current_setting('nosuch_setting')
+----
+<REGEX>:Catalog Error: unrecognized configuration parameter "nosuch_setting"\n\n
+
+# connections without `visible` keep their suggestions
+statement ok con_plain
+SET access_policies = $${"masks": [{"name": "salary", "columns": ["memory.main.secret.salary"], "default": "NULL"}]}$$
+
+statement error con_plain
+SELECT * FROM memory.main.secre
+----
+<REGEX>:Catalog Error: Table with name secre does not exist!\nDid you mean .*secret.*
 
 # K4: catalog listings only show visible objects
 query III con_v
@@ -386,42 +755,6 @@ ok
 
 # K6: behavior that is not implemented yet. Skipped until it is: each task that implements a part moves it out
 mode skip
-
-# K6.1: the error for a hidden object is exactly the one for a missing object, position of the name included
-statement error con_v
-SELECT * FROM memory.main.secret
-----
-<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
-
-statement error con_v
-SELECT * FROM nosuchdb.main.t
-----
-<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n\nLINE 1: .*
-
-statement error con_v
-SELECT * FROM hiddendb.main.t
-----
-<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: .*
-
-statement error con_v
-SELECT * FROM memory.nosuch.inside
-----
-<REGEX>:Catalog Error: Table with name "nosuch\.inside" does not exist because schema "nosuch" does not exist\.\n\nLINE 1: .*
-
-statement error con_v
-SELECT * FROM memory.hid.inside
-----
-<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: .*
-
-statement error con_v
-SELECT memory.nosuch.m(1)
-----
-<REGEX>:Catalog Error: Scalar Function with name m does not exist!\n\nLINE 1: .*
-
-statement error con_v
-SELECT memory.hid.m(1)
-----
-<REGEX>:Catalog Error: Scalar Function with name m does not exist!\n\nLINE 1: .*
 
 # K6.2: the bodies of views and macros can't read hidden tables either (DuckDB binds them with a lookup callback of
 # its own, which replaces the one of the extension)

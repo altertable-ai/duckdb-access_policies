@@ -161,7 +161,13 @@ static unique_ptr<FunctionData> GuardedBind(ClientContext &context, TableFunctio
 template <idx_t SLOT>
 static unique_ptr<TableRef> GuardedBindReplace(ClientContext &context, TableFunctionBindInput &input) {
 	CheckBind(context, input);
-	return GetGuards().bind_replaces.originals[SLOT](context, input);
+	auto result = GetGuards().bind_replaces.originals[SLOT](context, input);
+	auto enforcement = AccessPoliciesState::Enforcement(context);
+	if (result && input.binder && enforcement && enforcement->visibility) {
+		// the errors of what the replacement names are located in its own SQL
+		enforcement->visibility->AddReplacement(result->Copy());
+	}
+	return result;
 }
 
 template <idx_t SLOT>
