@@ -546,7 +546,9 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   `duckdb_triggers`, `duckdb_dependencies` and what is built on them (`information_schema`, `SHOW TABLES`,
   `SHOW DATABASES`) keep a row only when every object it names is visible, inside a secure view. Table functions that
   take a name (`pragma_table_info`, `pragma_show`) or a catalog (`ducklake_settings`, `pragma_metadata_info`, ...) fail
-  on a hidden one as on a missing one; `ducklake_snapshots` needs the whole catalog to be visible; those that would
+  on a hidden one as on a missing one; `ducklake_snapshots` and `ducklake_options` need the whole catalog to be
+  visible, as they name schemas and tables; `duckdb_types` gives the oids of built-in types over the visible rows,
+  as it would if the hidden catalogs didn't exist; those that would
   tell about hidden objects (`duckdb_approx_database_count`, `duckdb_temporary_files`, `duckdb_external_file_cache`,
   `duckdb_secrets`) are refused. `access_policies_function_rules()` lists how `visible` applies to each table function
   (`visible_rule`).
@@ -558,7 +560,15 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   the new object is visible. The definitions of views and tables (their queries, column types, defaults, checks,
   generated columns and foreign keys) fail on hidden names as on missing ones. `DROP ... CASCADE` is refused unless
   the catalog is listed, as it could drop objects that are not visible. `CREATE MACRO` is refused when
-  `enable_macro_dependencies` is on, as DuckDB then binds its body without the check.
+  `enable_macro_dependencies` is on, as DuckDB then binds its body without the check. The types, defaults and `USING`
+  conversions of `ALTER TABLE` fail on hidden names as on missing ones, and `ALTER ... IF EXISTS` of a hidden object
+  does nothing, as for a missing one.
+- **Dependencies on hidden objects are refused, not named**: DuckDB's error for a `DROP` or `ALTER` of an object that
+  another object depends on names that object, so a `DROP` or `ALTER` of a visible object that a hidden one depends on
+  (a sequence in the default of a hidden table, a type of its column, a table it references) is refused instead.
+  `DELETE` and `UPDATE` of a table that a foreign key links to a hidden table are refused too, since the foreign key
+  check would tell about its rows; `INSERT` into the referenced table is allowed. The refusal itself tells that some
+  hidden object depends on the visible one.
 - **The current schema stays visible**: `USE`, `SET schema` and `SET search_path` fail on a hidden catalog or schema
   as on a missing one, and `SET access_policies` with a `visible` that hides the connection's current schema or an
   entry of its search path is refused. A host that sets `visible` on a fresh connection whose current schema is
@@ -579,6 +589,11 @@ What `visible` doesn't hide:
 - **An unqualified name that resolves to a hidden object** earlier on the search path fails, instead of falling
   through to a visible object of the same name later on the path.
 - **Estimates of visible tables** (`estimated_size`, the cardinalities of `EXPLAIN`) are unchanged.
+- **Oids**: the oids of visible objects (`database_oid`, `schema_oid`, `table_oid`, ...) are DuckDB's, so the gaps
+  between them tell that objects were created that the connection doesn't see.
+- **Memory and storage of the process**: `duckdb_memory()` and the `memory_usage` of `pragma_database_size()` count
+  the memory of every catalog, hidden ones included.
+- **Timing**: a statement on hidden objects doesn't take the time it would take on missing ones.
 
 ## Functions in policies
 
@@ -682,7 +697,7 @@ Every function that DuckLake registers, and how the extension handles it:
 | `ducklake_snapshots` | table | allowed: snapshot ids, times, authors and the names of changed objects |
 | `ducklake_current_snapshot`, `ducklake_last_committed_snapshot` | table | allowed: a snapshot id |
 | `ducklake_settings` | table | allowed: catalog type and data path (the data path itself stays closed) |
-| `ducklake_options` | table | allowed: the catalog's options |
+| `ducklake_options` | table | allowed: the catalog's options; with `visible`, only when the whole catalog is visible, as it names the schemas and tables that options are set for |
 | `ducklake_set_commit_message` | table | allowed: sets the message of the transaction's next commit |
 | `ducklake_scan` | table | refused: reads table rows without the policies |
 | `ducklake_table_insertions`, `ducklake_table_deletions` | table | refused: rows of the table's change history |

@@ -93,7 +93,16 @@ RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQL
 	if (!enforcement || !enforcement->visibility) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	auto rewritten = VisibilityErrors::Rewrite(context, *enforcement->visibility, statement, error);
+	auto &visibility = *enforcement->visibility;
+	// the names that were replaced before binding (ALTER ... IF EXISTS of a hidden entry)
+	auto restored = VisibilityErrors::Restore(error, visibility.Replaced());
+	auto rewritten = VisibilityErrors::BindWithoutHidden(context, visibility, statement).error;
+	if (!rewritten) {
+		rewritten = VisibilityErrors::Rewrite(context, visibility, statement, restored);
+	}
+	if (!rewritten && restored.RawMessage() != error.RawMessage()) {
+		rewritten = std::move(restored);
+	}
 	if (!rewritten) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}

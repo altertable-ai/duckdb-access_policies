@@ -15,6 +15,7 @@
 
 namespace duckdb {
 
+class AlterInfo;
 class AttachedDatabase;
 class Binder;
 class CatalogEntry;
@@ -62,11 +63,21 @@ public:
 	const vector<unique_ptr<TableRef>> &Replacements() const {
 		return replacements;
 	}
+	void ClearReplacements() {
+		replacements.clear();
+	}
 	//! The statement's CREATE, as written: DuckDB binds the definitions of views and tables with lookups of its own,
 	//! so they are bound again once the statement is bound
 	void SetDefinition(unique_ptr<CreateInfo> info);
 	optional_ptr<const CreateInfo> Definition() const {
 		return definition.get();
+	}
+	//! The hidden names of the statement that were replaced by missing ones before binding, as (missing, hidden)
+	void AddReplaced(const vector<pair<string, string>> &names) {
+		replaced.insert(replaced.end(), names.begin(), names.end());
+	}
+	const vector<pair<string, string>> &Replaced() const {
+		return replaced;
 	}
 	//! The error that the definition raises once the statement is bound, when a foreign key names a table that is not
 	//! visible
@@ -85,6 +96,7 @@ private:
 	vector<unique_ptr<TableRef>> replacements;
 	unique_ptr<CreateInfo> definition;
 	unique_ptr<ErrorData> definition_error;
+	vector<pair<string, string>> replaced;
 };
 
 //! What part of a name is not visible
@@ -120,12 +132,25 @@ void CheckDefinition(ClientContext &context, Visibility &visibility, SchemaCatal
 //! visible, the statement is bound without its constraints and defaults (which DuckDB binds after foreign keys): if it
 //! binds, it then fails as if the table were missing (Visibility::ThrowDefinitionError)
 void CheckForeignKeys(ClientContext &context, Visibility &visibility, CreateTableInfo &table);
+//! ALTER TABLE binds the types, defaults and conversions it adds with lookups of its own, when it alters the table:
+//! they are bound again with the lookups that hide what is not visible, and a hidden name fails as a missing one
+void CheckAlterDefinition(ClientContext &context, AlterInfo &info, CatalogEntry &entry);
+//! A DROP or ALTER of an entry that an object the session can't see depends on fails with an error that names that
+//! object: it is refused, naming neither
+void CheckDependents(ClientContext &context, Visibility &visibility, CatalogEntry &entry, const string &what);
 //! SET schema (and USE), SET search_path: a hidden catalog or schema fails as a missing one. `schema` tells SET schema
 //! from SET search_path
 void CheckSearchPath(ClientContext &context, Visibility &visibility, const string &value, bool schema);
 //! `visible` is set only where the connection's current schema and search path are visible: the session would
 //! otherwise resolve names in a schema it can't see
 void CheckSessionPath(ClientContext &context, Visibility &visibility);
+//! The names that DuckDB looks up with lookups of its own (the types of CREATE TYPE, the expressions of an index) or
+//! not at all (the schema of SHOW TABLES FROM, which then lists nothing): a hidden one fails as the binder fails on it,
+//! and the rebind raises the error of a missing one
+void CheckLookedUpNames(ClientContext &context, Visibility &visibility, SQLStatement &statement);
+//! ALTER ... IF EXISTS (COMMENT ON ... IF EXISTS) of a hidden entry does nothing, as for a missing one: its hidden
+//! names are replaced by missing ones before binding
+void CheckAlterIfExists(ClientContext &context, Visibility &visibility, SQLStatement &statement);
 //! SHOW of the policies' own setting shows what SHOW of an unknown setting does: DuckDB then describes a table of that
 //! name, or (with show_behavior = 'setting') raises its error
 void HideOwnSetting(ClientContext &context, SQLStatement &statement);

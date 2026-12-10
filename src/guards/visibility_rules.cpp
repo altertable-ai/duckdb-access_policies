@@ -12,6 +12,9 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/common/enum_util.hpp"
+#include "duckdb/execution/expression_executor_state.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "policy_config.hpp"
 #include "policy_errors.hpp"
@@ -28,6 +31,8 @@ constexpr const char *FILES_REASON = "it lists files that hold the data of objec
 constexpr const char *SECRETS_REASON =
     "it lists the scopes of secrets, which name the paths of data that is not visible";
 constexpr const char *SNAPSHOTS_REASON = "it lists the names of changed objects, some of which are not visible";
+constexpr const char *OPTIONS_REASON =
+    "it lists the names of the schemas and tables that options are set for, some of which are not visible";
 
 void DuckLakeMissingCatalog(const string &name) {
 	throw BinderException("Failed to find attached database \"%s\"", name);
@@ -91,6 +96,7 @@ const case_insensitive_map_t<VisibilityRule> &Rules() {
 		result["duckdb_triggers"] = Listing({{"database_name", "schema_name", "table_name"}}, "schema_oid");
 		auto types = Listing({{"database_name", "schema_name", "type_name"}}, "schema_oid");
 		types.internal = "internal";
+		types.type_oid = "type_oid";
 		result["duckdb_types"] = types;
 		// it has no schema oid
 		result["duckdb_functions"] = Listing({{"database_name", "schema_name", "function_name"}});
@@ -106,14 +112,18 @@ const case_insensitive_map_t<VisibilityRule> &Rules() {
 		result["pragma_show"] = NameArgument(0);
 		// functions of a catalog
 		result["pragma_metadata_info"] = CatalogArgument(MissingCatalog);
-		for (auto name : {"ducklake_settings", "ducklake_options", "ducklake_current_snapshot",
-		                  "ducklake_last_committed_snapshot", "ducklake_set_commit_message"}) {
+		for (auto name : {"ducklake_settings", "ducklake_current_snapshot", "ducklake_last_committed_snapshot",
+		                  "ducklake_set_commit_message"}) {
 			result[name] = CatalogArgument(DuckLakeMissingCatalog);
 		}
 		auto snapshots = CatalogArgument(DuckLakeMissingCatalog);
 		snapshots.whole_catalog = true;
 		snapshots.reason = SNAPSHOTS_REASON;
 		result["ducklake_snapshots"] = snapshots;
+		auto options = CatalogArgument(DuckLakeMissingCatalog);
+		options.whole_catalog = true;
+		options.reason = OPTIONS_REASON;
+		result["ducklake_options"] = options;
 		// functions that would tell about hidden objects
 		result["duckdb_approx_database_count"] = Refused(CATALOGS_REASON);
 		result["duckdb_external_file_cache"] = Refused(FILES_REASON);
@@ -327,6 +337,85 @@ shared_ptr<ListingFilter> FreezeFilter(ClientContext &context, Visibility &visib
 	return filter;
 }
 
+//! The oids that have been given, over the rows of one scan
+struct TypeOidState : public FunctionLocalState {
+	unordered_set<int64_t> given;
+};
+
+unique_ptr<FunctionLocalState> InitTypeOids(ExpressionState &, const BoundFunctionExpression &, FunctionData *) {
+	return make_uniq<TypeOidState>();
+}
+
+//! duckdb_types() gives the oid of a built-in type to its first row over all the catalogs, so the oids of the visible
+//! rows are given again as the function gives them, over the visible rows only: (type_oid, internal, logical_type)
+void TypeOids(DataChunk &args, ExpressionState &state, Vector &result) {
+	auto &given = ExecuteFunctionState::GetFunctionState(state)->Cast<TypeOidState>().given;
+	UnifiedVectorFormat oids, internal, logical_types;
+	args.data[0].ToUnifiedFormat(oids);
+	args.data[1].ToUnifiedFormat(internal);
+	args.data[2].ToUnifiedFormat(logical_types);
+	auto oid_data = UnifiedVectorFormat::GetData<int64_t>(oids);
+	auto internal_data = UnifiedVectorFormat::GetData<bool>(internal);
+	auto logical_type_data = UnifiedVectorFormat::GetData<string_t>(logical_types);
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto result_data = FlatVector::GetDataMutable<int64_t>(result);
+	auto &validity = FlatVector::ValidityMutable(result);
+	for (idx_t row = 0; row < args.size(); row++) {
+		auto oid_index = oids.sel->get_index(row);
+		auto internal_index = internal.sel->get_index(row);
+		auto logical_type_index = logical_types.sel->get_index(row);
+		optional<int64_t> oid;
+		if (internal.validity.RowIsValid(internal_index) && internal_data[internal_index] &&
+		    logical_types.validity.RowIsValid(logical_type_index)) {
+			oid = NumericCast<int64_t>(
+			    EnumUtil::FromString<LogicalTypeId>(logical_type_data[logical_type_index].GetString()));
+		} else if (oids.validity.RowIsValid(oid_index)) {
+			oid = oid_data[oid_index];
+		}
+		if (!oid || !given.insert(*oid).second) {
+			validity.SetInvalid(row);
+			continue;
+		}
+		result_data[row] = *oid;
+	}
+}
+
+//! The projection above the filter of a scan of duckdb_types() that gives the oids again. It takes the table index
+//! that the scan had, so that the operators above still find their columns: the scan has a new one
+unique_ptr<LogicalOperator> GiveTypeOids(LogicalGet &get, unique_ptr<LogicalOperator> filter, TableIndex scan_index,
+                                         idx_t visible_columns, idx_t oid_position, idx_t internal_position,
+                                         idx_t logical_type_position) {
+	get.ResolveOperatorTypes();
+	filter->ResolveOperatorTypes();
+	auto bindings = get.GetColumnBindings();
+	auto column = [&](idx_t position) {
+		return make_uniq<BoundColumnRefExpression>(get.types[position], bindings[position]);
+	};
+	vector<unique_ptr<Expression>> expressions;
+	for (idx_t i = 0; i < visible_columns; i++) {
+		if (i != oid_position) {
+			expressions.push_back(column(i));
+			continue;
+		}
+		vector<unique_ptr<Expression>> arguments;
+		arguments.push_back(column(i));
+		arguments.push_back(column(internal_position));
+		arguments.push_back(column(logical_type_position));
+		ScalarFunction type_oids("access_policies_type_oid",
+		                         {LogicalType::BIGINT, LogicalType::BOOLEAN, LogicalType::VARCHAR}, LogicalType::BIGINT,
+		                         TypeOids);
+		type_oids.SetInitStateCallback(InitTypeOids);
+		type_oids.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
+		type_oids.SetStability(FunctionStability::VOLATILE);
+		expressions.push_back(
+		    make_uniq<BoundFunctionExpression>(BoundScalarFunction(type_oids), std::move(arguments), nullptr));
+	}
+	auto projection = make_uniq<LogicalProjection>(scan_index, std::move(expressions));
+	projection->children.push_back(std::move(filter));
+	projection->ResolveOperatorTypes();
+	return std::move(projection);
+}
+
 } // namespace
 
 optional_ptr<const VisibilityRule> VisibilityRules::RuleFor(const string &function) {
@@ -399,6 +488,20 @@ bool VisibilityRules::ProtectListing(Binder &binder, Visibility &visibility, uni
 		return false;
 	}
 	auto filter = FreezeFilter(binder.context, visibility, *rule);
+	// the columns that the operators above read
+	auto visible_columns = get.GetColumnIds().size();
+	optional_idx type_oid;
+	for (idx_t i = 0; rule->type_oid && i < visible_columns; i++) {
+		auto &column_id = get.GetColumnIds()[i];
+		if (!column_id.IsVirtualColumn() &&
+		    get.names[column_id.GetPrimaryIndex()].GetIdentifierName() == rule->type_oid) {
+			type_oid = i;
+		}
+	}
+	auto scan_index = get.table_index;
+	if (type_oid.IsValid()) {
+		get.table_index = binder.GenerateTableIndex();
+	}
 	// the arguments of the filter, in the order of the ListingFilter positions
 	vector<idx_t> projected;
 	auto argument = [&](const char *column) {
@@ -444,7 +547,13 @@ bool VisibilityRules::ProtectListing(Binder &binder, Visibility &visibility, uni
 	auto scan_filter = make_uniq<LogicalFilter>(std::move(condition));
 	scan_filter->children.push_back(std::move(slot));
 	scan_filter->ResolveOperatorTypes();
-	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + function, std::move(scan_filter));
+	unique_ptr<LogicalOperator> visible = std::move(scan_filter);
+	if (type_oid.IsValid()) {
+		visible =
+		    GiveTypeOids(get, std::move(visible), scan_index, visible_columns, type_oid.GetIndex(),
+		                 ProjectColumn(get, function, rule->internal), ProjectColumn(get, function, "logical_type"));
+	}
+	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + function, std::move(visible));
 	return true;
 }
 

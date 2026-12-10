@@ -45,6 +45,27 @@ CatalogException MissingEntry(ClientContext &context, Visibility &visibility, co
 optional<ErrorData> Rewrite(ClientContext &context, Visibility &visibility, SQLStatement &statement,
                             const ErrorData &error);
 
+//! Replaces, in the statement, the names of hidden entries, catalogs and schemas by names that no entry has, where
+//! they resolve as the session resolves them. Returns the replaced names (missing, hidden)
+vector<pair<string, string>> ReplaceHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement);
+//! The first name of the statement, among those ReplaceHidden replaces, that is hidden
+optional<NameReference> FirstHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement);
+//! The error with the hidden names that were replaced by missing ones (ReplaceHidden) written back
+ErrorData Restore(const ErrorData &error, const vector<pair<string, string>> &replaced);
+
+struct BindWithoutHiddenResult {
+	//! The error of the statement where the hidden objects are missing
+	optional<ErrorData> error;
+	//! Whether the statement binds where they are missing
+	bool binds = false;
+};
+
+//! Binds a copy of the statement with its hidden names replaced by missing ones: DuckDB raises some errors at once and
+//! keeps others pending, so the error of a statement that names hidden objects can't be told from its first bind.
+//! The error of that bind is returned with the hidden names written back. No error when no hidden name could be
+//! replaced, or when the copy binds
+BindWithoutHiddenResult BindWithoutHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement);
+
 } // namespace VisibilityErrors
 
 } // namespace duckdb

@@ -10,6 +10,10 @@
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
+#include "duckdb/planner/planner.hpp"
+#include "duckdb/parser/parsed_data/create_type_info.hpp"
+#include "duckdb/parser/parsed_data/create_index_info.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/copy_info.hpp"
 #include "duckdb/parser/parsed_data/create_macro_info.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
@@ -38,11 +42,29 @@ namespace VisibilityErrors {
 
 namespace {
 
-//! Collects the names of catalog entries in parsed statements
+//! A name in a parsed statement, and where it is stored, to replace it with a missing one
+struct CollectedName {
+	NameReference reference;
+	//! The name in the statement, or nothing when it can't be replaced
+	optional_ptr<QualifiedName> slot;
+};
+
+//! An expression that a statement stores in a way that can't be changed in place (a parsed type, a default): it is
+//! changed in a copy, then stored back
+struct OwnedExpression {
+	unique_ptr<ParsedExpression> expression;
+	std::function<void(unique_ptr<ParsedExpression>)> store;
+};
+
+//! Collects the names of catalog entries in parsed statements. A name is replaceable (collected with its slot) only
+//! where it resolves as the session resolves it: in the statement itself, and in the definitions that DuckDB binds in
+//! another schema (views, macros, tables) only when it names its catalog. A table named without its schema is never
+//! replaceable, as it may name a CTE
 class ReferenceCollector {
 public:
-	vector<NameReference> references;
+	vector<CollectedName> names;
 	vector<reference<ShowRef>> shows;
+	vector<OwnedExpression> owned;
 
 	void Statement(SQLStatement &statement) {
 		switch (statement.type) {
@@ -51,24 +73,20 @@ public:
 			break;
 		case StatementType::INSERT_STATEMENT: {
 			auto &node = *statement.Cast<InsertStatement>().node;
-			Target(node.qualified_name);
+			Target(node.qualified_name, CatalogType::TABLE_ENTRY);
 			Node(node);
 			break;
 		}
-		case StatementType::ALTER_STATEMENT: {
+		case StatementType::ALTER_STATEMENT:
 			// COMMENT ON is an ALTER too
-			auto &info = *statement.Cast<AlterStatement>().info;
-			if (info.GetCatalogType() == CatalogType::TABLE_ENTRY || info.GetCatalogType() == CatalogType::VIEW_ENTRY) {
-				Target(info.GetQualifiedName());
-			}
+			Alter(*statement.Cast<AlterStatement>().info);
 			break;
-		}
 		case StatementType::COPY_STATEMENT: {
 			auto &info = *statement.Cast<CopyStatement>().info;
 			if (info.select_statement) {
 				Node(*info.select_statement);
 			} else {
-				Target(info.GetQualifiedName());
+				Target(info.GetQualifiedNameMutable(), CatalogType::TABLE_ENTRY);
 			}
 			break;
 		}
@@ -102,12 +120,78 @@ public:
 		    [&](TableRef &child) { RefFound(child); });
 	}
 
-private:
-	//! A table that a statement names outside of its table references: DuckDB locates no error on it
-	void Target(const QualifiedName &name) {
-		if (!name.Path().empty()) {
-			references.push_back({CatalogType::TABLE_ENTRY, name, QueryLocation()});
+	//! Stores back the expressions changed in copies
+	void Store() {
+		for (auto &expression : owned) {
+			expression.store(std::move(expression.expression));
 		}
+		owned.clear();
+	}
+
+private:
+	//! Whether names resolve as the session resolves them
+	bool session = true;
+
+	void Add(CatalogType type, QualifiedName &name, QueryLocation location, bool replaceable) {
+		names.push_back({{type, name, location}, replaceable ? &name : nullptr});
+	}
+
+	//! A name that may name a CTE (a table without its schema) is not replaceable
+	bool Replaceable(const QualifiedName &name, bool may_be_cte) const {
+		auto parts = name.Path().size();
+		if (!session) {
+			return parts >= 3;
+		}
+		return !may_be_cte || parts >= 2;
+	}
+
+	//! An entry that a statement names outside of its table references: DuckDB locates no error on it
+	void Target(QualifiedName &name, CatalogType type) {
+		if (!name.Path().empty()) {
+			Add(type, name, QueryLocation(), true);
+		}
+	}
+
+	//! Runs `walk` with names resolved in the schema of a definition, not as the session resolves them
+	template <class F>
+	void InDefinition(F walk) {
+		auto outer = session;
+		session = false;
+		walk();
+		session = outer;
+	}
+
+	void Alter(AlterInfo &info) {
+		switch (info.GetCatalogType()) {
+		case CatalogType::TABLE_ENTRY:
+		case CatalogType::VIEW_ENTRY:
+			Target(info.GetQualifiedNameMutable(), CatalogType::TABLE_ENTRY);
+			break;
+		case CatalogType::MACRO_ENTRY:
+		case CatalogType::TABLE_MACRO_ENTRY:
+		case CatalogType::SEQUENCE_ENTRY:
+		case CatalogType::TYPE_ENTRY:
+			Target(info.GetQualifiedNameMutable(), info.GetCatalogType());
+			break;
+		default:
+			return;
+		}
+		if (info.type != AlterType::ALTER_TABLE) {
+			return;
+		}
+		// the types of ALTER TABLE are bound in the schema of the table
+		auto &table = info.Cast<AlterTableInfo>();
+		InDefinition([&]() {
+			if (table.alter_table_type == AlterTableType::ADD_COLUMN) {
+				Type(table.Cast<AddColumnInfo>().new_column.TypeMutable());
+			} else if (table.alter_table_type == AlterTableType::ALTER_COLUMN_TYPE) {
+				auto &change = table.Cast<ChangeColumnTypeInfo>();
+				Type(change.target_type);
+				if (change.expression) {
+					Expression(*change.expression);
+				}
+			}
+		});
 	}
 
 	void Create(CreateInfo &info) {
@@ -115,48 +199,85 @@ private:
 		case CatalogType::VIEW_ENTRY: {
 			auto &view = info.Cast<CreateViewInfo>();
 			if (view.query) {
-				Statement(*view.query);
+				InDefinition([&]() { Statement(*view.query); });
 			}
 			break;
 		}
 		case CatalogType::TABLE_ENTRY: {
 			auto &table = info.Cast<CreateTableInfo>();
 			if (table.query) {
+				// DuckDB binds the query of CREATE TABLE ... AS with the statement's own lookups
 				Statement(*table.query);
 			}
-			Columns(table);
+			InDefinition([&]() { Columns(table); });
 			break;
 		}
 		case CatalogType::MACRO_ENTRY:
 		case CatalogType::TABLE_MACRO_ENTRY:
-			for (auto &macro : info.Cast<CreateMacroInfo>().macros) {
-				if (macro->type == MacroType::SCALAR_MACRO) {
-					Expression(*macro->Cast<ScalarMacroFunction>().expression);
-				} else if (macro->type == MacroType::TABLE_MACRO) {
-					Node(*macro->Cast<TableMacroFunction>().query_node);
+			InDefinition([&]() {
+				for (auto &macro : info.Cast<CreateMacroInfo>().macros) {
+					if (macro->type == MacroType::SCALAR_MACRO) {
+						Expression(*macro->Cast<ScalarMacroFunction>().expression);
+					} else if (macro->type == MacroType::TABLE_MACRO) {
+						Node(*macro->Cast<TableMacroFunction>().query_node);
+					}
 				}
+			});
+			break;
+		case CatalogType::TYPE_ENTRY: {
+			auto &type = info.Cast<CreateTypeInfo>();
+			if (type.query) {
+				Statement(*type.query);
+			} else {
+				Type(type.type);
 			}
 			break;
+		}
+		case CatalogType::INDEX_ENTRY: {
+			auto &index = info.Cast<CreateIndexInfo>();
+			for (auto &expression : index.expressions) {
+				Expression(*expression);
+			}
+			for (auto &expression : index.parsed_expressions) {
+				Expression(*expression);
+			}
+			break;
+		}
 		default:
 			break;
 		}
 	}
 
+	//! A parsed type: its names, in a copy that is stored back
+	void Type(LogicalType &type) {
+		if (type.id() != LogicalTypeId::UNBOUND) {
+			return;
+		}
+		auto expression = UnboundType::GetTypeExpression(type)->Copy();
+		Expression(*expression);
+		owned.push_back({std::move(expression), [&type](unique_ptr<ParsedExpression> stored) {
+			                 type = LogicalType::UNBOUND(std::move(stored));
+		                 }});
+	}
+
 	//! The names in the definition of a table: the types of its columns, its generated columns, defaults and checks
-	void Columns(const CreateTableInfo &table) {
+	void Columns(CreateTableInfo &table) {
 		for (auto &column : table.columns.Logical()) {
-			if (column.Type().id() == LogicalTypeId::UNBOUND) {
-				Expression(*UnboundType::GetTypeExpression(column.Type())->Copy());
-			}
-			if (column.Generated()) {
-				Expression(*column.GeneratedExpression().Copy());
-			} else if (column.HasDefaultValue()) {
-				Expression(*column.DefaultValue().Copy());
+			auto &definition = table.columns.GetColumnMutable(column.Logical());
+			Type(definition.TypeMutable());
+			if (definition.Generated()) {
+				Expression(definition.GeneratedExpressionMutable());
+			} else if (definition.HasDefaultValue()) {
+				auto expression = definition.DefaultValue().Copy();
+				Expression(*expression);
+				owned.push_back({std::move(expression), [&definition](unique_ptr<ParsedExpression> stored) {
+					                 definition.SetDefaultValue(std::move(stored));
+				                 }});
 			}
 		}
 		for (auto &constraint : table.constraints) {
 			if (constraint->type == ConstraintType::CHECK) {
-				Expression(*constraint->Cast<CheckConstraint>().expression->Copy());
+				Expression(*constraint->Cast<CheckConstraint>().expression);
 			}
 		}
 	}
@@ -171,8 +292,8 @@ private:
 		switch (expression.GetExpressionClass()) {
 		case ExpressionClass::FUNCTION: {
 			auto &function = expression.Cast<FunctionExpression>();
-			references.push_back(
-			    {CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedName(), expression.GetQueryLocation()});
+			auto &name = function.GetQualifiedNameMutable();
+			Add(CatalogType::SCALAR_FUNCTION_ENTRY, name, expression.GetQueryLocation(), Replaceable(name, false));
 			break;
 		}
 		case ExpressionClass::CAST: {
@@ -184,7 +305,8 @@ private:
 		}
 		case ExpressionClass::TYPE: {
 			auto &type = expression.Cast<TypeExpression>();
-			references.push_back({CatalogType::TYPE_ENTRY, type.GetQualifiedName(), expression.GetQueryLocation()});
+			auto &name = type.GetQualifiedNameMutable();
+			Add(CatalogType::TYPE_ENTRY, name, expression.GetQueryLocation(), Replaceable(name, false));
 			break;
 		}
 		case ExpressionClass::SUBQUERY: {
@@ -202,14 +324,16 @@ private:
 
 	void RefFound(TableRef &ref) {
 		switch (ref.type) {
-		case TableReferenceType::BASE_TABLE:
-			references.push_back(
-			    {CatalogType::TABLE_ENTRY, ref.Cast<BaseTableRef>().GetQualifiedName(), ref.query_location});
+		case TableReferenceType::BASE_TABLE: {
+			auto &name = ref.Cast<BaseTableRef>().GetQualifiedNameMutable();
+			Add(CatalogType::TABLE_ENTRY, name, ref.query_location, Replaceable(name, true));
 			break;
+		}
 		case TableReferenceType::TABLE_FUNCTION: {
 			// its function expression was collected (just before) as a scalar function: it is a table function
 			auto &function = *ref.Cast<TableFunctionRef>().function;
-			for (auto &reference : references) {
+			for (auto &collected : names) {
+				auto &reference = collected.reference;
 				if (reference.type == CatalogType::SCALAR_FUNCTION_ENTRY &&
 				    reference.location.offset == function.GetQueryLocation().offset &&
 				    reference.name.Name() == function.Cast<FunctionExpression>().GetQualifiedName().Name()) {
@@ -220,9 +344,16 @@ private:
 			}
 			break;
 		}
-		case TableReferenceType::SHOW_REF:
-			shows.push_back(ref.Cast<ShowRef>());
+		case TableReferenceType::SHOW_REF: {
+			auto &show = ref.Cast<ShowRef>();
+			shows.push_back(show);
+			if (show.show_type == ShowType::SHOW_FROM && show.qualified_name.Path().size() > 1) {
+				// the schema of SHOW TABLES FROM: the name without its last (empty) part, which the slot keeps
+				names.push_back({{CatalogType::SCHEMA_ENTRY, show.qualified_name.Parent(), QueryLocation()},
+				                 session ? &show.qualified_name : nullptr});
+			}
 			break;
+		}
 		default:
 			break;
 		}
@@ -295,7 +426,11 @@ vector<NameReference> References(SQLStatement &statement, const vector<unique_pt
 	for (auto &replacement : replacements) {
 		collector.Ref(*replacement);
 	}
-	return std::move(collector.references);
+	vector<NameReference> result;
+	for (auto &name : collector.names) {
+		result.push_back(name.reference);
+	}
+	return result;
 }
 
 CatalogException MissingEntry(ClientContext &context, Visibility &visibility, const string &type_name,
@@ -386,6 +521,137 @@ optional<ErrorData> Rewrite(ClientContext &context, Visibility &visibility, SQLS
 	auto without_candidates = extra_info;
 	without_candidates.erase("candidates");
 	return ErrorData(CatalogException(without_candidates, message));
+}
+
+namespace {
+
+//! The part of `reference`, as written, that names what is hidden: the entry itself, or the catalog or schema it is in
+optional_idx HiddenComponent(ClientContext &context, Visibility &visibility, const NameReference &reference,
+                             HiddenPart part) {
+	auto &path = reference.name.Path();
+	if (path.empty()) {
+		return optional_idx();
+	}
+	idx_t component;
+	if (part == HiddenPart::ENTRY) {
+		component = path.size() - 1;
+	} else if (reference.type == CatalogType::SCHEMA_ENTRY) {
+		// a schema whose catalog is hidden
+		component = 0;
+	} else if (path.size() < 2) {
+		return optional_idx();
+	} else if (path.size() >= 3 && Catalog::GetCatalogEntry(context, path[0]) &&
+	           !visibility.CatalogVisible(path[0].GetIdentifierName())) {
+		component = 0;
+	} else {
+		component = path.size() - 2;
+	}
+	if (path[component].empty()) {
+		return optional_idx();
+	}
+	return component;
+}
+
+//! A name that no entry has, for the hidden name `name`: in capitals when it has capitals, so that DuckDB writes both
+//! alike
+string MissingName(const string &name, idx_t index) {
+	auto missing = "access_policies_missing_" + to_string(index) + "_";
+	if (StringUtil::Lower(name) != name) {
+		missing = StringUtil::Upper(missing);
+	}
+	return missing;
+}
+
+string Restore(string text, const vector<pair<string, string>> &replaced) {
+	for (auto &names : replaced) {
+		text = StringUtil::Replace(text, names.first, names.second);
+	}
+	return text;
+}
+
+} // namespace
+
+ErrorData Restore(const ErrorData &error, const vector<pair<string, string>> &replaced) {
+	if (replaced.empty()) {
+		return error;
+	}
+	auto extra_info = error.ExtraInfo();
+	for (auto &entry : extra_info) {
+		entry.second = Restore(entry.second, replaced);
+	}
+	return ErrorData(Exception(extra_info, error.Type(), Restore(error.RawMessage(), replaced)));
+}
+
+vector<pair<string, string>> ReplaceHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement) {
+	ReferenceCollector collector;
+	collector.Statement(statement);
+	vector<pair<string, string>> replaced;
+	for (auto &name : collector.names) {
+		if (!name.slot) {
+			continue;
+		}
+		auto &reference = name.reference;
+		auto part = VisibilityLookups::FindHidden(context, visibility, reference.name, reference.type);
+		if (part == HiddenPart::NONE) {
+			continue;
+		}
+		auto component = HiddenComponent(context, visibility, reference, part);
+		if (!component.IsValid()) {
+			continue;
+		}
+		auto path = name.slot->Path();
+		auto &hidden = path[component.GetIndex()];
+		auto missing = MissingName(hidden.GetIdentifierName(), replaced.size());
+		replaced.emplace_back(missing, hidden.GetIdentifierName());
+		hidden = Identifier(missing);
+		*name.slot = QualifiedName::FromPath(std::move(path));
+	}
+	collector.Store();
+	return replaced;
+}
+
+optional<NameReference> FirstHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement) {
+	ReferenceCollector collector;
+	collector.Statement(statement);
+	for (auto &name : collector.names) {
+		if (name.slot && VisibilityLookups::FindHidden(context, visibility, name.reference.name, name.reference.type) !=
+		                     HiddenPart::NONE) {
+			return name.reference;
+		}
+	}
+	return optional<NameReference>();
+}
+
+BindWithoutHiddenResult BindWithoutHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement) {
+	BindWithoutHiddenResult result;
+	auto renamed = statement.Copy();
+	auto replaced = ReplaceHidden(context, visibility, *renamed);
+	if (replaced.empty()) {
+		return result;
+	}
+	// the table functions of the statement add their replacements again
+	visibility.ClearReplacements();
+	ErrorData error;
+	try {
+		Planner planner(context);
+		planner.CreatePlan(renamed->Copy());
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+	}
+	if (!error.HasError()) {
+		// the hidden names are where a missing name fails nothing (ALTER ... IF EXISTS)
+		result.binds = true;
+		return result;
+	}
+	if (error.Type() == ExceptionType::INTERRUPT || error.Type() == ExceptionType::FATAL ||
+	    error.Type() == ExceptionType::INTERNAL) {
+		return result;
+	}
+	error = Restore(error, replaced);
+	// a hidden name that could not be replaced (in a string, or in a view of the host), and suggestions
+	auto rewritten = Rewrite(context, visibility, *renamed, error);
+	result.error = rewritten ? Restore(*rewritten, replaced) : error;
+	return result;
 }
 
 } // namespace VisibilityErrors

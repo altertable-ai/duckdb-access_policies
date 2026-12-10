@@ -51,6 +51,9 @@ struct VisibilityRule {
 	vector<const char *> entry_oids;
 	//! LISTING: a column that is true for built-in entries, listed in every catalog: they are kept in visible catalogs
 	const char *internal = nullptr;
+	//! LISTING: a column with the oids of the types, which duckdb_types() gives to a built-in type in the first catalog
+	//! that lists it: they are given again over the visible rows
+	const char *type_oid = nullptr;
 	//! NAME_ARGUMENT, CATALOG_ARGUMENT: the index of the argument
 	idx_t argument = 0;
 	//! CATALOG_ARGUMENT: the function is refused unless the whole catalog is visible, for the reason given

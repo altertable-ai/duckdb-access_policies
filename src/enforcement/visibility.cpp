@@ -1,6 +1,9 @@
 #include "visibility.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
+#include "duckdb/catalog/dependency_manager.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
@@ -17,7 +20,10 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/qualified_name.hpp"
+#include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder.hpp"
@@ -51,6 +57,20 @@ bool MustRethrow(const std::exception &ex) {
 //! The type a lookup of an entry asks for: a lookup of a table finds views too, and names what was looked up
 CatalogType LookupType(CatalogType type) {
 	return type == CatalogType::VIEW_ENTRY ? CatalogType::TABLE_ENTRY : type;
+}
+
+//! The kinds of the entries that a schema keeps among its functions
+constexpr CatalogType FUNCTION_TYPES[] = {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::TABLE_FUNCTION_ENTRY,
+                                          CatalogType::AGGREGATE_FUNCTION_ENTRY, CatalogType::MACRO_ENTRY,
+                                          CatalogType::TABLE_MACRO_ENTRY};
+
+bool IsFunction(CatalogType type) {
+	for (auto function_type : FUNCTION_TYPES) {
+		if (type == function_type) {
+			return true;
+		}
+	}
+	return false;
 }
 
 //! The error for an entry that is not visible. Its extra info marks it, so that the rebind can raise in its place the
@@ -263,7 +283,8 @@ namespace {
 Visibility &CurrentVisibility(ClientContext &context) {
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (!enforcement || !enforcement->visibility) {
-		throw InternalException("access_policies: no visibility for the statement being planned");
+		// fails the statement, and only it: an internal error would invalidate the database for every connection
+		throw PermissionException("access_policies: a name is looked up outside of the statement being planned");
 	}
 	return *enforcement->visibility;
 }
@@ -285,6 +306,11 @@ HiddenPart FindHidden(ClientContext &context, Visibility &visibility, const Qual
 	try {
 		CatalogEntryRetriever retriever(context);
 		if (type == CatalogType::SCHEMA_ENTRY) {
+			if (written.Path().size() == 1 && Catalog::GetCatalogEntry(context, written.Name())) {
+				// a name of one part names a catalog, if there is one (Binder::BindSchemaOrCatalog)
+				return visibility.CatalogVisible(written.Name().GetIdentifierName()) ? HiddenPart::NONE
+				                                                                     : HiddenPart::SCHEMA;
+			}
 			auto name = Binder::ResolveCatalog(retriever, written);
 			auto &catalog_name = name.Path().front();
 			if (!Catalog::GetCatalogEntry(context, catalog_name)) {
@@ -301,9 +327,12 @@ HiddenPart FindHidden(ClientContext &context, Visibility &visibility, const Qual
 			return Catalog::GetEntry(context, EntryLookupInfo(lookup_type, name), OnEntryNotFound::RETURN_NULL);
 		};
 		auto entry = lookup(LookupType(type));
-		if (!entry && type == CatalogType::MACRO_ENTRY) {
-			// DROP MACRO drops table macros too
-			entry = lookup(CatalogType::TABLE_MACRO_ENTRY);
+		if (!entry && IsFunction(type)) {
+			// the functions of a schema share their names: a call finds a function of another kind (and fails on its
+			// kind), and DROP MACRO drops table macros too
+			for (auto other : FUNCTION_TYPES) {
+				entry = entry ? entry : lookup(other);
+			}
 		}
 		if (entry) {
 			if (!visibility.IsVisible(entry->ParentSchema())) {
@@ -323,6 +352,11 @@ HiddenPart FindHidden(ClientContext &context, Visibility &visibility, const Qual
 		auto &catalog_name = name.Catalog();
 		if (!catalog_name.empty() && Catalog::GetCatalogEntry(context, catalog_name) &&
 		    !visibility.CatalogVisible(catalog_name.GetIdentifierName())) {
+			return HiddenPart::SCHEMA;
+		}
+		// a qualification that is no catalog was taken for one (s.t): it may be a schema
+		if (written.Path().size() >= 2 &&
+		    FindHidden(context, visibility, written.Parent(), CatalogType::SCHEMA_ENTRY) != HiddenPart::NONE) {
 			return HiddenPart::SCHEMA;
 		}
 		return HiddenPart::NONE;
@@ -425,6 +459,96 @@ void CheckForeignKeys(ClientContext &context, Visibility &visibility, CreateTabl
 	}
 }
 
+void CheckAlterDefinition(ClientContext &context, AlterInfo &info, CatalogEntry &entry) {
+	if (info.type != AlterType::ALTER_TABLE || entry.type != CatalogType::TABLE_ENTRY) {
+		return;
+	}
+	auto &alter = info.Cast<AlterTableInfo>();
+	auto &table = entry.Cast<TableCatalogEntry>();
+	auto &schema = table.ParentSchema();
+	auto catalog_name = schema.ParentCatalog().GetName().GetIdentifierName();
+	auto binder = Binder::CreateBinder(context);
+	Install(*binder, context);
+	binder->SetSearchPath(schema.ParentCatalog(), schema.GetSchemaPath());
+	vector<unique_ptr<Expression>> defaults;
+	try {
+		switch (alter.alter_table_type) {
+		case AlterTableType::ADD_COLUMN: {
+			auto column = alter.Cast<AddColumnInfo>().new_column.Copy();
+			binder->BindLogicalType(column.TypeMutable());
+			if (column.HasDefaultValue()) {
+				binder->BindDefaultValue(column, defaults, catalog_name, schema.GetSchemaPath());
+			}
+			break;
+		}
+		case AlterTableType::SET_DEFAULT: {
+			auto &set_default = alter.Cast<SetDefaultInfo>();
+			if (!set_default.expression || set_default.column_path.size() != 1) {
+				break;
+			}
+			auto &existing = table.GetColumns().GetColumn(set_default.column_path[0]);
+			ColumnDefinition column(existing.Name(), existing.Type());
+			column.SetDefaultValue(set_default.expression->Copy());
+			binder->BindDefaultValue(column, defaults, catalog_name, schema.GetSchemaPath());
+			break;
+		}
+		case AlterTableType::ALTER_COLUMN_TYPE: {
+			auto &change = alter.Cast<ChangeColumnTypeInfo>();
+			auto type = change.target_type;
+			binder->BindLogicalType(type);
+			if (change.expression) {
+				vector<Identifier> names;
+				vector<LogicalType> types;
+				for (auto &column : table.GetColumns().Logical()) {
+					names.push_back(column.Name());
+					types.push_back(column.Type());
+				}
+				binder->bind_context.AddGenericBinding(binder->GenerateTableIndex(), table.name, names, types);
+				ExpressionBinder expression_binder(*binder, context);
+				auto expression = change.expression->Copy();
+				expression_binder.Bind(expression);
+			}
+			break;
+		}
+		default:
+			break;
+		}
+	} catch (const std::exception &ex) {
+		ErrorData error(ex);
+		if (IsHiddenEntryError(error) || MustRethrow(ex)) {
+			throw;
+		}
+		// DuckDB raises the other errors when it alters the table
+	}
+}
+
+void CheckDependents(ClientContext &context, Visibility &visibility, CatalogEntry &entry, const string &what) {
+	auto dependencies = entry.ParentCatalog().GetDependencyManager();
+	if (!dependencies) {
+		return;
+	}
+	bool hidden = false;
+	dependencies->Scan(context, [&](CatalogEntry &object, CatalogEntry &dependent, const DependencyDependentFlags &) {
+		if (hidden || object.type != entry.type || object.name != entry.name ||
+		    dependent.type == CatalogType::INDEX_ENTRY || &object.ParentCatalog() != &entry.ParentCatalog()) {
+			// an index belongs to its table, and goes with it
+			return;
+		}
+		if (object.type != CatalogType::SCHEMA_ENTRY && object.ParentSchema().name != entry.ParentSchema().name) {
+			return;
+		}
+		hidden = !visibility.IsVisible(dependent);
+	});
+	if (hidden) {
+		auto name = entry.type == CatalogType::SCHEMA_ENTRY
+		                ? QualifiedName(entry.ParentCatalog().GetName(), Identifier(), entry.name)
+		                : QualifiedName(entry.ParentCatalog().GetName(), entry.ParentSchema().name, entry.name);
+		PolicyError::Refuse(StringUtil::Format("%s on %s %s", what, StringUtil::Lower(CatalogTypeToString(entry.type)),
+		                                       name.ToString()),
+		                    "an object that is not visible depends on it");
+	}
+}
+
 void CheckSearchPath(ClientContext &context, Visibility &visibility, const string &value, bool schema) {
 	auto set_type = schema ? CatalogSetPathType::SET_SCHEMA : CatalogSetPathType::SET_SCHEMAS;
 	vector<CatalogSearchEntry> written;
@@ -471,6 +595,39 @@ void CheckSessionPath(ClientContext &context, Visibility &visibility) {
 	}
 }
 
+void CheckLookedUpNames(ClientContext &context, Visibility &visibility, SQLStatement &statement) {
+	auto &checked =
+	    statement.type == StatementType::EXPLAIN_STATEMENT ? *statement.Cast<ExplainStatement>().stmt : statement;
+	bool looked_up = false;
+	if (checked.type == StatementType::CREATE_STATEMENT) {
+		auto type = checked.Cast<CreateStatement>().info->type;
+		looked_up = type == CatalogType::TYPE_ENTRY || type == CatalogType::INDEX_ENTRY;
+	}
+	for (auto &show : VisibilityErrors::Shows(checked)) {
+		looked_up = looked_up || show.get().show_type == ShowType::SHOW_FROM;
+	}
+	if (!looked_up) {
+		return;
+	}
+	auto hidden = VisibilityErrors::FirstHidden(context, visibility, checked);
+	if (hidden) {
+		throw HiddenEntryError(hidden->type, hidden->name.Name().GetIdentifierName());
+	}
+}
+
+void CheckAlterIfExists(ClientContext &context, Visibility &visibility, SQLStatement &statement) {
+	if (statement.type != StatementType::ALTER_STATEMENT) {
+		return;
+	}
+	auto &info = *statement.Cast<AlterStatement>().info;
+	if (info.if_not_found == OnEntryNotFound::THROW_EXCEPTION ||
+	    FindHidden(context, visibility, info.GetQualifiedName(), info.GetCatalogType()) == HiddenPart::NONE) {
+		return;
+	}
+	// DuckDB binds an ALTER of a missing entry with IF EXISTS into one that does nothing
+	visibility.AddReplaced(VisibilityErrors::ReplaceHidden(context, visibility, statement));
+}
+
 void HideOwnSetting(ClientContext &context, SQLStatement &statement) {
 	for (auto &show_ref : VisibilityErrors::Shows(statement)) {
 		auto &show = show_ref.get();
@@ -505,6 +662,12 @@ void CheckDrop(ClientContext &context, Visibility &visibility, DropStatement &st
 	auto part = FindHidden(context, visibility, info.GetQualifiedName(), info.type);
 	if (part == HiddenPart::NONE) {
 		return;
+	}
+	// a catalog that hides something is not fully visible. For a missing entry, DuckDB looks the entry up before
+	// StatementGuard refuses CASCADE there, but not a schema, nor with IF EXISTS
+	if (info.cascade &&
+	    (info.type == CatalogType::SCHEMA_ENTRY || info.if_not_found != OnEntryNotFound::THROW_EXCEPTION)) {
+		PolicyError::Refuse("DROP ... CASCADE", "it could drop or name objects that are not visible");
 	}
 	if (info.if_not_found == OnEntryNotFound::THROW_EXCEPTION) {
 		// DROP names the type it drops, a view included

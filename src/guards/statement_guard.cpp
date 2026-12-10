@@ -36,6 +36,7 @@
 #include "enforcement_context.hpp"
 #include "function_rules.hpp"
 #include "policy_errors.hpp"
+#include "session_state.hpp"
 #include "setting_rules.hpp"
 
 namespace duckdb {
@@ -108,6 +109,11 @@ static const char *RefusalReason(StatementType type) {
 // Helpers
 //===--------------------------------------------------------------------===//
 static void CheckNotMetadataCatalog(ClientContext &context, const string &catalog, const string &what) {
+	auto enforcement = AccessPoliciesState::Enforcement(context);
+	if (enforcement && enforcement->visibility && !enforcement->visibility->CatalogVisible(catalog)) {
+		// a hidden catalog fails as a missing one when it is looked up
+		return;
+	}
 	if (DuckLakeMetadata::IsMetadataCatalog(context, catalog)) {
 		PolicyError::Refuse(what, StringUtil::Format("\"%s\" is the metadata catalog of a DuckLake catalog", catalog));
 	}
@@ -213,6 +219,15 @@ static void AddDataWrite(EnforcementContext &enforcement, TableCatalogEntry &tab
 		}
 		auto linked = LookupTable(enforcement.context,
 		                          ForeignKeyTarget(table.ParentCatalog().GetName(), table.ParentSchema().name, info));
+		if (linked && enforcement.visibility && !enforcement.visibility->IsVisible(*linked)) {
+			// a row inserted into the referenced table can't break the foreign key, and tells nothing
+			bool insert = what == "INSERT" || what == "COPY FROM";
+			if (insert && info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
+				continue;
+			}
+			PolicyError::Refuse(what + " on table " + PolicyError::TableName(table),
+			                    "a foreign key links it to a table that is not visible");
+		}
 		if (!linked) {
 			PolicyError::Refuse(
 			    what + " on table " + PolicyError::TableName(table),
@@ -255,8 +270,12 @@ void StatementGuard::CheckWrite(EnforcementContext &enforcement, const WriteChec
 //===--------------------------------------------------------------------===//
 static void CheckCopy(EnforcementContext &enforcement, CopyInfo &info) {
 	auto what = info.is_from ? "COPY FROM" : "COPY TO";
-	if (info.is_from) {
-		// the file is read while COPY binds, so the table it writes to is checked first
+	auto hidden = enforcement.visibility &&
+	              VisibilityLookups::FindHidden(enforcement.context, *enforcement.visibility, info.GetQualifiedName(),
+	                                            CatalogType::TABLE_ENTRY) != HiddenPart::NONE;
+	if (info.is_from && !hidden) {
+		// the file is read while COPY binds, so the table it writes to is checked first (a hidden one fails as a
+		// missing one when COPY binds)
 		auto table = ResolveTarget(enforcement.context, info.GetQualifiedName()).table;
 		if (table) {
 			vector<WriteCheck> writes;
@@ -411,15 +430,24 @@ static void CheckAlter(EnforcementContext &enforcement, LogicalAlter &alter, vec
 	               info.Cast<AlterTableInfo>().alter_table_type == AlterTableType::RENAME_TABLE) ||
 	              (info.type == AlterType::ALTER_VIEW &&
 	               info.Cast<AlterViewInfo>().alter_view_type == AlterViewType::RENAME_VIEW);
-	if (rename && enforcement.visibility) {
+	if (!enforcement.visibility) {
+		return;
+	}
+	auto name = info.GetQualifiedName();
+	Binder::BindSchemaOrCatalog(enforcement.context, name);
+	auto entry = Catalog::GetEntry(enforcement.context, EntryLookupInfo(info.GetCatalogType(), name),
+	                               OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		return;
+	}
+	if (rename) {
 		// the entry takes a name, which `visible` may not list
-		auto name = info.GetQualifiedName();
-		Binder::BindSchemaOrCatalog(enforcement.context, name);
-		auto entry = Catalog::GetEntry(enforcement.context, EntryLookupInfo(info.GetCatalogType(), name),
-		                               OnEntryNotFound::RETURN_NULL);
-		if (entry) {
-			CheckVisibleSchema(enforcement, entry->ParentSchema(), "ALTER ... RENAME");
-		}
+		CheckVisibleSchema(enforcement, entry->ParentSchema(), "ALTER ... RENAME");
+	}
+	VisibilityLookups::CheckAlterDefinition(enforcement.context, info, *entry);
+	if (info.type != AlterType::SET_COMMENT && info.type != AlterType::SET_COLUMN_COMMENT) {
+		// a comment never fails on what depends on the entry
+		VisibilityLookups::CheckDependents(enforcement.context, *enforcement.visibility, *entry, "ALTER");
 	}
 }
 
@@ -457,6 +485,14 @@ static void CheckDrop(EnforcementContext &enforcement, LogicalDrop &drop, vector
 	CheckNotMetadataCatalog(context, target.catalog, what);
 	if (info.cascade && enforcement.visibility && !enforcement.visibility->CatalogFullyVisible(target.catalog)) {
 		PolicyError::Refuse(what, "it could drop or name objects that are not visible");
+	}
+	if (!info.cascade && enforcement.visibility && info.type != CatalogType::SCHEMA_ENTRY) {
+		auto name = info.GetQualifiedName();
+		Binder::BindSchemaOrCatalog(context, name);
+		auto entry = Catalog::GetEntry(context, EntryLookupInfo(info.type, name), OnEntryNotFound::RETURN_NULL);
+		if (entry) {
+			VisibilityLookups::CheckDependents(context, *enforcement.visibility, *entry, "DROP");
+		}
 	}
 	if (info.cascade) {
 		// CASCADE also drops what depends on the entry (a table whose default uses a sequence, whose column has a
