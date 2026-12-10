@@ -5,13 +5,19 @@
 #include "plan_protection.hpp"
 #include "session_state.hpp"
 #include "statement_guard.hpp"
+#include "visibility.hpp"
 
 namespace duckdb {
 
 void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &statement) {
+	// with `visible`, the rebind after a catalog error raises the error again, without its suggestions
+	AccessPoliciesState::ThrowPendingError(input.context);
 	auto enforcement = AccessPoliciesState::Enforcement(input.context);
 	if (enforcement) {
 		StatementGuard::CheckStatement(*enforcement, statement);
+		if (enforcement->policies->visible) {
+			Visibility::CheckLookups(input.binder, enforcement->policies->visible);
+		}
 	}
 }
 

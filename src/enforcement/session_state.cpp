@@ -71,6 +71,37 @@ void AccessPoliciesState::QueryEnd() {
 	enforcement.reset();
 }
 
+bool AccessPoliciesState::CanRequestRebind() {
+	auto latched = GetPolicies();
+	return latched && latched->visible;
+}
+
+RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQLStatement &statement,
+                                                     ErrorData &error) {
+	auto latched = GetPolicies();
+	if (!latched || !latched->visible || error.Type() != ExceptionType::CATALOG) {
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	auto &message = error.RawMessage();
+	auto suggestion = message.find("\nDid you mean");
+	if (suggestion == string::npos) {
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	auto extra_info = error.ExtraInfo();
+	extra_info.erase("candidates");
+	pending_error = make_uniq<pair<string, unordered_map<string, string>>>(message.substr(0, suggestion), extra_info);
+	return RebindQueryInfo::ATTEMPT_TO_REBIND;
+}
+
+void AccessPoliciesState::ThrowPendingError(ClientContext &context) {
+	auto state = Get(context);
+	if (!state || !state->pending_error) {
+		return;
+	}
+	auto pending = std::move(state->pending_error);
+	throw CatalogException(pending->second, pending->first);
+}
+
 RebindQueryInfo AccessPoliciesState::OnRebindPreparedStatement(ClientContext &context,
                                                                BindPreparedStatementCallbackInfo &info,
                                                                RebindQueryInfo current_rebind) {

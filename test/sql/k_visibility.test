@@ -1,0 +1,369 @@
+# name: test/sql/k_visibility.test
+# description: K. The `visible` allow-list: objects it doesn't list behave as if they didn't exist. K6 states
+# behavior that is not implemented yet, and is skipped until it is
+# group: [sql]
+
+require access_policies
+
+statement ok
+ATTACH ':memory:' AS hiddendb
+
+statement ok
+CREATE TABLE hiddendb.main.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.vis
+
+statement ok
+CREATE SCHEMA memory.hid
+
+statement ok
+CREATE TABLE memory.vis.ok(a INTEGER)
+
+statement ok
+INSERT INTO memory.vis.ok VALUES (1)
+
+statement ok
+CREATE TABLE memory.hid.inside(a INTEGER)
+
+statement ok
+CREATE MACRO memory.hid.m(x) AS x + 1
+
+statement ok
+CREATE TABLE memory.main.customers(id INTEGER, email VARCHAR)
+
+statement ok
+INSERT INTO memory.main.customers VALUES (1, 'a@x.io'), (2, 'b@x.io')
+
+statement ok
+CREATE TABLE memory.main.secret(id INTEGER, salary INTEGER)
+
+statement ok
+INSERT INTO memory.main.secret VALUES (1, 100)
+
+statement ok
+CREATE TABLE memory.main.acl(id INTEGER)
+
+statement ok
+INSERT INTO memory.main.acl VALUES (1)
+
+statement ok
+CREATE VIEW memory.main.v_secret AS SELECT * FROM memory.main.secret
+
+# K0: `visible` is validated when it is set
+statement error con_k0_empty
+SET access_policies = '{"visible": []}'
+----
+Invalid Input Error: Invalid value for "access_policies": "visible" cannot be empty
+
+statement error con_k0_object
+SET access_policies = '{"visible": {}}'
+----
+Invalid Input Error: Invalid value for "access_policies": "visible" must be an array, not an object
+
+statement error con_k0_no_selector
+SET access_policies = '{"visible": [{}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible" has no selector: give one of "catalogs", "schemas", "tables" or "tag"
+
+statement error con_k0_two_selectors
+SET access_policies = '{"visible": [{"catalogs": ["a"], "schemas": ["a.b"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible" has more than one selector
+
+statement error con_k0_empty_list
+SET access_policies = '{"visible": [{"tables": []}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": "tables" of entry 1 of "visible" cannot be empty
+
+statement error con_k0_schema_form
+SET access_policies = '{"visible": [{"schemas": ["a"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a" must have the form catalog.schema
+
+statement error con_k0_table_form
+SET access_policies = '{"visible": [{"tables": ["a.b"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a.b" must have the form catalog.schema.table
+
+statement error con_k0_catalog_form
+SET access_policies = '{"visible": [{"catalogs": ["a.b"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a.b" must have the form catalog
+
+statement error con_k0_extra
+SET access_policies = '{"visible": [{"catalogs": ["a"], "extra": 1}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": unknown field "extra" in entry 1 of "visible"
+
+statement error con_k0_tag
+SET access_policies = '{"visible": [{"catalogs": ["a"]}, {"tag": {"name": ""}}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": the tag name of entry 2 of "visible" cannot be empty
+
+# masks and row filters keep their messages
+statement error con_k0_mask_form
+SET access_policies = '{"masks": [{"name": "m", "columns": ["a.b"], "default": "NULL"}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": policy "m": "a.b" must have the form catalog.schema.table.column
+
+statement ok con_k0_catalog
+SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+
+query I con_k0_catalog
+SELECT count(*) FROM memory.main.customers
+----
+2
+
+# con_v sees memory.main.customers, the view memory.main.v_secret and the whole schema memory.vis. Not memory.main.secret,
+# memory.main.acl (which the row filter of customers reads), the schema memory.hid, nor the catalog hiddendb
+statement ok con_v
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.v_secret"]},
+                                     {"schemas": ["memory.vis"]}],
+  "row_filters": [{"name": "acl", "tables": ["memory.main.customers"], "filter": "id IN (SELECT id FROM memory.main.acl)"}]}$$
+
+# K1: visible objects work, and policies still read hidden tables
+query II con_v
+SELECT id, email FROM memory.main.customers
+----
+1	a@x.io
+
+query I con_v
+SELECT a FROM memory.vis.ok
+----
+1
+
+statement ok con_v
+PREPARE count_customers AS SELECT count(*) FROM memory.main.customers
+
+query I con_v
+EXECUTE count_customers
+----
+1
+
+# K2: a hidden object can't be read, whatever names it: the error is the one of a table that doesn't exist, without
+# suggestions (with or without the position of the name: K6 asks for it)
+statement error con_v
+SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query_table('memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM pragma_table_info('memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+DESCRIBE memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n
+
+statement error con_v
+DESCRIBE memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n
+
+statement error con_v
+PREPARE read_secret AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# a visible view over a hidden table fails, as if the table had been dropped
+statement error con_v
+SELECT * FROM memory.main.v_secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# K3: catalog errors suggest nothing, so a typo can't reveal a hidden name (nor, for now, a visible one)
+statement error con_v
+SELECT * FROM memory.main.secre
+----
+<REGEX>:Catalog Error: Table with name secre does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM memory.main.customer
+----
+<REGEX>:Catalog Error: Table with name customer does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT lowr('A')
+----
+<REGEX>:Catalog Error: Scalar Function with name lowr does not exist!\n\nLINE 1: .*
+
+# K4: catalog listings only show visible objects
+query III con_v
+SELECT database_name, schema_name, table_name FROM duckdb_tables() ORDER BY ALL
+----
+memory	main	customers
+memory	vis	ok
+
+query III con_v
+SELECT database_name, schema_name, view_name FROM duckdb_views() WHERE NOT internal ORDER BY ALL
+----
+memory	main	v_secret
+
+query II con_v
+SELECT database_name, schema_name FROM duckdb_schemas() WHERE NOT internal ORDER BY ALL
+----
+memory	vis
+
+query I con_v
+SELECT database_name FROM duckdb_databases() ORDER BY ALL
+----
+memory
+system
+temp
+
+query III con_v
+SELECT table_catalog, table_schema, table_name FROM information_schema.tables ORDER BY ALL
+----
+memory	main	customers
+memory	main	v_secret
+memory	vis	ok
+
+query I con_v
+SELECT DISTINCT table_name FROM duckdb_columns() WHERE database_name = 'memory' ORDER BY ALL
+----
+customers
+ok
+v_secret
+
+query III con_v
+SELECT database, schema, name FROM (SHOW ALL TABLES) ORDER BY ALL
+----
+memory	main	customers
+memory	main	v_secret
+memory	vis	ok
+
+query I con_v
+SELECT count(*) FROM duckdb_tables()
+----
+2
+
+query I con_v
+SELECT count(*) FROM duckdb_functions() WHERE function_name = 'm'
+----
+0
+
+# an expression of the query that raises an error never runs on the rows of hidden objects
+query I con_v
+SELECT table_name FROM duckdb_tables() WHERE CASE WHEN table_name = 'secret' THEN error('found it') ELSE true END
+ORDER BY ALL
+----
+customers
+ok
+
+# K6: behavior that is not implemented yet. Skipped until it is: each task that implements a part moves it out
+mode skip
+
+# K6.1: the error for a hidden object is exactly the one for a missing object, position of the name included
+statement error con_v
+SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM nosuchdb.main.t
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM hiddendb.main.t
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM memory.nosuch.inside
+----
+<REGEX>:Catalog Error: Table with name "nosuch\.inside" does not exist because schema "nosuch" does not exist\.\n\nLINE 1: .*
+
+statement error con_v
+SELECT * FROM memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n\nLINE 1: .*
+
+statement error con_v
+SELECT memory.nosuch.m(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name m does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SELECT memory.hid.m(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name m does not exist!\n\nLINE 1: .*
+
+# K6.2: the bodies of views and macros can't read hidden tables either (DuckDB binds them with a lookup callback of
+# its own, which replaces the one of the extension)
+statement error con_v
+CREATE VIEW memory.vis.v2 AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: .*
+
+statement error con_v
+CREATE VIEW memory.vis.v2 AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+CREATE MACRO memory.vis.mm() AS TABLE SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# K6.3: USE can't switch to a hidden catalog or schema
+statement error con_v
+USE nosuchdb
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "nosuchdb" found\.\n
+
+statement error con_v
+USE hiddendb
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hiddendb" found\.\n
+
+statement error con_v
+USE memory.nosuch
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory\.nosuch" found\.\n
+
+statement error con_v
+USE memory.hid
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory\.hid" found\.\n
+
+# K6.4: creating an entry in a partly visible schema (one that is only visible as the parent of listed tables) is
+# refused, since the new entry would be hidden from its own creator. Creating in a fully visible schema works
+statement error con_v
+CREATE TABLE memory.main.mine(x INTEGER)
+----
+<REGEX>:Permission Error: access_policies: .*memory\.main.*
+
+# the refusal comes before DuckDB checks the name, so a name that a hidden table takes isn't told apart
+statement error con_v
+CREATE TABLE memory.main.secret(x INTEGER)
+----
+<REGEX>:Permission Error: access_policies: .*memory\.main.*
+
+statement ok con_v
+CREATE TABLE memory.vis.mine(x INTEGER)
+
+query I con_v
+SELECT count(*) FROM memory.vis.mine
+----
+0
+
+mode unskip

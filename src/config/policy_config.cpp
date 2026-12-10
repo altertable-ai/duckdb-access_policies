@@ -18,9 +18,23 @@ bool TagSelector::Matches(const vector<MetadataTag> &tags) const {
 	return false;
 }
 
-QualifiedObjectName QualifiedObjectName::Parse(const string &text, idx_t expected_parts, const string &policy_name) {
+//! The form of a name with that many parts, for error messages
+static const char *NameForm(idx_t parts) {
+	switch (parts) {
+	case 1:
+		return "catalog";
+	case 2:
+		return "catalog.schema";
+	case 3:
+		return "catalog.schema.table";
+	default:
+		return "catalog.schema.table.column";
+	}
+}
+
+QualifiedObjectName QualifiedObjectName::Parse(const string &text, idx_t expected_parts, const string &owner) {
 	auto invalid = [&]() {
-		PolicyError::InvalidSetting(StringUtil::Format("policy \"%s\": invalid name \"%s\"", policy_name, text));
+		PolicyError::InvalidSetting(StringUtil::Format("%s: invalid name \"%s\"", owner, text));
 	};
 	QualifiedObjectName result;
 	string current;
@@ -60,8 +74,7 @@ QualifiedObjectName QualifiedObjectName::Parse(const string &text, idx_t expecte
 	result.parts.push_back(current);
 	if (result.parts.size() != expected_parts) {
 		PolicyError::InvalidSetting(
-		    StringUtil::Format("policy \"%s\": \"%s\" must have the form %s", policy_name, text,
-		                       expected_parts == 4 ? "catalog.schema.table.column" : "catalog.schema.table"));
+		    StringUtil::Format("%s: \"%s\" must have the form %s", owner, text, NameForm(expected_parts)));
 	}
 	return result;
 }
@@ -222,13 +235,14 @@ private:
 	unordered_map<string, JSONValue> members;
 };
 
-static TagSelector ParseTag(const JSONValue &value, const string &policy_name) {
-	JSONObject members(value, StringUtil::Format("the tag selector of policy \"%s\"", policy_name), {"name", "value"});
+//! A tag selector. `owner` describes what it belongs to, for error messages (`policy "name"`)
+static TagSelector ParseTag(const JSONValue &value, const string &owner) {
+	JSONObject members(value, "the tag selector of " + owner, {"name", "value"});
 	TagSelector tag;
-	tag.name = GetNonEmptyString(members.Require("name"), "the tag name of policy \"" + policy_name + "\"");
+	tag.name = GetNonEmptyString(members.Require("name"), "the tag name of " + owner);
 	auto tag_value = members.Get("value");
 	if (tag_value) {
-		tag.value = GetString(*tag_value, "the tag value of policy \"" + policy_name + "\"");
+		tag.value = GetString(*tag_value, "the tag value of " + owner);
 	}
 	return tag;
 }
@@ -248,7 +262,7 @@ static Selector ParseSelector(const JSONObject &members, const string &objects_f
 	}
 	Selector selector;
 	if (tag) {
-		selector.tag = ParseTag(*tag, policy_name);
+		selector.tag = ParseTag(*tag, "policy \"" + policy_name + "\"");
 		return selector;
 	}
 	if (!objects->IsArray()) {
@@ -257,7 +271,7 @@ static Selector ParseSelector(const JSONObject &members, const string &objects_f
 	}
 	objects->IterateArray([&](JSONValue entry) {
 		auto text = GetNonEmptyString(entry, "a name in \"" + objects_field + "\" of policy \"" + policy_name + "\"");
-		selector.AddObject(QualifiedObjectName::Parse(text, parts, policy_name));
+		selector.AddObject(QualifiedObjectName::Parse(text, parts, "policy \"" + policy_name + "\""));
 	});
 	if (selector.objects.empty()) {
 		PolicyError::InvalidSetting(
@@ -328,6 +342,99 @@ static RowFilterPolicy ParseRowFilter(ClientContext &context, const JSONValue &v
 	return filter;
 }
 
+//! The `visible` allow-list: a non-empty array of selectors, each an object with exactly one of "catalogs",
+//! "schemas", "tables" (lists of names) or "tag"
+static shared_ptr<const VisibleObjects> ParseVisible(const JSONValue &value) {
+	if (!value.IsArray()) {
+		PolicyError::InvalidSetting(StringUtil::Format("\"visible\" must be an array, not %s", JSONTypeName(value)));
+	}
+	static const pair<const char *, idx_t> NAME_SELECTORS[] = {{"catalogs", 1}, {"schemas", 2}, {"tables", 3}};
+	auto result = make_shared_ptr<VisibleObjects>();
+	idx_t index = 0;
+	value.IterateArray([&](JSONValue entry) {
+		index++;
+		auto what = StringUtil::Format("entry %llu of \"visible\"", static_cast<uint64_t>(index));
+		JSONObject members(entry, what, {"catalogs", "schemas", "tables", "tag"});
+		idx_t selectors = members.Get("tag") ? 1 : 0;
+		for (auto &selector : NAME_SELECTORS) {
+			selectors += members.Get(selector.first) ? 1 : 0;
+		}
+		if (selectors == 0) {
+			PolicyError::InvalidSetting(StringUtil::Format(
+			    "%s has no selector: give one of \"catalogs\", \"schemas\", \"tables\" or \"tag\"", what));
+		}
+		if (selectors > 1) {
+			PolicyError::InvalidSetting(StringUtil::Format("%s has more than one selector", what));
+		}
+		auto tag = members.Get("tag");
+		if (tag) {
+			result->tags.push_back(ParseTag(*tag, what));
+			return;
+		}
+		for (auto &selector : NAME_SELECTORS) {
+			auto list = members.Get(selector.first);
+			if (!list) {
+				continue;
+			}
+			if (!list->IsArray()) {
+				PolicyError::InvalidSetting(StringUtil::Format("\"%s\" of %s must be an array of names, not %s",
+				                                               selector.first, what, JSONTypeName(*list)));
+			}
+			idx_t names = 0;
+			list->IterateArray([&](JSONValue name_value) {
+				names++;
+				auto text = GetNonEmptyString(name_value, StringUtil::Format("a name in \"%s\" of %s", selector.first, what));
+				result->Add(QualifiedObjectName::Parse(text, selector.second, what).parts);
+			});
+			if (names == 0) {
+				PolicyError::InvalidSetting(StringUtil::Format("\"%s\" of %s cannot be empty", selector.first, what));
+			}
+		}
+	});
+	if (index == 0) {
+		PolicyError::InvalidSetting("\"visible\" cannot be empty");
+	}
+	return std::move(result);
+}
+
+void VisibleObjects::Add(const vector<string> &parts) {
+	D_ASSERT(parts.size() >= 1 && parts.size() <= 3);
+	auto catalog = QualifiedObjectName::Key({parts[0]});
+	if (parts.size() == 1) {
+		catalogs.insert(catalog);
+		return;
+	}
+	catalog_parents.insert(catalog);
+	auto schema = QualifiedObjectName::Key({parts[0], parts[1]});
+	if (parts.size() == 2) {
+		schemas.insert(schema);
+		return;
+	}
+	schema_parents.insert(schema);
+	entries.insert(QualifiedObjectName::Key(parts));
+}
+
+bool VisibleObjects::CatalogListed(const string &catalog) const {
+	auto key = QualifiedObjectName::Key({catalog});
+	return catalogs.count(key) || catalog_parents.count(key);
+}
+
+bool VisibleObjects::SchemaListed(const string &catalog, const string &schema) const {
+	return SchemaFullyListed(catalog, schema) || schema_parents.count(QualifiedObjectName::Key({catalog, schema}));
+}
+
+bool VisibleObjects::EntryListed(const string &catalog, const string &schema, const string &name) const {
+	return SchemaFullyListed(catalog, schema) || entries.count(QualifiedObjectName::Key({catalog, schema, name}));
+}
+
+bool VisibleObjects::CatalogFullyListed(const string &catalog) const {
+	return catalogs.count(QualifiedObjectName::Key({catalog}));
+}
+
+bool VisibleObjects::SchemaFullyListed(const string &catalog, const string &schema) const {
+	return CatalogFullyListed(catalog) || schemas.count(QualifiedObjectName::Key({catalog, schema}));
+}
+
 template <class POLICY>
 static vector<POLICY> ParseList(ClientContext &context, const JSONValue &value, const string &list,
                                 POLICY (*parse)(ClientContext &context, const JSONValue &value, idx_t index)) {
@@ -346,7 +453,7 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(ClientContext &context, c
 		PolicyError::InvalidSetting(StringUtil::Format("not valid JSON (%s at position %llu)", error.message,
 		                                               static_cast<uint64_t>(error.position)));
 	}
-	JSONObject members(document->GetRoot(), "the value", {"principal", "attributes", "masks", "row_filters"});
+	JSONObject members(document->GetRoot(), "the value", {"principal", "attributes", "masks", "row_filters", "visible"});
 
 	auto result = make_shared_ptr<AccessPolicies>();
 	auto principal = members.Get("principal");
@@ -374,6 +481,10 @@ shared_ptr<const AccessPolicies> AccessPolicies::Parse(ClientContext &context, c
 	auto row_filters = members.Get("row_filters");
 	if (row_filters) {
 		result->row_filters = ParseList<RowFilterPolicy>(context, *row_filters, "row_filters", ParseRowFilter);
+	}
+	auto visible = members.Get("visible");
+	if (visible) {
+		result->visible = ParseVisible(*visible);
 	}
 
 	unordered_set<string> names;
