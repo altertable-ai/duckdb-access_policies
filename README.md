@@ -535,6 +535,11 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   tagged tables. A schema nested in another one is visible only when its catalog is listed.
 - **`visible` alone is a policy**: the connection is restricted, as with masks or row filters. Without `visible`,
   everything is visible.
+- **A DuckLake table is visible for what it is now**, as policies apply to it: by its name and its tags at the latest
+  snapshot, not by the name it has in the snapshot read. A read `AT (VERSION => n)` or `AT (TIMESTAMP => ...)`, or in a
+  transaction that started earlier, of a name that was then a table renamed since fails as for a missing table when
+  that table is not visible now (when another connection renamed a hidden table and gave its name to a visible one).
+  A visible table is still read at a snapshot where it has its name.
 - **Hidden objects fail as missing ones**: every name the connection resolves (tables, views, macros, functions of a
   schema, sequences, types, schemas) is checked, and a hidden object raises exactly DuckDB's error for a missing one,
   with the name as written and its position. A table in a hidden schema or catalog gets DuckDB's
@@ -566,6 +571,8 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
 - **Dependencies on hidden objects are refused, not named**: DuckDB's error for a `DROP` or `ALTER` of an object that
   another object depends on names that object, so a `DROP` or `ALTER` of a visible object that a hidden one depends on
   (a sequence in the default of a hidden table, a type of its column, a table it references) is refused instead.
+  DuckDB's error for a `DROP SCHEMA` of a schema that isn't empty names an entry in it, so a `DROP SCHEMA` of a schema
+  with a hidden entry (a partly visible schema, or one with a nested schema) is refused too.
   `DELETE` and `UPDATE` of a table that a foreign key links to a hidden table are refused too, since the foreign key
   check would tell about its rows; `INSERT` into the referenced table is allowed. The refusal itself tells that some
   hidden object depends on the visible one.
@@ -603,9 +610,14 @@ What `visible` doesn't hide:
   scalar macro or type named there is found, and its value on constants can show in the result or the error
   (`PRAGMA table_info(lake.private.m('x'))`). PRAGMA values can't contain subqueries, so no table is read this way.
   Don't rely on `visible` to keep the definitions of macros and types secret.
-- **Tags that can't be read**: a transaction that changed the schema of a DuckLake catalog can't read its tags until it
-  commits (see the limitations below), so the tables that `visible` selects by tag in that catalog are hidden until
-  then.
+- **A hidden catalog with the name of a visible schema**: DuckDB resolves `x.t`, where `x` can be a schema of the
+  default catalog or a catalog, with a lookup of attached databases that no extension can intercept
+  (`Binder::BindSchemaOrCatalog`). When a visible schema `x` and a hidden catalog `x` both exist, the name fails with
+  DuckDB's `Ambiguous reference to catalog or schema "x"`, which tells that the hidden catalog exists (not what is in
+  it). Don't give hidden catalogs the names of visible schemas; fixing it needs a change in DuckDB.
+- **Metadata that can't be read**: a transaction that changed the schema of a DuckLake catalog can't read its metadata
+  until it commits (see the limitations below), so in a catalog that is not listed whole, the tables and views that
+  `visible` selects by tag or by name are hidden until then, except in fully visible schemas.
 
 ## Functions in policies
 
@@ -840,6 +852,12 @@ A connection with policies runs, for each statement:
 A policy can match a catalog when it has a `tag` selector (any DuckLake catalog), or when its `columns` or `tables`
 selector names that catalog. With only `columns` and `tables` selectors, catalogs they don't name are never queried.
 
+With `visible`, a statement also runs one **entries query** per DuckLake catalog that is partly visible or that a
+`tag` selector can select from, the first time it resolves a name or lists objects in it: the tables and views the
+transaction sees, with their names and tags at the latest snapshot. A read `AT (...)` of a table that is not in a fully
+visible schema runs one more tags query for it, when its name is resolved. Catalogs listed whole are never queried for
+`visible`.
+
 The tags query is one SQL statement over the metadata tables of the catalog (`ducklake_snapshot`, `ducklake_schema`,
 `ducklake_table`, `ducklake_column`, `ducklake_tag` and `ducklake_column_tag`). On a metadata catalog stored in a local
 DuckDB file, it adds about 13 ms to each statement that reads a DuckLake table, whether a tag matches or not. That
@@ -859,7 +877,8 @@ The query fails rather than returning unprotected data when:
 - a mask fails when it runs (without the message of the error either);
 - two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a
-  table or column that was dropped since), or the transaction changed the schema of the DuckLake catalog;
+  table or column that was dropped since), or the transaction changed the schema of the DuckLake catalog; with
+  `visible`, the tables and views that can't be told apart are hidden;
 - a query shape can't be checked (a `COPY` path that isn't constant, a `DROP` of an entry kind the extension doesn't
   know).
 
@@ -937,11 +956,11 @@ columns by writing to its metadata tables.
 | `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
 | `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path`, `RESET` |
 | `k_visibility_paths.test` | `visible`: names resolved only once bound (computed strings, macro parameters, types in strings), objects of the host that use hidden ones, listings however reached, plans, profiles and JSON errors |
-| `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs |
+| `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, the catalog-or-schema ambiguity (pinned) |
 | `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
 | `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
-| `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden |
-| `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files |
+| `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |
+| `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files, time travel and transactions to a table renamed since |
 
 ### Layout
 

@@ -33,6 +33,7 @@
 #include "hidden_lookups.hpp"
 #include "own_setting.hpp"
 #include "statement_guard.hpp"
+#include "statement_names.hpp"
 #include "policy_errors.hpp"
 #include "upstream_compat.hpp"
 #include "visibility.hpp"
@@ -177,24 +178,60 @@ void CheckDependents(EnforcementContext &enforcement, CatalogEntry &entry, const
 		return;
 	}
 	bool hidden = false;
-	dependencies->Scan(
-	    enforcement.context, [&](CatalogEntry &object, CatalogEntry &dependent, const DependencyDependentFlags &) {
-		    if (hidden || object.type != entry.type || object.name != entry.name ||
-		        dependent.type == CatalogType::INDEX_ENTRY || &object.ParentCatalog() != &entry.ParentCatalog()) {
-			    // an index belongs to its table, and goes with it
-			    return;
-		    }
-		    if (object.type != CatalogType::SCHEMA_ENTRY && object.ParentSchema().name != entry.ParentSchema().name) {
-			    return;
-		    }
-		    hidden = !visibility.IsVisible(dependent);
-	    });
+	dependencies->Scan(enforcement.context, [&](CatalogEntry &object, CatalogEntry &dependent,
+	                                            const DependencyDependentFlags &) {
+		if (hidden || object.type != entry.type || object.name != entry.name ||
+		    dependent.type == CatalogType::INDEX_ENTRY || &object.ParentCatalog() != &entry.ParentCatalog()) {
+			// an index belongs to its table, and goes with it
+			return;
+		}
+		if (object.type == CatalogType::SCHEMA_ENTRY
+		        ? object.Cast<SchemaCatalogEntry>().GetSchemaPath() != entry.Cast<SchemaCatalogEntry>().GetSchemaPath()
+		        : object.ParentSchema().GetSchemaPath() != entry.ParentSchema().GetSchemaPath()) {
+			// an entry of another schema with the same name (schemas nest, and nested schemas share names)
+			return;
+		}
+		hidden = !visibility.IsVisible(dependent);
+	});
 	if (hidden) {
 		auto name = entry.type == CatalogType::SCHEMA_ENTRY
 		                ? QualifiedName(entry.ParentCatalog().GetName(), Identifier(), entry.name)
 		                : QualifiedName(entry.ParentCatalog().GetName(), entry.ParentSchema().name, entry.name);
 		PolicyError::Refuse(StringUtil::Format("%s on %s %s", what, StringUtil::Lower(CatalogTypeToString(entry.type)),
 		                                       name.ToString()),
+		                    "an object that is not visible depends on it");
+	}
+}
+
+//! The kinds of entries a schema holds, which DuckDB's error for a DROP SCHEMA of a schema that isn't empty names
+constexpr CatalogType SCHEMA_CONTENT_TYPES[] = {
+    CatalogType::TABLE_ENTRY,           CatalogType::SEQUENCE_ENTRY,        CatalogType::TYPE_ENTRY,
+    CatalogType::INDEX_ENTRY,           CatalogType::MACRO_ENTRY,           CatalogType::TABLE_MACRO_ENTRY,
+    CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::TABLE_FUNCTION_ENTRY,  CatalogType::AGGREGATE_FUNCTION_ENTRY,
+    CatalogType::COPY_FUNCTION_ENTRY,   CatalogType::PRAGMA_FUNCTION_ENTRY, CatalogType::COLLATION_ENTRY};
+
+//! DROP SCHEMA without CASCADE of a schema that isn't empty fails with an error that names what is in it: its entries
+//! and its nested schemas, which are not dependencies of the schema (DuckDB's DropEntry, DuckLake's TryDropSchema).
+//! Refused, naming none of them, when one of them is not visible
+void CheckSchemaContent(EnforcementContext &enforcement, SchemaCatalogEntry &schema) {
+	auto &context = enforcement.context;
+	auto &visibility = enforcement.visibility;
+	bool hidden = false;
+	auto check = [&](CatalogEntry &entry) {
+		hidden = hidden || !visibility.IsVisible(entry);
+	};
+	auto transaction = schema.ParentCatalog().GetCatalogTransaction(context);
+	schema.ScanSchemaTree(transaction, [&](SchemaCatalogEntry &member) {
+		if (&member != &schema) {
+			check(member);
+		}
+		for (auto type : SCHEMA_CONTENT_TYPES) {
+			member.Scan(context, type, check);
+		}
+	});
+	if (hidden) {
+		auto name = QualifiedName(schema.ParentCatalog().GetName(), Identifier(), schema.name);
+		PolicyError::Refuse(StringUtil::Format("DROP on schema %s", name.ToString()),
 		                    "an object that is not visible depends on it");
 	}
 }
@@ -284,7 +321,9 @@ void CheckAlter(EnforcementContext &enforcement, AlterInfo &info) {
 	}
 }
 
-//! DROP: CASCADE only in a fully visible catalog; refused when an object that is not visible depends on the entry
+//! DROP: CASCADE only in a fully visible catalog; refused when an object that is not visible depends on the entry. A
+//! schema depends on every entry in it (nested schemas included), which DuckDB's error for a DROP SCHEMA of a schema
+//! that isn't empty names
 void CheckDrop(EnforcementContext &enforcement, DropInfo &info) {
 	if (info.type == CatalogType::PREPARED_STATEMENT) {
 		// DEALLOCATE (StatementGuard refuses a DROP of anything else that isn't an entry of a schema)
@@ -297,8 +336,24 @@ void CheckDrop(EnforcementContext &enforcement, DropInfo &info) {
 		}
 		return;
 	}
-	if (target.entry && info.type != CatalogType::SCHEMA_ENTRY) {
-		CheckDependents(enforcement, *target.entry, "DROP");
+	optional_ptr<CatalogEntry> entry = target.entry;
+	if (info.type == CatalogType::SCHEMA_ENTRY) {
+		// once bound, the name of the schema is resolved: [catalog, parent schemas..., schema]
+		// (Binder::Bind(DropStatement))
+		auto &name = info.GetQualifiedName();
+		auto catalog =
+		    name.Path().empty() ? nullptr : Catalog::GetCatalogEntry(enforcement.context, name.Path().front());
+		if (catalog) {
+			auto schema = catalog->GetSchema(enforcement.context, EntryLookupInfo(CatalogType::SCHEMA_ENTRY, name),
+			                                 OnEntryNotFound::RETURN_NULL);
+			if (schema) {
+				CheckSchemaContent(enforcement, *schema);
+				entry = &schema->Cast<CatalogEntry>();
+			}
+		}
+	}
+	if (entry) {
+		CheckDependents(enforcement, *entry, "DROP");
 	}
 }
 
@@ -373,6 +428,23 @@ void CheckReset(Visibility &visibility, CatalogSetPathType set_type) {
 	}
 }
 
+//! The references read AT a snapshot that Rename couldn't replace (a table without its schema may be a CTE): the names
+//! of those that name a table that is not visible for what it is now, which the lookups then fail on when DuckDB finds
+//! that table, and only it (a CTE is no lookup)
+void CollectHiddenAtSnapshot(EnforcementContext &enforcement, SQLStatement &statement) {
+	auto &hidden = enforcement.bind_state.hidden_at_snapshot;
+	StatementNames::Visit(statement, [&](StatementName &name) {
+		if (!name.at_clause || name.replaceable) {
+			return false;
+		}
+		auto found = HiddenLookups::Find(enforcement.visibility, name.name, name.type, name.schema, name.at_clause);
+		if (found) {
+			hidden.insert(StringUtil::Lower(name.name.Name().GetIdentifierName()));
+		}
+		return false;
+	});
+}
+
 } // namespace
 
 namespace VisibilityGuard {
@@ -391,6 +463,7 @@ void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &stat
 	}
 	state.renamed = enforcement.hidden_names.Rename(statement);
 	OwnSetting::HideInShow(context, state.renamed.shows);
+	CollectHiddenAtSnapshot(enforcement, statement);
 	auto &bound = EffectiveStatement(statement);
 	if (bound.type == StatementType::CREATE_STATEMENT) {
 		auto &info = *bound.Cast<CreateStatement>().info;

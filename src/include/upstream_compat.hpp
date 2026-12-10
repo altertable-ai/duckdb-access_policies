@@ -19,7 +19,9 @@
 namespace duckdb {
 
 struct AlterTableInfo;
+class AtClause;
 class Binder;
+class BoundAtClause;
 class ColumnList;
 struct CreateTableInfo;
 class SchemaCatalogEntry;
@@ -81,6 +83,9 @@ void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTa
 //! The oid that duckdb_types() gives a built-in type, from its logical_type column (DuckDBTypesFunction,
 //! duckdb_types.cpp)
 int64_t BuiltInTypeOid(const string &logical_type);
+//! Mirrors DuckDB (Binder::BindAtClause, bind_basetableref.cpp, which is private): the AT clause of a table reference,
+//! bound and evaluated as DuckDB does when it binds the reference. Throws what DuckDB would throw
+unique_ptr<BoundAtClause> BindAtClause(ClientContext &context, const AtClause &at_clause);
 
 } // namespace UpstreamCompat
 

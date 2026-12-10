@@ -87,6 +87,9 @@ struct DuckLakeEntryTags {
 	//! The names of the schema and of the entry, as the transaction sees them
 	string schema;
 	string name;
+	//! Its names at the latest snapshot, which differ when it was renamed since; empty when it was dropped since
+	string latest_schema;
+	string latest_name;
 	//! The tags on the entry at the latest snapshot
 	vector<MetadataTag> tags;
 };

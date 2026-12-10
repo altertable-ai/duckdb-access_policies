@@ -43,6 +43,9 @@ struct BindState {
 	unique_ptr<CreateInfo> definition;
 	//! The lookups installed on the binder of the statement
 	HidingLookupToken lookups;
+	//! The names (lowercased) of the tables that references the statement can't rename read AT a snapshot where they
+	//! name a table that is not visible for what it is now: the lookups fail on that table
+	unordered_set<string> hidden_at_snapshot;
 };
 
 //! Before the statement binds: installs the lookups that hide entries, replaces the hidden names that resolve as the

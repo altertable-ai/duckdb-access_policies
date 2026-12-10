@@ -503,8 +503,12 @@ private:
 	void RefFound(TableRef &ref, NameScope scope) {
 		switch (ref.type) {
 		case TableReferenceType::BASE_TABLE: {
-			auto &name = ref.Cast<BaseTableRef>().GetQualifiedNameMutable();
-			Name(CatalogType::TABLE_ENTRY, name, ref.query_location, Replaceable(name, scope, true));
+			auto &table = ref.Cast<BaseTableRef>();
+			auto &name = table.GetQualifiedNameMutable();
+			StatementName statement_name {CatalogType::TABLE_ENTRY, name, ref.query_location,
+			                              Replaceable(name, scope, true)};
+			statement_name.at_clause = table.at_clause.get();
+			visit(statement_name);
 			break;
 		}
 		case TableReferenceType::SHOW_REF: {

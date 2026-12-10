@@ -11,7 +11,7 @@
 namespace duckdb {
 
 Visibility::Visibility(ClientContext &context_p, shared_ptr<const VisibleObjects> listed)
-    : context(context_p), visible(std::move(listed)) {
+    : context(context_p), configured(listed), visible(std::move(listed)) {
 }
 
 bool Visibility::CatalogVisible(const string &catalog) {
@@ -78,7 +78,10 @@ shared_ptr<const VisibleObjects> Visibility::Freeze() {
 }
 
 void Visibility::ReadTags(const string &catalog) {
-	if (visible->tags.empty() || !read_catalogs.insert(QualifiedObjectName::Key({catalog})).second) {
+	// what tags select, and what is listed by name in a catalog that isn't listed whole, depends on the metadata
+	bool selects =
+	    !visible->tags.empty() || (configured->CatalogListed(catalog) && !configured->CatalogFullyListed(catalog));
+	if (!selects || !read_catalogs.insert(QualifiedObjectName::Key({catalog})).second) {
 		return;
 	}
 	auto database = DatabaseManager::Get(context).GetDatabase(context, Identifier(catalog));
@@ -87,10 +90,36 @@ void Visibility::ReadTags(const string &catalog) {
 	}
 }
 
+bool Visibility::VisibleAsLatest(const string &catalog, const string &latest_schema, const string &latest_name,
+                                 const vector<MetadataTag> &tags) const {
+	if (latest_name.empty()) {
+		// dropped since: it is nothing that `visible` can select
+		return false;
+	}
+	if (configured->EntryListed(catalog, latest_schema, latest_name)) {
+		return true;
+	}
+	for (auto &selector : configured->tags) {
+		if (selector.Matches(tags)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 void Visibility::ReadTags(AttachedDatabase &database) {
 	if (database.IsSystem() || !DuckLakeMetadata::IsDuckLake(database.GetCatalog())) {
 		return;
 	}
+	auto catalog = database.GetName().GetIdentifierName();
+	// what reading the catalog changes, in a copy: a listing frozen before keeps what it had
+	shared_ptr<VisibleObjects> changed;
+	auto modifiable = [&]() -> VisibleObjects & {
+		if (!changed) {
+			changed = make_shared_ptr<VisibleObjects>(*visible);
+		}
+		return *changed;
+	};
 	vector<DuckLakeEntryTags> entries;
 	try {
 		entries = DuckLakeMetadata::ReadEntryTags(context, database);
@@ -98,27 +127,70 @@ void Visibility::ReadTags(AttachedDatabase &database) {
 		if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
 			throw;
 		}
-		// when the tags can't be read, nothing is visible by its tags: failing instead would tell the entry apart
-		// from a missing one
+		// when the metadata can't be read, nothing is visible by its tags, nor by a name that may now be another
+		// table's: failing instead would tell the entry apart from a missing one
+		if (configured->CatalogListed(catalog) && !configured->CatalogFullyListed(catalog)) {
+			modifiable().unresolved_catalogs.insert(QualifiedObjectName::Key({catalog}));
+			visible = std::move(changed);
+		}
 		return;
 	}
-	auto catalog = database.GetName().GetIdentifierName();
-	shared_ptr<VisibleObjects> tagged;
 	for (auto &entry : entries) {
-		for (auto &selector : visible->tags) {
-			if (!selector.Matches(entry.tags)) {
-				continue;
+		bool tagged = false;
+		for (auto &selector : configured->tags) {
+			if (selector.Matches(entry.tags)) {
+				tagged = true;
+				break;
 			}
-			if (!tagged) {
-				tagged = make_shared_ptr<VisibleObjects>(*visible);
-			}
+		}
+		if (tagged && !entry.latest_name.empty()) {
 			// as if listed: its schema and catalog are visible, not the rest of their content
-			tagged->Add({catalog, entry.schema, entry.name});
-			break;
+			modifiable().Add({catalog, entry.schema, entry.name});
+			continue;
+		}
+		if (!configured->SchemaFullyListed(catalog, entry.schema) &&
+		    configured->EntryListed(catalog, entry.schema, entry.name) &&
+		    !VisibleAsLatest(catalog, entry.latest_schema, entry.latest_name, entry.tags)) {
+			// the name is listed, but the table the transaction reads by it is another one now: hidden, as policies
+			// would apply to it the policies of its latest name
+			modifiable().hidden_entries.insert(QualifiedObjectName::Key({catalog, entry.schema, entry.name}));
 		}
 	}
-	if (tagged) {
-		visible = std::move(tagged);
+	if (changed) {
+		visible = std::move(changed);
+	}
+}
+
+optional<bool> Visibility::TableVisibleAt(AttachedDatabase &database, const string &schema, const string &name,
+                                          const TableVersion &version) {
+	if (!visible) {
+		return true;
+	}
+	auto catalog = database.GetName().GetIdentifierName();
+	if (configured->SchemaFullyListed(catalog, schema)) {
+		return true;
+	}
+	vector<DuckLakeTableTags> result;
+	try {
+		result = DuckLakeMetadata::ReadTags(context, database, {DuckLakeTableRequest {schema, name, version}});
+	} catch (std::exception &ex) {
+		if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
+			throw;
+		}
+		return false;
+	}
+	if (result.empty()) {
+		return false;
+	}
+	auto &table = result[0];
+	switch (table.status) {
+	case DuckLakeTableStatus::FOUND:
+		return VisibleAsLatest(catalog, table.latest_schema, table.latest_table, table.table_tags);
+	case DuckLakeTableStatus::TABLE_MISSING:
+		return optional<bool>();
+	default:
+		// which table it is can't be told
+		return false;
 	}
 }
 

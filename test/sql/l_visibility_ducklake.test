@@ -252,3 +252,185 @@ statement error con_lake
 SELECT * FROM __ducklake_metadata_lake.ducklake_table
 ----
 <REGEX>:Catalog Error: Table with name "__ducklake_metadata_lake\.ducklake_table" does not exist because schema "__ducklake_metadata_lake" does not exist\.\n(\nLINE 1: .*)?
+
+# L8: a DuckLake table is visible for what it is (its name and tags at the latest snapshot, like policies), not for the
+# name it had in the snapshot read. Reads AT a snapshot, or in a transaction that started, before a hidden table was
+# renamed and a visible one took its name, read the hidden table: they fail as for a missing one, by name or by tag,
+# without naming its columns
+statement ok
+CREATE SCHEMA lake.tt
+
+statement ok
+CREATE TABLE lake.tt.ledger(id INTEGER, note VARCHAR)
+
+statement ok
+INSERT INTO lake.tt.ledger VALUES (1, 'secret')
+
+statement ok con_tt
+USE lake
+
+statement ok con_tt
+SET schema = 'tt'
+
+statement ok con_tt
+SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+
+statement ok con_tt
+SET VARIABLE before = (SELECT id FROM ducklake_current_snapshot('lake'))
+
+statement ok con_tg
+USE lake
+
+statement ok con_tg
+SET access_policies = $${"visible": [{"tag": {"name": "domain", "value": "sales"}}]}$$
+
+statement ok con_tg
+SET VARIABLE before = (SELECT id FROM ducklake_current_snapshot('lake'))
+
+statement ok con_tx8
+USE lake.tt
+
+statement ok con_tx8
+SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+
+statement ok con_tx8
+BEGIN
+
+query II con_tx8
+SELECT * FROM lake.tt.ledger
+----
+1	secret
+
+statement ok con_tx9
+USE lake
+
+statement ok con_tx9
+SET schema = 'tt'
+
+statement ok con_tx9
+SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+
+statement ok con_tx9
+BEGIN
+
+query I con_tx9
+SELECT count(*) FROM lake.tt.ledger
+----
+1
+
+# the host renames the table, and creates a visible one with its name
+statement ok
+ALTER TABLE lake.tt.ledger RENAME TO ledger_secret
+
+statement ok
+CREATE TABLE lake.tt.ledger(id INTEGER, note VARCHAR)
+
+statement ok
+INSERT INTO lake.tt.ledger VALUES (2, 'public')
+
+statement ok con2
+EXECUTE tag_table('ledger', 'domain', 'sales')
+
+query II con_tt
+SELECT * FROM lake.tt.ledger
+----
+2	public
+
+statement error con_tt
+SELECT * FROM lake.tt.ledger_secret
+----
+<REGEX>:Catalog Error: Table with name ledger_secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_tt
+SELECT * FROM lake.tt.ledger AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+statement error con_tt
+SELECT * FROM lake.tt.nosuch AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist at version \d+!\n(\nLINE 1: .*)?
+
+statement error con_tt
+SELECT nosuch_column FROM lake.tt.ledger AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+# an unqualified name, which may be a CTE, fails the same way
+statement error con_tt
+SELECT * FROM ledger AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+statement error con_tt
+SELECT * FROM nosuch AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist at version \d+!\n(\nLINE 1: .*)?
+
+statement error con_tt
+SELECT nosuch_column FROM ledger AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+# the visible table is still read at a snapshot where it has its name, and a CTE with the name is still a CTE
+statement ok con_tt
+SET VARIABLE after = (SELECT id FROM ducklake_current_snapshot('lake'))
+
+query II con_tt
+SELECT * FROM lake.tt.ledger AT (VERSION => getvariable('after'))
+----
+2	public
+
+query II con_tt
+WITH ledger AS (SELECT 3 AS id, 'cte' AS note) SELECT * FROM ledger AT (VERSION => getvariable('before'))
+----
+3	cte
+
+statement error con_tg
+SELECT * FROM lake.tt.ledger AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+query II con_tg
+SELECT * FROM lake.tt.ledger
+----
+2	public
+
+# the transaction still reads the snapshot where the hidden table had the visible name (an error aborts a transaction,
+# as for a missing table: one per transaction)
+query I con_tx8
+SELECT count(*) FROM duckdb_columns() WHERE table_name = 'ledger'
+----
+0
+
+statement error con_tx8
+SELECT * FROM lake.tt.ledger
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist!\n(\nLINE 1: .*)?
+
+statement error con_tx9
+SELECT nosuch_column FROM lake.tt.ledger
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist!\n(\nLINE 1: .*)?
+
+statement ok con_tx9
+ROLLBACK
+
+statement ok con_tx8
+ROLLBACK
+
+query II con_tx8
+SELECT * FROM lake.tt.ledger
+----
+2	public
+
+# in a subquery, and in a view's definition, alike
+statement error con_tt
+SELECT (SELECT max(note) FROM lake.tt.ledger AT (VERSION => getvariable('before')))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+statement error con_tt
+CREATE TEMP VIEW pv AS SELECT note FROM ledger AT (VERSION => getvariable('before'))
+----
+<REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?

@@ -11,6 +11,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "ducklake_metadata.hpp"
 #include "policy_config.hpp"
 
 namespace duckdb {
@@ -49,15 +50,26 @@ public:
 	//! Reads the tags of every attached DuckLake catalog that has not been read yet, and returns what is visible:
 	//! usable after planning, by the filters of catalog listings at execution. Only with `visible`
 	shared_ptr<const VisibleObjects> Freeze();
+	//! Whether the DuckLake table that `schema`.`name` names at `version` is visible for what it is: its name and tags
+	//! at the latest snapshot, as policies see it, not the name it had then. Nothing when no table has that name at
+	//! that version (it is missing); false when the metadata can't tell which table it is
+	optional<bool> TableVisibleAt(AttachedDatabase &database, const string &schema, const string &name,
+	                              const TableVersion &version);
 
 private:
-	//! Reads the tags of the catalog, if it is a DuckLake catalog and they were not read yet
+	//! Reads the tags of the catalog, and which of its tables and views are visible for what they are, if it is a
+	//! DuckLake catalog that tags or names select from, and they were not read yet
 	void ReadTags(const string &catalog);
 	void ReadTags(AttachedDatabase &database);
+	//! Whether a DuckLake table or view whose name and tags at the latest snapshot are these is visible
+	bool VisibleAsLatest(const string &catalog, const string &latest_schema, const string &latest_name,
+	                     const vector<MetadataTag> &tags) const;
 
 	ClientContext &context;
-	//! The listed names, and the entries that tags select (as if listed): shared with the policies until a tag selects
-	//! something
+	//! The listing of the policies, as set
+	shared_ptr<const VisibleObjects> configured;
+	//! The listed names, the entries that tags select (as if listed), and the listed entries that are hidden for what
+	//! they are: shared with the policies until reading a catalog changes it, then copied on each change
 	shared_ptr<const VisibleObjects> visible;
 	//! Keys of the catalogs whose tags were read (or that have none to read)
 	unordered_set<string> read_catalogs;

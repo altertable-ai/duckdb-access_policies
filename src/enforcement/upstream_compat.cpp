@@ -9,7 +9,11 @@
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/execution/expression_executor.hpp"
+#include "duckdb/parser/tableref/at_clause.hpp"
 #include "duckdb/planner/expression_binder.hpp"
+#include "duckdb/planner/expression_binder/constant_binder.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 
 namespace duckdb {
 
@@ -173,6 +177,15 @@ void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTa
 int64_t BuiltInTypeOid(const string &logical_type) {
 	// the oid of a built-in type is its LogicalTypeId, which the logical_type column names
 	return NumericCast<int64_t>(EnumUtil::FromString<LogicalTypeId>(logical_type));
+}
+
+unique_ptr<BoundAtClause> BindAtClause(ClientContext &context, const AtClause &at_clause) {
+	auto copy = at_clause.Copy();
+	auto binder = Binder::CreateBinder(context);
+	ConstantBinder constant_binder(*binder, context, "AT clause");
+	auto expression = constant_binder.Bind(copy->ExpressionMutable());
+	auto value = ExpressionExecutor::EvaluateScalar(context, *expression);
+	return make_uniq<BoundAtClause>(copy->Unit(), std::move(value));
 }
 
 } // namespace UpstreamCompat

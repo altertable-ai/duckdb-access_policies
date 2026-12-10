@@ -16,6 +16,7 @@
 
 namespace duckdb {
 
+class AtClause;
 class SQLStatement;
 class TableRef;
 
@@ -39,6 +40,8 @@ struct StatementName {
 	//! The target of DROP or ALTER ... IF EXISTS: a missing one makes the statement do nothing (CREATE ... IF NOT
 	//! EXISTS still fails on a missing schema)
 	bool missing_ok = false;
+	//! For a table reference that reads a table at another snapshot (FROM t AT (...)): its AT clause
+	optional_ptr<AtClause> at_clause;
 };
 
 //! Called on each name; returns whether it changed the name

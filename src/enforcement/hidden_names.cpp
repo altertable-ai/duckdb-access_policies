@@ -6,6 +6,8 @@
 #include "duckdb/common/operator/cast_operators.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/tableref.hpp"
+#include "duckdb/parser/tableref/at_clause.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "policy_errors.hpp"
 #include "statement_names.hpp"
@@ -137,7 +139,7 @@ bool Rename(Visibility &visibility, StatementName &name, RenamedNames &renamed) 
 	if (!name.replaceable) {
 		return false;
 	}
-	auto hidden = HiddenLookups::Find(visibility, name.name, name.type, name.schema);
+	auto hidden = HiddenLookups::Find(visibility, name.name, name.type, name.schema, name.at_clause);
 	auto component = RenamedComponent(name, hidden);
 	if (!component.IsValid()) {
 		return false;
@@ -242,6 +244,7 @@ struct HiddenNames::HiddenReference {
 	HiddenName hidden;
 	//! Whether it is in a replacement
 	bool in_replacement;
+	optional_ptr<AtClause> at_clause;
 };
 
 optional<HiddenNames::HiddenReference> HiddenNames::FindHiddenReference(SQLStatement &statement,
@@ -260,7 +263,8 @@ optional<HiddenNames::HiddenReference> HiddenNames::FindHiddenReference(SQLState
 		}
 		optional<HiddenName> found;
 		try {
-			found = HiddenLookups::Find(visibility, reference.name, reference.type, reference.schema);
+			found =
+			    HiddenLookups::Find(visibility, reference.name, reference.type, reference.schema, reference.at_clause);
 		} catch (std::exception &ex) {
 			if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
 				throw;
@@ -274,7 +278,7 @@ optional<HiddenNames::HiddenReference> HiddenNames::FindHiddenReference(SQLState
 		if (!found || was_renamed || (!lookup.hidden && found->part == HiddenPart::ENTRY)) {
 			return false;
 		}
-		result = HiddenReference {reference.name, reference.location, *found, in_replacement};
+		result = HiddenReference {reference.name, reference.location, *found, in_replacement, reference.at_clause};
 		return false;
 	};
 	StatementNames::Visit(statement, [&](StatementName &reference) { return match(reference, false); });
@@ -307,7 +311,8 @@ optional<ErrorData> HiddenNames::RebuildHidden(SQLStatement &statement, const Er
 			// the replacement was bound in the body of a table macro: the error has the location of its call
 			location = Location(error.ExtraInfo());
 		}
-		return ErrorData(MissingEntry(visibility, lookup->kind, reference->name, reference->hidden, location));
+		return ErrorData(
+		    MissingEntry(visibility, lookup->kind, reference->name, reference->hidden, location, reference->at_clause));
 	}
 	if (lookup->hidden) {
 		// not named in the statement (the body of a view, nextval): the error of a missing entry, without a position
@@ -339,7 +344,8 @@ optional<ErrorData> HiddenNames::Rewrite(SQLStatement &statement, const ErrorDat
 }
 
 CatalogException HiddenNames::MissingEntry(Visibility &visibility, CatalogType type, const QualifiedName &written,
-                                           const HiddenName &hidden, QueryLocation location) {
+                                           const HiddenName &hidden, QueryLocation location,
+                                           optional_ptr<AtClause> at_clause) {
 	auto &context = visibility.GetContext();
 	auto &path = written.Path();
 	if (hidden.part != HiddenPart::ENTRY && type == CatalogType::TABLE_ENTRY) {
@@ -358,6 +364,22 @@ CatalogException HiddenNames::MissingEntry(Visibility &visibility, CatalogType t
 		}
 		if (!schema.empty()) {
 			return UpstreamCompat::MissingSchemaOfEntry(type, schema, written.Name().GetIdentifierName(), location);
+		}
+	}
+	if (at_clause && hidden.part == HiddenPart::ENTRY) {
+		// as DuckDB reports a table missing at a snapshot: with the snapshot (CatalogException::MissingEntry)
+		unique_ptr<BoundAtClause> bound;
+		try {
+			bound = UpstreamCompat::BindAtClause(context, *at_clause);
+		} catch (std::exception &ex) {
+			if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
+				throw;
+			}
+		}
+		if (bound) {
+			return CatalogException::MissingEntry(
+			    EntryLookupInfo(type, QualifiedName(written.Name()), bound.get(), QueryErrorContext(location)),
+			    string());
 		}
 	}
 	return CatalogException::MissingEntry(type, written.Name(), string(), QueryErrorContext(location));

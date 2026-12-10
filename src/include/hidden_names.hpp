@@ -20,6 +20,7 @@
 
 namespace duckdb {
 
+class AtClause;
 struct LookupError;
 class ShowRef;
 class SQLStatement;
@@ -71,9 +72,11 @@ public:
 	//! Whether the error names a name that replaced a hidden one
 	bool NamesRenamed(const ErrorData &error) const;
 
-	//! DuckDB's error for `written`, a name of an entry of `type` whose `hidden` part is missing
+	//! DuckDB's error for `written`, a name of an entry of `type` whose `hidden` part is missing (read `at_clause`, for
+	//! a table read at another snapshot)
 	static CatalogException MissingEntry(Visibility &visibility, CatalogType type, const QualifiedName &written,
-	                                     const HiddenName &hidden, QueryLocation location = QueryLocation());
+	                                     const HiddenName &hidden, QueryLocation location = QueryLocation(),
+	                                     optional_ptr<AtClause> at_clause = nullptr);
 
 private:
 	struct HiddenReference;

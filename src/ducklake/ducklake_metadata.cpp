@@ -486,8 +486,9 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	return result;
 }
 
-// One row per table and view that the transaction sees ($1 is its schema version), with the tags on it at the latest
-// snapshot. When no snapshot has that schema version (the transaction changed the schema), a single row says so.
+// One row per table and view that the transaction sees ($1 is its schema version), with its names and the tags on it at
+// the latest snapshot (no names when it was dropped since). When no snapshot has that schema version (the transaction
+// changed the schema), a single row says so. Table and view ids are drawn from the same sequence
 static constexpr const char *READ_ENTRY_TAGS_SQL = R"(
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
 current_snapshot AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots WHERE schema_version = $1),
@@ -495,18 +496,27 @@ entries AS (
 	SELECT table_id AS object_id, schema_id, table_name AS entry_name, begin_snapshot, end_snapshot FROM tables
 	UNION ALL
 	SELECT view_id, schema_id, view_name, begin_snapshot, end_snapshot FROM views
+),
+latest_entries AS (
+	SELECT e.object_id, s.schema_name, e.entry_name
+	FROM latest l
+	JOIN entries e ON e.begin_snapshot <= l.snapshot_id AND (e.end_snapshot IS NULL OR l.snapshot_id < e.end_snapshot)
+	JOIN schemas s ON s.schema_id = e.schema_id
+		AND s.begin_snapshot <= l.snapshot_id AND (s.end_snapshot IS NULL OR l.snapshot_id < s.end_snapshot)
 )
 SELECT true AS snapshot_found, s.schema_name, e.entry_name,
 	(SELECT list({'key': g.key, 'value': g.value}) FROM entry_tags g, latest
 	 WHERE g.object_id = e.object_id
 		AND g.begin_snapshot <= latest.snapshot_id AND (g.end_snapshot IS NULL OR latest.snapshot_id < g.end_snapshot)
-	) AS entry_tags
+	) AS entry_tags,
+	le.schema_name AS latest_schema_name, le.entry_name AS latest_entry_name
 FROM current_snapshot c
 JOIN entries e ON e.begin_snapshot <= c.snapshot_id AND (e.end_snapshot IS NULL OR c.snapshot_id < e.end_snapshot)
 JOIN schemas s ON s.schema_id = e.schema_id
 	AND s.begin_snapshot <= c.snapshot_id AND (s.end_snapshot IS NULL OR c.snapshot_id < s.end_snapshot)
+LEFT JOIN latest_entries le ON le.object_id = e.object_id
 UNION ALL
-SELECT false, NULL, NULL, NULL FROM current_snapshot WHERE snapshot_id IS NULL
+SELECT false, NULL, NULL, NULL, NULL, NULL FROM current_snapshot WHERE snapshot_id IS NULL
 )";
 
 vector<DuckLakeEntryTags> DuckLakeMetadata::ReadEntryTags(ClientContext &context, AttachedDatabase &ducklake) {
@@ -530,6 +540,12 @@ vector<DuckLakeEntryTags> DuckLakeMetadata::ReadEntryTags(ClientContext &context
 		DuckLakeEntryTags entry;
 		entry.schema = row.Get("schema_name").ToString();
 		entry.name = row.Get("entry_name").ToString();
+		auto latest_schema = row.Get("latest_schema_name");
+		auto latest_name = row.Get("latest_entry_name");
+		if (!latest_schema.IsNull() && !latest_name.IsNull()) {
+			entry.latest_schema = latest_schema.ToString();
+			entry.latest_name = latest_name.ToString();
+		}
 		auto tags = row.Get("entry_tags");
 		for (auto &tag : ListEntries(tags)) {
 			entry.tags.push_back(DecodeTag(tag));

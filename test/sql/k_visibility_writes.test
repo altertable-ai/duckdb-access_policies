@@ -293,3 +293,62 @@ statement error con_k8
 COMMENT ON COLUMN memory.vis.commented.nosuch IS 'x'
 ----
 <REGEX>:.*nosuch.*
+
+# K22: DROP SCHEMA without CASCADE of a schema that isn't empty fails with an error that names every entry in it: it is
+# refused, naming none of them, when one of them is not visible (an entry of a partly visible schema that isn't listed,
+# a schema nested in a schema of a catalog that isn't listed). A schema whose entries are all visible fails with
+# DuckDB's error, and an empty one is dropped
+statement ok
+CREATE SCHEMA memory.k22_partly
+
+statement ok
+CREATE TABLE memory.k22_partly.listed(x INTEGER)
+
+statement ok
+CREATE VIEW memory.k22_partly.payroll AS SELECT 1 AS x
+
+statement ok
+CREATE MACRO memory.k22_partly.bonus(x) AS x
+
+statement ok
+CREATE SCHEMA memory.k22_full
+
+statement ok
+CREATE TABLE memory.k22_full.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.k22_full.nested_secret
+
+statement ok
+CREATE TABLE memory.k22_full.nested_secret.inner_t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.k22_open
+
+statement ok
+CREATE TABLE memory.k22_open.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.k22_empty
+
+statement ok con_k22
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.k22_partly.listed"]},
+                                     {"schemas": ["memory.k22_full", "memory.k22_open", "memory.k22_empty"]}]}$$
+
+statement error con_k22
+DROP SCHEMA memory.k22_partly
+----
+<REGEX>:Permission Error: access_policies: DROP on schema memory\.k22_partly is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k22
+DROP SCHEMA memory.k22_full
+----
+<REGEX>:Permission Error: access_policies: DROP on schema memory\.k22_full is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k22
+DROP SCHEMA memory.k22_open
+----
+<REGEX>:Dependency Error: Cannot drop entry "k22_open" because there are entries that depend on it\.\ntable "t" depends on schema "k22_open"\.\nUse DROP\.\.\.CASCADE to drop all dependents\.\n?
+
+statement ok con_k22
+DROP SCHEMA memory.k22_empty

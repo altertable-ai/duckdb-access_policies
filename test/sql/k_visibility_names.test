@@ -321,3 +321,18 @@ statement error con_v
 CREATE SCHEMA IF NOT EXISTS memory.hid
 ----
 <REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+# K23: a known limitation, pinned. A name "x.t" may name a schema x of the default catalog or a catalog x, and DuckDB
+# resolves which (Binder::BindSchemaOrCatalog) with a lookup of attached databases that extensions can't intercept: when
+# a visible schema and a hidden catalog have the same name, the name is ambiguous, and the error tells that the hidden
+# catalog exists. Mitigation: don't give hidden catalogs the names of visible schemas (see the README)
+statement ok
+ATTACH ':memory:' AS vis
+
+statement error con_v
+SELECT * FROM vis.ok
+----
+<REGEX>:Binder Error: Ambiguous reference to catalog or schema "vis" - use a fully qualified path like 'memory\.vis'.*
+
+statement ok
+DETACH vis

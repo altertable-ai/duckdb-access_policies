@@ -6,9 +6,16 @@
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/parser/query_error_context.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/main/attached_database.hpp"
+#include "duckdb/parser/tableref/at_clause.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "duckdb/planner/tableref/bound_at_clause.hpp"
+#include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
+#include "policy_errors.hpp"
 #include "session_state.hpp"
+#include "visibility_guard.hpp"
 #include "upstream_compat.hpp"
 #include "visibility.hpp"
 
@@ -101,6 +108,70 @@ HiddenName HiddenSchemaOf(Visibility &visibility, SchemaCatalogEntry &schema, co
 	return written.Hidden(hidden_catalog ? HiddenPart::CATALOG : HiddenPart::SCHEMA);
 }
 
+//! What FindAtSnapshot found: whether the name names a DuckLake table at the snapshot, and what of it is hidden
+struct SnapshotLookup {
+	bool found = false;
+	optional<HiddenName> hidden;
+};
+
+//! The DuckLake table that `name` (as bound) names AT the snapshot of `at_clause`, and what is hidden of it: its schema
+//! or catalog, or the table itself when it isn't visible for what it is now. Not found when the name names no DuckLake
+//! table there: the lookup goes on as for any table (an error of the AT clause is DuckDB's to raise)
+SnapshotLookup FindAtSnapshot(Visibility &visibility, const QualifiedName &written, const QualifiedName &name,
+                              AtClause &at_clause, const WrittenParts &parts) {
+	auto &context = visibility.GetContext();
+	SnapshotLookup result;
+	optional_ptr<CatalogEntry> entry;
+	unique_ptr<BoundAtClause> bound;
+	try {
+		bound = UpstreamCompat::BindAtClause(context, at_clause);
+		entry = Catalog::GetEntry(context,
+		                          EntryLookupInfo(CatalogType::TABLE_ENTRY, name, bound.get(), QueryErrorContext()),
+		                          OnEntryNotFound::RETURN_NULL);
+	} catch (std::exception &ex) {
+		if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
+			throw;
+		}
+		return result;
+	}
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY || !DuckLakeMetadata::IsDuckLake(entry->ParentCatalog())) {
+		return result;
+	}
+	result.found = true;
+	auto &entry_schema = entry->ParentSchema();
+	if (!visibility.IsVisible(entry_schema)) {
+		result.hidden = HiddenSchemaOf(visibility, entry_schema, parts);
+		return result;
+	}
+	auto version = TableVersion::Parse(context, bound->Unit().GetIdentifierName(), bound->GetValue(),
+	                                   PolicyError::TableName(entry->Cast<TableCatalogEntry>()));
+	auto visible =
+	    visibility.TableVisibleAt(entry->ParentCatalog().GetAttached(), entry_schema.name.GetIdentifierName(),
+	                              entry->name.GetIdentifierName(), version);
+	if (!visible || !*visible) {
+		result.hidden = HiddenName {HiddenPart::ENTRY, written.Path().size() - 1, parts.catalog.IsValid()};
+	}
+	return result;
+}
+
+//! Whether the entry is a table that a reference of the statement reads AT a snapshot where it is not visible for what
+//! it is now (VisibilityGuard::BindState::hidden_at_snapshot): a table of that name that is not the one the transaction
+//! reads by it
+bool HiddenAtSnapshot(ClientContext &context, CatalogEntry &entry) {
+	auto enforcement = AccessPoliciesState::Enforcement(context);
+	if (!enforcement || entry.type != CatalogType::TABLE_ENTRY) {
+		return false;
+	}
+	auto &names = enforcement->bind_state.hidden_at_snapshot;
+	if (names.empty() || !names.count(StringUtil::Lower(entry.name.GetIdentifierName()))) {
+		return false;
+	}
+	auto current = Catalog::GetEntry(
+	    context, EntryLookupInfo(CatalogType::TABLE_ENTRY, entry.ParentSchema().GetQualifiedName(entry.name)),
+	    OnEntryNotFound::RETURN_NULL);
+	return current.get() != &entry;
+}
+
 } // namespace
 
 namespace HiddenLookups {
@@ -135,7 +206,7 @@ optional<HiddenName> FindSchema(Visibility &visibility, const QualifiedName &wri
 }
 
 optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &written, CatalogType type,
-                               optional_ptr<const QualifiedName> schema) {
+                               optional_ptr<const QualifiedName> schema, optional_ptr<AtClause> at_clause) {
 	auto &context = visibility.GetContext();
 	if (written.Path().empty()) {
 		return optional<HiddenName>();
@@ -148,6 +219,12 @@ optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &writ
 		return optional<HiddenName>();
 	}
 	WrittenParts parts(written, name);
+	if (at_clause && LookupType(type) == CatalogType::TABLE_ENTRY) {
+		auto hidden_at = FindAtSnapshot(visibility, written, name, *at_clause, parts);
+		if (hidden_at.found) {
+			return hidden_at.hidden;
+		}
+	}
 	auto entry = Catalog::GetEntry(context, EntryLookupInfo(LookupType(type), name), OnEntryNotFound::RETURN_NULL);
 	if (!entry && IsFunction(type)) {
 		for (auto function_type : FUNCTION_TYPES) {
@@ -190,17 +267,17 @@ optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &writ
 }
 
 optional<HiddenName> Find(Visibility &visibility, const QualifiedName &written, CatalogType type,
-                          optional_ptr<const QualifiedName> schema) {
+                          optional_ptr<const QualifiedName> schema, optional_ptr<AtClause> at_clause) {
 	if (type == CatalogType::SCHEMA_ENTRY) {
 		return FindSchema(visibility, written);
 	}
-	return FindEntry(visibility, written, type, schema);
+	return FindEntry(visibility, written, type, schema, at_clause);
 }
 
 HidingLookupToken Install(Binder &binder, ClientContext &context) {
 	auto token = make_shared_ptr<const bool>(true);
 	binder.SetCatalogLookupCallback([&context, token](CatalogEntry &entry) {
-		if (!CurrentVisibility(context).IsVisible(entry)) {
+		if (!CurrentVisibility(context).IsVisible(entry) || HiddenAtSnapshot(context, entry)) {
 			throw HiddenEntryError(LookupType(entry.type), entry.name.GetIdentifierName());
 		}
 	});
