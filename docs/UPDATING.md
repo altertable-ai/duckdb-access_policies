@@ -1,6 +1,8 @@
 # Extension updating
-The extension builds against the DuckDB and DuckLake commits that the `duckdb` and `ducklake` submodules pin. To move
-to newer versions:
+The extension builds against the DuckDB and DuckLake commits that the `duckdb` and `ducklake` submodules pin. Both
+come from upstream ([duckdb/duckdb](https://github.com/duckdb/duckdb) at a release tag, and
+[duckdb/ducklake](https://github.com/duckdb/ducklake)): keep it that way, the extension must not depend on a fork. To
+move to newer versions:
 
 - Bump the submodules: `./duckdb`, `./ducklake`, and `./extension-ci-tools` (to the branch that matches the DuckDB
   version).

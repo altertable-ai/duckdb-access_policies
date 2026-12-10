@@ -1,8 +1,8 @@
 # access_policies
 
 [![CI](https://github.com/altertable-ai/duckdb-access_policies/actions/workflows/CI.yml/badge.svg)](https://github.com/altertable-ai/duckdb-access_policies/actions/workflows/CI.yml)
-[![DuckDB](https://img.shields.io/badge/DuckDB-v2.0-fff100?logo=duckdb)](https://github.com/altertable-ai/duckdb/tree/altertable-v2.0-cyanoptera)
-[![DuckLake](https://img.shields.io/badge/DuckLake-tags-fff100?logo=duckdb)](https://github.com/altertable-ai/ducklake)
+[![DuckDB](https://img.shields.io/badge/DuckDB-v2.0.1-fff100?logo=duckdb)](https://github.com/duckdb/duckdb/releases/tag/v2.0.1)
+[![DuckLake](https://img.shields.io/badge/DuckLake-v2.0-fff100?logo=duckdb)](https://github.com/duckdb/ducklake/tree/v2.0-cyanoptera)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Column masks and row filters for DuckDB.** Hand a connection to an untrusted user, an agent or a BI tool, and it
@@ -14,7 +14,7 @@ read through its Parquet files, its change history or its statistics. `access_po
 DuckDB's planner, on every query of the connection, and closes the paths around them.
 
 - **Tag-driven or by name.** Select columns and tables by the tags stored in
-  [DuckLake](https://github.com/altertable-ai/ducklake)'s metadata (`pii = true`, `scope = country`), or by name in
+  [DuckLake](https://github.com/duckdb/ducklake)'s metadata (`pii = true`, `scope = country`), or by name in
   any catalog. Tag a new column and it is masked on the next query, on every connection.
 - **Masks that keep the schema.** A masked column keeps its name and type; the mask is any SQL expression over its
   value (`'***'`, `left(val, 2) || '***'`, `sha256(val)`, `round(val, -4)`), chosen per type.
@@ -254,9 +254,9 @@ SELECT * FROM employees;
 
 ## Installation
 
-The extension builds against [altertable-ai/duckdb](https://github.com/altertable-ai/duckdb), a DuckDB v2.0 fork
-(branch `altertable-v2.0-cyanoptera`), and [altertable-ai/ducklake](https://github.com/altertable-ai/ducklake). It is
-not distributed as a community extension: build it from source.
+The extension builds against stock, unpatched [DuckDB v2.0.1](https://github.com/duckdb/duckdb/releases/tag/v2.0.1)
+and [DuckLake](https://github.com/duckdb/ducklake) (branch `v2.0-cyanoptera`), both from upstream: it needs no fork of
+either. It is not distributed as a community extension: build it from source.
 
 ### Building from source
 
@@ -285,8 +285,9 @@ LOAD './build/release/extension/ducklake/ducklake.duckdb_extension';
 LOAD './build/release/extension/access_policies/access_policies.duckdb_extension';
 ```
 
-The `duckdb` submodule is pinned to the `altertable-v2.0-cyanoptera` branch, `extension-ci-tools` to a commit that
-builds it, and `ducklake` to a commit that builds against it. `extension_config.cmake` builds DuckLake (and `parquet`,
+The `duckdb` submodule is pinned to the `v2.0.1` release tag of [duckdb/duckdb](https://github.com/duckdb/duckdb),
+`ducklake` to a commit of [duckdb/ducklake](https://github.com/duckdb/ducklake)'s `v2.0-cyanoptera` branch that builds
+against it, and `extension-ci-tools` to a commit that builds them. `extension_config.cmake` builds DuckLake (and `parquet`,
 `json`, `icu`) with the extension, so tests can `require ducklake`.
 
 ## How a host uses it
