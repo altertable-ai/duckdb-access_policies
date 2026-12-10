@@ -48,6 +48,8 @@ bool Disambiguate(Visibility &visibility, StatementName &name);
 optional<string> ResolveAmbiguous(Visibility &visibility, const string &written, CatalogType type);
 //! The error with the names that replaced hidden ones written back
 ErrorData Restore(const ErrorData &error, const RenamedNames &renamed);
+//! The error, without the suggestions of a catalog error: they may name hidden objects
+ErrorData WithoutSuggestions(const ErrorData &error);
 } // namespace HiddenRenames
 
 //! What HiddenNames::Rename did to one statement

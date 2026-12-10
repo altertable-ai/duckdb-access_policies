@@ -28,7 +28,8 @@ void CheckArguments(Visibility &visibility, const VisibleRule &rule, const strin
 //! or schema is rewritten into the name the session resolves it to
 void ResolveArguments(Visibility &visibility, const VisibleRule &rule, vector<Value> &inputs);
 //! Before a scalar function with a rule binds: current_setting() of the policies' own setting fails as for an unknown
-//! setting, and make_type() of a hidden type as for a missing type
+//! setting, make_type() of a hidden type as for a missing type, and nextval(), currval() and setval() of a hidden
+//! sequence as for a missing sequence
 void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunctionInput &input);
 //! After the scan of a table function binds: puts the scan of a listing in a secure view that keeps the rows of
 //! visible objects (and, for the settings, all but the policies' own)

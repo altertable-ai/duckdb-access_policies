@@ -576,7 +576,8 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   the catalog is listed, as it could drop objects that are not visible. `CREATE MACRO` is refused when
   `enable_macro_dependencies` is on, as DuckDB then binds its body without the check. The types, defaults and `USING`
   conversions of `ALTER TABLE` fail on hidden names as on missing ones, and `ALTER ... IF EXISTS` of a hidden object
-  does nothing, as for a missing one.
+  does nothing, as for a missing one. `ALTER SEQUENCE ... OWNED BY` fails on a hidden owner as on a missing one, and
+  on both when the statement is planned (DuckDB looks the owner up when the statement runs).
 - **Dependencies on hidden objects are refused, not named**: DuckDB's error for a `DROP` or `ALTER` of an object that
   another object depends on names that object, so a `DROP` or `ALTER` of a visible object that a hidden one depends on
   (a sequence in the default of a hidden table, a type of its column, a table it references) is refused instead.
@@ -595,6 +596,9 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   `read_parquet`, `SHREDDING` of `COPY`, `to_aggregate_state`, ...) fail on a hidden type as on a missing one, at the
   same position, since every one of them goes through DuckDB's parser of type strings, which the extension wraps.
   `make_type('name')`, which looks the type up by name on its own, is checked the same way.
+- **Sequences named in strings**: `nextval`, `currval` and `setval` check the sequence they are given wherever DuckDB
+  binds the call, also where it uses a binder of its own (a parameter of `EXECUTE`, an argument of a `PRAGMA`, the
+  expression of an index): a hidden sequence fails as a missing one there too, and is neither read nor advanced.
 - **A catalog and a schema of the same name**: DuckDB fails on `x.t` as ambiguous when `x` is both an attached catalog
   and a schema. When only one of the two is visible the name resolves to it, and when neither is it fails as for a
   missing schema, so the error doesn't tell that the hidden one exists. This holds for tables, functions, types (also
@@ -629,8 +633,11 @@ What `visible` doesn't hide:
 - **Timing**: a statement on hidden objects doesn't take the time it would take on missing ones.
 - **The arguments of a PRAGMA**: DuckDB binds and evaluates them before any extension sees the statement, so a hidden
   scalar macro or type named there is found, and its value on constants can show in the result or the error
-  (`PRAGMA table_info(lake.private.m('x'))`). PRAGMA values can't contain subqueries, so no table is read this way.
-  Don't rely on `visible` to keep the definitions of macros and types secret.
+  (`PRAGMA table_info(lake.private.m('x'))`). The error of a missing macro or type named there keeps DuckDB's
+  suggestions, which can name a hidden macro, type or catalog (`PRAGMA table_info(1::lake.private.moo)` suggests
+  `mood`). PRAGMA values can't contain subqueries, so no table is read this way, and sequences are checked there
+  (see above). Don't rely on `visible` to keep the names and definitions of macros and types secret from a session
+  that can run a PRAGMA with arguments that aren't constants; a host can refuse those.
 - **A catalog and a schema of the same name, in two places**: DuckDB resolves `x.t`, where `x` can be a schema or a
   catalog, with a lookup of attached databases that no extension can intercept (`Binder::BindSchemaOrCatalog`), and
   fails with `Ambiguous reference to catalog or schema "x"` when both exist. The extension rewrites such names before
@@ -727,8 +734,10 @@ In a session with at least one policy (a session with `{}` is not restricted):
   checked, or refused; a function the extension doesn't know (one that a later version of DuckDB or another extension
   adds) is refused. Scalar functions are allowed, except the ones listed as refused: `json_serialize_plan`, since with
   `optimize := true` it returns the optimized plan inside the boundary of protected tables, which statistics over every
-  row (hidden ones included) shape. `SELECT * FROM access_policies_function_rules()` lists the classification and the
-  reason for each refusal.
+  row (hidden ones included) shape; and, with `visible`, `index_key`, which looks up the table it is given on its own
+  and tells whether it exists, with the names of its indexes. `SELECT * FROM access_policies_function_rules()` lists
+  the classification and the reason for each refusal. The scalar functions of the build were each reviewed for such
+  lookups: the tests fail on one that wasn't (see [docs/UPDATING.md](docs/UPDATING.md)).
 - **Settings**: a session with policies can only change the settings known to leave the policies unchanged, and only
   for itself (`SET SESSION`, or settings that are per session by default): `schema` and `search_path` (`USE`),
   `enable_optimizer`, progress bar, profiling (`profiling_output` is checked like a file path), `errors_as_json` and
@@ -995,6 +1004,7 @@ columns by writing to its metadata tables.
 | `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, a catalog and a schema of the same name, replacement names that can't be guessed, `make_type` |
 | `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
 | `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
+| `k_visibility_other_lookups.test` | `visible`: the lookups that the binder of the statement doesn't make: sequences in the parameters of `EXECUTE`, the arguments of `PRAGMA` and index expressions, `index_key`, the owner of `ALTER SEQUENCE ... OWNED BY`; every scalar function of the build is on the reviewed list |
 | `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |
 | `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files, time travel and transactions to a table renamed since |
 

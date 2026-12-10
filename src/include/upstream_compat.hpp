@@ -22,6 +22,8 @@ struct AlterTableInfo;
 class AtClause;
 class Binder;
 class BoundAtClause;
+class CatalogEntry;
+struct ChangeOwnershipInfo;
 class ColumnList;
 struct CreateTableInfo;
 class SchemaCatalogEntry;
@@ -80,6 +82,15 @@ void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const Creat
 //! Binds the types, defaults and USING conversion that ALTER TABLE adds to `table`, as DuckTableEntry::AddColumn,
 //! SetDefault and ChangeColumnType do (duck_table_entry.cpp) when DuckDB alters the table
 void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTableInfo &alter);
+//! The owner that ALTER SEQUENCE ... OWNED BY gives `sequence`, looked up as DuckDB does when it alters the sequence
+//! (CatalogSet::AlterOwnership, catalog_set.cpp): a table, then a sequence, of a schema of the catalog of the
+//! sequence. Nothing when there is none
+optional_ptr<CatalogEntry> FindOwner(ClientContext &context, CatalogEntry &sequence, const ChangeOwnershipInfo &info);
+//! ALTER SEQUENCE ... OWNED BY a missing owner (CatalogSet::AlterOwnership, catalog_set.cpp)
+CatalogException MissingOwner(const ChangeOwnershipInfo &info);
+//! Looks a sequence up as nextval, currval and setval do when they are bound (BindSequence, nextval.cpp): with the
+//! lookups of the binder that binds them. Throws what DuckDB throws for a missing sequence
+CatalogEntry &LookupSequence(Binder &binder, const QualifiedName &name);
 //! The oid that duckdb_types() gives a built-in type, from its logical_type column (DuckDBTypesFunction,
 //! duckdb_types.cpp)
 int64_t BuiltInTypeOid(const string &logical_type);

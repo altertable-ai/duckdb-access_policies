@@ -6,6 +6,7 @@
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/parser/constraint.hpp"
+#include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/planner/binder.hpp"
@@ -172,6 +173,33 @@ void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTa
 		// the other alterations add no type, default or conversion
 		return;
 	}
+}
+
+optional_ptr<CatalogEntry> FindOwner(ClientContext &context, CatalogEntry &sequence, const ChangeOwnershipInfo &info) {
+	auto &catalog = sequence.ParentCatalog();
+	auto schema = catalog.GetSchema(context, info.owner_schema, OnEntryNotFound::RETURN_NULL);
+	if (!schema) {
+		return nullptr;
+	}
+	auto transaction = catalog.GetCatalogTransaction(context);
+	for (auto type : {CatalogType::TABLE_ENTRY, CatalogType::SEQUENCE_ENTRY}) {
+		auto owner = schema->GetEntry(transaction, type, info.owner_name);
+		if (owner) {
+			return owner;
+		}
+	}
+	return nullptr;
+}
+
+CatalogException MissingOwner(const ChangeOwnershipInfo &info) {
+	return CatalogException("CatalogElement \"%s.%s\" does not exist!", info.owner_schema.GetIdentifierName(),
+	                        info.owner_name.GetIdentifierName());
+}
+
+CatalogEntry &LookupSequence(Binder &binder, const QualifiedName &name) {
+	auto &retriever = binder.EntryRetriever();
+	EntryLookupInfo lookup(CatalogType::SEQUENCE_ENTRY, Binder::BindTableName(retriever, name));
+	return *retriever.GetEntry(lookup);
 }
 
 int64_t BuiltInTypeOid(const string &logical_type) {

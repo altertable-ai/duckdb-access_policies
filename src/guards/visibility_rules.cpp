@@ -18,6 +18,7 @@
 #include "hidden_names.hpp"
 #include "own_setting.hpp"
 #include "policy_errors.hpp"
+#include "statement_names.hpp"
 #include "type_oids.hpp"
 #include "upstream_compat.hpp"
 #include "type_strings.hpp"
@@ -456,6 +457,54 @@ optional<string> ResolvedNameArgument(Visibility &visibility, BindScalarFunction
 	return resolved;
 }
 
+//! nextval, currval and setval look the sequence `written` up with the binder that binds them, which isn't always the
+//! one of the statement: the parameters of EXECUTE, the arguments of PRAGMA and the expressions of an index have
+//! binders of their own, without the lookups that hide entries. Looked up the same way here, a sequence that is not
+//! visible fails with DuckDB's error for the name with its hidden part missing, and a missing one without the
+//! suggestions that may name hidden sequences (the errors of the arguments of PRAGMA are raised as they are)
+void FailOnHiddenSequence(Visibility &visibility, Binder &binder, const string &written) {
+	QualifiedName name;
+	string parse_error;
+	if (!QualifiedName::TryParse(written, name, parse_error)) {
+		// DuckDB raises its own error for a string that isn't a name
+		return;
+	}
+	ErrorData error;
+	try {
+		if (visibility.IsVisible(UpstreamCompat::LookupSequence(binder, name))) {
+			return;
+		}
+	} catch (std::exception &ex) {
+		error = ErrorData(ex);
+		if (PolicyError::IsUnrecoverable(error)) {
+			throw;
+		}
+	}
+	RenamedNames renamed;
+	auto missing = name;
+	StatementName missing_name {CatalogType::SEQUENCE_ENTRY, missing, QueryLocation(), true};
+	HiddenRenames::Rename(visibility, missing_name, renamed);
+	if (!renamed.empty()) {
+		// a name that no entry has always fails to look up: fail closed if it didn't
+		error = ErrorData(
+		    CatalogException::MissingEntry(CatalogType::SEQUENCE_ENTRY, name.Name(), string(), QueryErrorContext()));
+		try {
+			UpstreamCompat::LookupSequence(binder, missing);
+		} catch (std::exception &ex) {
+			error = ErrorData(ex);
+			if (PolicyError::IsUnrecoverable(error)) {
+				throw;
+			}
+			error = HiddenRenames::Restore(error, renamed);
+		}
+	} else if (!error.HasError() || HiddenLookups::IsHiddenEntryError(error)) {
+		// hidden where the binder looks it up, which isn't where the session does (a definition bound in its schema)
+		error = ErrorData(
+		    CatalogException::MissingEntry(CatalogType::SEQUENCE_ENTRY, name.Name(), string(), QueryErrorContext()));
+	}
+	HiddenRenames::WithoutSuggestions(error).Throw();
+}
+
 } // namespace
 
 void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunctionInput &input) {
@@ -471,10 +520,14 @@ void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunc
 		}
 		return;
 	}
-	case VisibleRuleKind::SEQUENCE_ARGUMENT:
-		// a hidden sequence fails on the lookups of the binder
-		ResolvedNameArgument(visibility, input, CatalogType::SEQUENCE_ENTRY);
+	case VisibleRuleKind::SEQUENCE_ARGUMENT: {
+		// as nextval() binds: the name of the sequence is its first argument, a constant string
+		auto name = ResolvedNameArgument(visibility, input, CatalogType::SEQUENCE_ENTRY);
+		if (name) {
+			FailOnHiddenSequence(visibility, input.GetBinder(), *name);
+		}
 		return;
+	}
 	default:
 		return;
 	}

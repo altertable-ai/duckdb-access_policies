@@ -131,7 +131,7 @@ bool CallsTableMacroAt(ClientContext &context, SQLStatement &statement, idx_t po
 }
 
 //! The catalog error without its suggestions, or nothing when it has none
-optional<ErrorData> WithoutSuggestions(const ErrorData &error) {
+optional<ErrorData> CatalogErrorWithoutSuggestions(const ErrorData &error) {
 	auto &extra_info = error.ExtraInfo();
 	auto message = UpstreamCompat::WithoutSuggestions(error.RawMessage());
 	if (message == error.RawMessage() && extra_info.find(UpstreamCompat::ErrorInfo::CANDIDATES) == extra_info.end()) {
@@ -311,6 +311,14 @@ ErrorData Restore(const ErrorData &error, const RenamedNames &renamed) {
 	return ErrorData(Exception(extra_info, error.Type(), RestoreText(error.RawMessage(), renamed)));
 }
 
+ErrorData WithoutSuggestions(const ErrorData &error) {
+	if (error.Type() != ExceptionType::CATALOG) {
+		return error;
+	}
+	auto without_suggestions = CatalogErrorWithoutSuggestions(error);
+	return without_suggestions ? *without_suggestions : error;
+}
+
 } // namespace HiddenRenames
 
 RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
@@ -483,7 +491,7 @@ optional<ErrorData> HiddenNames::Rewrite(SQLStatement &statement, const ErrorDat
 		if (rebuilt) {
 			return rebuilt;
 		}
-		auto without_suggestions = WithoutSuggestions(restored);
+		auto without_suggestions = CatalogErrorWithoutSuggestions(restored);
 		if (without_suggestions) {
 			return without_suggestions;
 		}

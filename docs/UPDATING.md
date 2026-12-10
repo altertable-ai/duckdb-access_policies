@@ -11,6 +11,14 @@ move to newer versions:
 - Build with warnings on: the statement and operator switches in `src/guards/statement_guard.cpp` list every
   `StatementType` and `LogicalOperatorType`, so a new one is flagged and has to be classified. So does the switch
   of `src/enforcement/statement_names.cpp`, which walks the names of every statement for `visible`.
+- Review the new scalar functions: `k_visibility_other_lookups.test` lists the ones that are not in
+  `test/sql/setup/reviewed_scalar_functions.csv`. Scalar functions are allowed unless they have a rule, so read the
+  source of each new one before adding it to the list. One that looks up a catalog entry on its own (with the
+  context, or with a binder it creates, instead of the binder that binds it), reads a file or a setting, or returns
+  anything else that isn't computed from its arguments needs a rule in `ScalarRules` (`src/guards/function_rules.cpp`),
+  as `index_key` has. A function with a rule is checked before its `bind` callback and before its `resolve_types`
+  callback, which DuckDB calls first (`FunctionBinder::BindScalarFunction`); if one looks things up in another
+  callback (`bind_expression`, `bind_lambda`), wrap that one too (`src/enforcement/bind_wrappers.cpp`).
 
 # API changes
 The extension uses DuckDB's internal C++ API, which changes between versions without a change log. When a bump breaks
@@ -36,6 +44,8 @@ source:
 | `BindTableDefinition` | `Binder::BindCreateTableInfo` (`bind_create_table.cpp`) |
 | `BindAlterDefinition` | `DuckTableEntry::AddColumn`, `SetDefault`, `ChangeColumnType` (`duck_table_entry.cpp`) |
 | `BuiltInTypeOid` | `DuckDBTypesFunction` (`duckdb_types.cpp`) |
+| `LookupSequence` | `BindSequence` (`nextval.cpp`) |
+| `FindOwner`, `MissingOwner` | `CatalogSet::AlterOwnership` (`catalog_set.cpp`) |
 
 Other code follows how DuckDB resolves names. It is marked `Mirrors DuckDB` where it is, with the function it follows:
 
@@ -77,6 +87,17 @@ dependencies. Each is checked again some other way:
 After a bump, `grep -rn SetCatalogLookupCallback duckdb/src`: a new call needs a row here and a check. Until it has
 one, `VisibilityGuard::PostBind` refuses a statement whose binder ended with a callback that isn't the extension's,
 unless the statement is one of the compensated CREATEs.
+
+## Binders without the lookups
+DuckDB binds some expressions with a binder of its own, which never had the callback: the parameters of `EXECUTE`
+(`Binder::Bind(ExecuteStatement)`), the arguments of a `PRAGMA` (`StatementPreprocessor::TryReparsePragma`, before the
+statement is planned, so before any hook of the extension) and the expressions of an index (`IndexBinder`). The names
+written in the statement were replaced before the bind, so only the names that functions read from strings are left:
+each of these functions has a rule that checks the name itself, in the wrapper of its bind callback
+(`FailOnHiddenSequence` in `visibility_rules.cpp` for `nextval`, `currval` and `setval`; the type strings below).
+What a statement looks up when it runs, from names that the binder never resolved, is checked after the bind: the
+owner of `ALTER SEQUENCE ... OWNED BY` (`CheckOwner` in `visibility_guard.cpp`). After a bump, look for new ones:
+`grep -rn "CreateBinder\|Catalog::GetEntry" duckdb/src/planner duckdb/src/catalog/catalog_set.cpp`.
 
 ## Type strings
 DuckDB parses the types that functions take as strings (`TransformStringToLogicalType`) with a binder of its own,

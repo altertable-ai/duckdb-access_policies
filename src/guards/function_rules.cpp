@@ -325,10 +325,15 @@ const case_insensitive_map_t<FunctionRule> &ScalarRules() {
 	    // it binds the type it is given by name with a binder of its own, which finds hidden types
 	    {"make_type", Allowed(TypeArgument())},
 	    // they resolve the name of the sequence from a string, where DuckDB finds a name ambiguous with a hidden
-	    // catalog or schema
+	    // catalog or schema, with the binder that binds them: one without the lookups that hide entries in the
+	    // parameters of EXECUTE, the arguments of PRAGMA and the expressions of an index
 	    {"nextval", Allowed(SequenceArgument())},
 	    {"currval", Allowed(SequenceArgument())},
 	    {"setval", Allowed(SequenceArgument())},
+	    // it looks up the table it is given on its own, in any catalog, and its errors tell a table that exists from
+	    // a missing one, with the names of its indexes and the types of their keys
+	    {"index_key", Allowed(RefusedWhenVisible("it looks up the table it is given on its own, which finds the tables "
+	                                             "that are not visible"))},
 	};
 	return rules;
 }
@@ -399,9 +404,18 @@ void FunctionRules::Check(EnforcementContext &enforcement, FunctionKind kind, co
 		}
 		break;
 	}
-	if (kind == FunctionKind::TABLE && enforcement.visibility.Restricts()) {
-		VisibilityRules::CheckArguments(enforcement.visibility, rule.visible, what, inputs);
+	if (!enforcement.visibility.Restricts()) {
+		return;
 	}
+	if (kind == FunctionKind::TABLE) {
+		VisibilityRules::CheckArguments(enforcement.visibility, rule.visible, what, inputs);
+	} else if (kind == FunctionKind::SCALAR && rule.visible.kind == VisibleRuleKind::REFUSED) {
+		PolicyError::Refuse(what, rule.visible.refusal);
+	}
+}
+
+void FunctionRules::CheckScalarTypes(EnforcementContext &enforcement, const string &name) {
+	Check(enforcement, FunctionKind::SCALAR, name, {}, {});
 }
 
 void FunctionRules::CheckScalar(EnforcementContext &enforcement, BindScalarFunctionInput &input) {

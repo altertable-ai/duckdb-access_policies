@@ -75,9 +75,10 @@ enum class VisibleRuleKind : uint8_t {
 	CATALOG_ARGUMENT,
 	//! Its first argument is the name of a type, which the function looks up outside the binder of the statement
 	TYPE_ARGUMENT,
-	//! Its first argument is the name of a sequence, which the function resolves from a string
+	//! Its first argument is the name of a sequence, which the function resolves from a string, with the binder that
+	//! binds it: not always the one of the statement
 	SEQUENCE_ARGUMENT,
-	//! Refused when `visible` is set
+	//! Refused when `visible` is set: a table function, or a scalar one (before it resolves its types and binds)
 	REFUSED
 };
 
@@ -114,6 +115,9 @@ public:
 	//! checked like any statement
 	static void Check(EnforcementContext &enforcement, FunctionKind kind, const string &name,
 	                  const vector<Value> &inputs, const named_argument_map_t &named_parameters);
+	//! Before a scalar function with a rule resolves its types, which it does before it binds, and where it may
+	//! already look up what it is given (index_key): throws when a call to the function is refused
+	static void CheckScalarTypes(EnforcementContext &enforcement, const string &name);
 	//! Before a scalar function with a rule binds
 	static void CheckScalar(EnforcementContext &enforcement, BindScalarFunctionInput &input);
 	//! After the scan of a table function in `slot` binds: Check, then (with `visible`) a catalog listing keeps the

@@ -169,6 +169,20 @@ void CheckAlterDefinition(EnforcementContext &enforcement, AlterInfo &info, Cata
 	}
 }
 
+//! ALTER SEQUENCE ... OWNED BY looks its owner up when it alters the sequence, outside of the binder: it is looked up
+//! now, and an owner that is not visible fails as a missing one. A missing one fails now too, as a planning error,
+//! since DuckDB plans the statement without it (EXPLAIN would tell a hidden owner from a missing one)
+void CheckOwner(EnforcementContext &enforcement, AlterInfo &info, CatalogEntry &entry) {
+	if (info.type != AlterType::CHANGE_OWNERSHIP || !entry.ParentCatalog().IsDuckCatalog()) {
+		return;
+	}
+	auto &ownership = info.Cast<ChangeOwnershipInfo>();
+	auto owner = UpstreamCompat::FindOwner(enforcement.context, entry, ownership);
+	if (!owner || !enforcement.visibility.IsVisible(*owner)) {
+		throw UpstreamCompat::MissingOwner(ownership);
+	}
+}
+
 //! A DROP or ALTER of an entry that an object the session can't see depends on fails with an error that names that
 //! object: it is refused, naming neither
 void CheckDependents(EnforcementContext &enforcement, CatalogEntry &entry, const string &what) {
@@ -300,7 +314,8 @@ void CheckCreate(EnforcementContext &enforcement, LogicalCreate &create) {
 }
 
 //! ALTER of an entry that exists: renamed only in a fully visible schema; the types, defaults and conversions it adds
-//! name nothing hidden; refused when an object that is not visible depends on the entry
+//! name nothing hidden, nor does the owner it gives a sequence; refused when an object that is not visible depends on
+//! the entry
 void CheckAlter(EnforcementContext &enforcement, AlterInfo &info) {
 	if (info.type == AlterType::ALTER_DATABASE) {
 		return;
@@ -315,6 +330,7 @@ void CheckAlter(EnforcementContext &enforcement, AlterInfo &info) {
 		CheckVisibleSchema(enforcement.visibility, entry->ParentSchema(), "ALTER ... RENAME");
 	}
 	CheckAlterDefinition(enforcement, info, *entry);
+	CheckOwner(enforcement, info, *entry);
 	if (info.type != AlterType::SET_COMMENT && info.type != AlterType::SET_COLUMN_COMMENT) {
 		// a comment never fails on what depends on the entry
 		CheckDependents(enforcement, *entry, "ALTER");
