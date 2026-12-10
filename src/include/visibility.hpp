@@ -3,29 +3,36 @@
 //
 // visibility.hpp
 //
-// The `visible` allow-list: what a statement may see, and which part of a name is hidden. What it doesn't list behaves,
-// for the connection, as if it didn't exist. How a hidden name then fails as a missing one is in hidden_names.hpp.
+// The `visible` allow-list: what a statement may see. What it doesn't list behaves, for the connection, as if it didn't
+// exist. Which part of a name is hidden is in hidden_lookups.hpp, and how a hidden name then fails as a missing one in
+// hidden_names.hpp.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "duckdb.hpp"
-#include "duckdb/common/optional.hpp"
-#include "duckdb/parser/qualified_name.hpp"
 #include "policy_config.hpp"
 
 namespace duckdb {
 
 class AttachedDatabase;
-class Binder;
 class CatalogEntry;
-class SchemaCatalogEntry;
 
 //! What one statement may see: the names of `visible`, and the DuckLake tables and views its tag selectors select. The
-//! tags of a catalog are read at most once per statement, when it is first asked about
+//! tags of a catalog are read at most once per statement, when it is first asked about. Without `visible`, everything
+//! is visible
 class Visibility {
 public:
+	//! `listed` is nullptr without `visible`
 	Visibility(ClientContext &context, shared_ptr<const VisibleObjects> listed);
+
+	//! Whether `visible` is set: without it, the checks of `visible` do nothing
+	bool Restricts() const {
+		return visible != nullptr;
+	}
+	ClientContext &GetContext() const {
+		return context;
+	}
 
 	bool CatalogVisible(const string &catalog);
 	bool SchemaVisible(const string &catalog, const string &schema);
@@ -38,9 +45,9 @@ public:
 	//! its catalog is fully visible: `visible` names schemas with one part
 	bool IsVisible(CatalogEntry &entry);
 	//! An attached catalog that is not visible (a catalog that isn't attached is missing, not hidden)
-	bool CatalogHidden(ClientContext &context, const Identifier &catalog);
+	bool CatalogHidden(const Identifier &catalog);
 	//! Reads the tags of every attached DuckLake catalog that has not been read yet, and returns what is visible:
-	//! usable after planning, by the filters of catalog listings at execution
+	//! usable after planning, by the filters of catalog listings at execution. Only with `visible`
 	shared_ptr<const VisibleObjects> Freeze();
 
 private:
@@ -55,49 +62,5 @@ private:
 	//! Keys of the catalogs whose tags were read (or that have none to read)
 	unordered_set<string> read_catalogs;
 };
-
-//! What part of a name is not visible
-enum class HiddenPart : uint8_t {
-	//! The catalog, whether the entry exists or not
-	CATALOG,
-	//! The schema, in a visible catalog, whether the entry exists or not
-	SCHEMA,
-	//! The entry, in a visible schema
-	ENTRY
-};
-
-//! A name that names something hidden
-struct HiddenName {
-	HiddenPart part;
-	//! The part of the name as written that names what is hidden, when it is written (a catalog or schema found on
-	//! the search path is not)
-	optional_idx component;
-	//! Whether the name as written names its catalog
-	bool names_catalog;
-};
-
-namespace VisibilityLookups {
-
-//! The `error_subtype` of the errors raised for entries that are not visible
-static constexpr const char *HIDDEN_ENTRY_SUBTYPE = "ACCESS_POLICIES_HIDDEN";
-
-//! What is hidden in the name, as written, of a schema (with or without its catalog, or of a catalog alone). Nothing
-//! when everything it names is visible, or when it names nothing: DuckDB raises its own error. The errors of the
-//! lookups are raised
-optional<HiddenName> FindHiddenSchema(ClientContext &context, Visibility &visibility, const QualifiedName &written);
-//! What is hidden in the name, as written, of an entry of `type`. A name without a schema resolves in `schema` when it
-//! is given, and on the search path otherwise
-optional<HiddenName> FindHiddenEntry(ClientContext &context, Visibility &visibility, const QualifiedName &written,
-                                     CatalogType type, optional_ptr<const QualifiedName> schema = nullptr);
-//! FindHiddenSchema for a schema, FindHiddenEntry for another type
-optional<HiddenName> FindHidden(ClientContext &context, Visibility &visibility, const QualifiedName &written,
-                                CatalogType type, optional_ptr<const QualifiedName> schema = nullptr);
-//! Makes the binder, and the binders it creates, raise HiddenEntryError on the entries that are not visible
-void Install(Binder &binder, ClientContext &context);
-//! The error raised by the lookups that Install sets up: DuckDB's error for a missing entry, marked
-CatalogException HiddenEntryError(CatalogType type, const string &name);
-bool IsHiddenEntryError(const ErrorData &error);
-
-} // namespace VisibilityLookups
 
 } // namespace duckdb

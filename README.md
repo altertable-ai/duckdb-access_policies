@@ -594,6 +594,13 @@ What `visible` doesn't hide:
 - **Memory and storage of the process**: `duckdb_memory()` and the `memory_usage` of `pragma_database_size()` count
   the memory of every catalog, hidden ones included.
 - **Timing**: a statement on hidden objects doesn't take the time it would take on missing ones.
+- **The arguments of a PRAGMA**: DuckDB binds and evaluates them before any extension sees the statement, so a hidden
+  scalar macro or type named there is found, and its value on constants can show in the result or the error
+  (`PRAGMA table_info(lake.private.m('x'))`). PRAGMA values can't contain subqueries, so no table is read this way.
+  Don't rely on `visible` to keep the definitions of macros and types secret.
+- **Tags that can't be read**: a transaction that changed the schema of a DuckLake catalog can't read its tags until it
+  commits (see the limitations below), so the tables that `visible` selects by tag in that catalog are hidden until
+  then.
 
 ## Functions in policies
 

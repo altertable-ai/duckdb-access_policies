@@ -6,7 +6,6 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/parser/tableref/showref.hpp"
 #include "policy_errors.hpp"
-#include "statement_names.hpp"
 #include "upstream_compat.hpp"
 
 namespace duckdb {
@@ -17,8 +16,8 @@ bool IsOwnSetting(const string &name) {
 	return StringUtil::CIEquals(name, ACCESS_POLICIES_SETTING);
 }
 
-void HideInShow(ClientContext &context, SQLStatement &statement) {
-	for (auto &show_ref : StatementNames::Shows(statement)) {
+void HideInShow(ClientContext &context, const vector<reference<ShowRef>> &shows) {
+	for (auto &show_ref : shows) {
 		auto &show = show_ref.get();
 		if (show.show_type != ShowType::SHOW || show.query || show.qualified_name.Path().size() != 1 ||
 		    !IsOwnSetting(show.GetTableName().GetIdentifierName())) {

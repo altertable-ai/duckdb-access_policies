@@ -4,21 +4,26 @@
 // upstream_compat.hpp
 //
 // What the extension copies from DuckDB (and DuckLake) to make hidden objects behave as missing ones: messages that
-// DuckDB raises without a function the extension can call, and binder steps that DuckDB runs with lookups of its own.
-// Each copy names its source. docs/UPDATING.md lists them, to compare on every DuckDB update.
+// DuckDB raises without a function the extension can call, the metadata of its errors, and binder steps that DuckDB
+// runs with lookups of its own. Each copy names its source. The copies that can only live next to the code they serve
+// are marked "mirrors DuckDB" there. docs/UPDATING.md lists them all, to compare on every DuckDB update.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "duckdb.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
+#include "duckdb/common/optional.hpp"
 #include "duckdb/common/query_location.hpp"
 
 namespace duckdb {
 
+struct AlterTableInfo;
 class Binder;
-class CreateTableInfo;
+class ColumnList;
+struct CreateTableInfo;
 class SchemaCatalogEntry;
+class TableCatalogEntry;
 
 namespace UpstreamCompat {
 
@@ -33,7 +38,7 @@ CatalogException MissingSchemaOfEntry(CatalogType type, const vector<string> &sc
 CatalogException NotACatalogOrSchema(const Identifier &root);
 //! SET schema / SET search_path to a missing schema (CatalogSearchPath::Set, catalog_search_path.cpp)
 CatalogException MissingSearchPath(CatalogSetPathType set_type, const string &path);
-//! SHOW of a missing setting, with show_behavior = 'setting' (bind_showref.cpp)
+//! SHOW of a missing setting, with show_behavior = 'setting' (Binder::Bind(ShowRef), bind_showref.cpp)
 CatalogException MissingShowSetting(const string &name);
 //! A table function of a catalog, given a missing catalog: pragma_metadata_info (Catalog::GetCatalog, catalog.cpp)
 //! and the DuckLake functions (base_metadata_function.cpp of DuckLake)
@@ -43,14 +48,36 @@ BinderException MissingCatalog(CatalogFunctionError error, const string &name);
 string WithoutSuggestions(const string &message);
 
 //===--------------------------------------------------------------------===//
+// Error metadata
+//===--------------------------------------------------------------------===//
+//! The keys of ErrorData::ExtraInfo that catalog errors set (CatalogException::MissingEntry, catalog_exception.cpp;
+//! Exception::InitializeExtraInfo, exception.cpp)
+namespace ErrorInfo {
+static constexpr const char *SUBTYPE = "error_subtype";
+static constexpr const char *NAME = "name";
+static constexpr const char *TYPE = "type";
+static constexpr const char *POSITION = "position";
+static constexpr const char *CANDIDATES = "candidates";
+//! The SUBTYPE of the error of a missing entry
+static constexpr const char *MISSING_ENTRY = "MISSING_ENTRY";
+} // namespace ErrorInfo
+//! The type of entry, among those looked up by name, whose CatalogTypeToString is `type_name` ("Table", "Macro
+//! Function", ...): what the TYPE of a catalog error names
+optional<CatalogType> CatalogTypeOfName(const string &type_name);
+
+//===--------------------------------------------------------------------===//
 // Binder steps
 //===--------------------------------------------------------------------===//
-//! The search path that DuckDB binds the body of a view in a schema with (Binder::BindView)
+//! The search path that DuckDB binds the body of a view in a schema with (Binder::BindView, bind_create.cpp)
 vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema);
-//! Binds the definition of a table as Binder::BindCreateTableInfo does, in the same order: column types, generated
-//! columns, CHECK constraints, defaults. Foreign keys are looked up outside of these
+//! Binds the definition of a table as Binder::BindCreateTableInfo does (bind_create_table.cpp), in the same order:
+//! column types, generated columns, CHECK constraints, defaults. Foreign keys are looked up outside of these
 void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const CreateTableInfo &definition);
-//! The oid that duckdb_types() gives a built-in type, from its logical_type column (DuckDBTypesFunction)
+//! Binds the types, defaults and USING conversion that ALTER TABLE adds to `table`, as DuckTableEntry::AddColumn,
+//! SetDefault and ChangeColumnType do (duck_table_entry.cpp) when DuckDB alters the table
+void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTableInfo &alter);
+//! The oid that duckdb_types() gives a built-in type, from its logical_type column (DuckDBTypesFunction,
+//! duckdb_types.cpp)
 int64_t BuiltInTypeOid(const string &logical_type);
 
 } // namespace UpstreamCompat

@@ -23,11 +23,22 @@
 #include "duckdb/planner/expression_binder.hpp"
 #include "enforcement_context.hpp"
 #include "hidden_names.hpp"
+#include "hidden_lookups.hpp"
 #include "own_setting.hpp"
 #include "policy_errors.hpp"
 #include "upstream_compat.hpp"
+#include "visibility.hpp"
 
 namespace duckdb {
+
+namespace VisibilityGuard {
+
+BindState::BindState() = default;
+BindState::~BindState() = default;
+BindState::BindState(BindState &&) noexcept = default;
+BindState &BindState::operator=(BindState &&) noexcept = default;
+
+} // namespace VisibilityGuard
 
 namespace {
 
@@ -38,31 +49,41 @@ SQLStatement &EffectiveStatement(SQLStatement &statement) {
 	return statement.type == StatementType::EXPLAIN_STATEMENT ? *statement.Cast<ExplainStatement>().stmt : statement;
 }
 
-//! DuckDB looks the schema of DROP SCHEMA up only when it drops it: the error of a missing schema is raised once the
-//! statement is bound and checked
-void DeferMissingSchema(HiddenNamesState &state, const DropInfo &info) {
+//! Mirrors DuckDB (DuckCatalog::DropSchema, duck_catalog.cpp): DuckDB looks the schema of DROP SCHEMA up only when it
+//! drops it, so the error of a missing schema is raised once the statement is bound and checked
+void DeferMissingSchema(VisibilityGuard::BindState &state, const DropInfo &info) {
 	if (info.type != CatalogType::SCHEMA_ENTRY || info.if_not_found != OnEntryNotFound::THROW_EXCEPTION ||
-	    !state.must_fail) {
+	    !state.renamed.must_fail) {
 		return;
 	}
-	// the hidden part of its name is the name of the missing schema (DuckDB takes an unknown catalog for a schema)
-	auto &hidden = state.renamed.back().second;
+	// DROP SCHEMA names one schema: the hidden part of its name is the name of the missing schema (DuckDB takes an
+	// unknown catalog for a schema)
+	D_ASSERT(state.renamed.renamed.size() == 1);
+	auto &hidden = state.renamed.renamed.front().second;
 	state.deferred_error = make_uniq<ErrorData>(
 	    CatalogException::MissingEntry(CatalogType::SCHEMA_ENTRY, Identifier(hidden), string(), QueryErrorContext()));
 }
 
-//! Whether an error raised while a definition is bound again is the error of a hidden name: the lookups that hide
-//! entries raised it, or it names a name that replaced a hidden one
-bool IsHiddenNameError(const HiddenNamesState &state, const ErrorData &error) {
-	if (PolicyError::IsUnrecoverable(error) || VisibilityLookups::IsHiddenEntryError(error)) {
+//! Whether an error raised while a definition is bound again must fail the statement: an unrecoverable one, or the
+//! error of a hidden name (the lookups that hide entries raised it, or it names a name that replaced a hidden one)
+bool MustPropagate(const HiddenNames &hidden_names, const ErrorData &error) {
+	return PolicyError::IsUnrecoverable(error) || HiddenLookups::IsHiddenEntryError(error) ||
+	       hidden_names.NamesRenamed(error);
+}
+
+//! The binds where DuckDB replaces the lookups of the statement's binder with its own, and what checks them again:
+//! the definition of a table (CheckDefinition); the types of CREATE TYPE and the expressions of an index, whose names
+//! all resolve as the session resolves them, so PreBind replaced the hidden ones. The bodies of macros only with
+//! enable_macro_dependencies, which CheckCreate refuses. docs/UPDATING.md lists DuckDB's SetCatalogLookupCallback calls
+bool ReplacesLookups(LogicalOperator &op) {
+	switch (op.type) {
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+	case LogicalOperatorType::LOGICAL_CREATE_TYPE:
+	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
 		return true;
+	default:
+		return false;
 	}
-	for (auto &names : state.renamed) {
-		if (StringUtil::Contains(error.RawMessage(), names.first)) {
-			return true;
-		}
-	}
-	return false;
 }
 
 //! An entry is created or renamed only in a fully visible schema
@@ -70,10 +91,9 @@ void CheckVisibleSchema(Visibility &visibility, SchemaCatalogEntry &schema, cons
 	auto catalog = schema.ParentCatalog().GetName().GetIdentifierName();
 	auto schema_name = schema.name.GetIdentifierName();
 	if (!visibility.IsVisible(schema)) {
-		// the name of a hidden catalog is, as for one that doesn't exist, the name of a missing schema
-		auto missing = visibility.CatalogVisible(catalog) ? schema_name : catalog;
-		throw CatalogException::MissingEntry(CatalogType::SCHEMA_ENTRY, Identifier(missing), string(),
-		                                     QueryErrorContext());
+		// PreBind replaced a hidden schema named by the statement, and the current schema is visible: nothing can get
+		// here, and it is refused if it does
+		PolicyError::Refuse(what, "the schema is not visible");
 	}
 	if (!visibility.SchemaFullyVisible(catalog, schema_name)) {
 		PolicyError::Refuse(StringUtil::Format("%s in schema %s.%s", what, catalog, schema_name),
@@ -84,14 +104,13 @@ void CheckVisibleSchema(Visibility &visibility, SchemaCatalogEntry &schema, cons
 //! Binds again, with the lookups that hide entries, the definition of the view or table that the statement creates in
 //! `schema`: DuckDB bound it with lookups of its own. A name that is not visible fails as a missing one
 void CheckDefinition(EnforcementContext &enforcement, SchemaCatalogEntry &schema) {
-	auto &state = enforcement.hidden_names;
-	auto &definition = state.definition;
+	auto &definition = enforcement.bind_state.definition;
 	if (!definition) {
 		return;
 	}
 	auto &context = enforcement.context;
 	auto binder = Binder::CreateBinder(context);
-	VisibilityLookups::Install(*binder, context);
+	HiddenLookups::Install(*binder, context);
 	try {
 		if (definition->type == CatalogType::VIEW_ENTRY) {
 			binder->SetCanContainNulls(true);
@@ -108,7 +127,7 @@ void CheckDefinition(EnforcementContext &enforcement, SchemaCatalogEntry &schema
 			UpstreamCompat::BindTableDefinition(*binder, schema, table);
 		}
 	} catch (const std::exception &ex) {
-		if (IsHiddenNameError(state, ErrorData(ex))) {
+		if (MustPropagate(enforcement.hidden_names, ErrorData(ex))) {
 			throw;
 		}
 		// the statement bound, so any other error is one the bind of the statement doesn't raise: a name in the
@@ -123,59 +142,16 @@ void CheckAlterDefinition(EnforcementContext &enforcement, AlterInfo &info, Cata
 		return;
 	}
 	auto &context = enforcement.context;
-	auto &alter = info.Cast<AlterTableInfo>();
 	auto &table = entry.Cast<TableCatalogEntry>();
 	auto &schema = table.ParentSchema();
-	auto catalog_name = schema.ParentCatalog().GetName().GetIdentifierName();
 	auto binder = Binder::CreateBinder(context);
-	VisibilityLookups::Install(*binder, context);
+	HiddenLookups::Install(*binder, context);
 	binder->SetSearchPath(schema.ParentCatalog(), schema.GetSchemaPath());
-	vector<unique_ptr<Expression>> defaults;
 	try {
-		switch (alter.alter_table_type) {
-		case AlterTableType::ADD_COLUMN: {
-			auto column = alter.Cast<AddColumnInfo>().new_column.Copy();
-			binder->BindLogicalType(column.TypeMutable());
-			if (column.HasDefaultValue()) {
-				binder->BindDefaultValue(column, defaults, catalog_name, schema.GetSchemaPath());
-			}
-			break;
-		}
-		case AlterTableType::SET_DEFAULT: {
-			auto &set_default = alter.Cast<SetDefaultInfo>();
-			if (!set_default.expression || set_default.column_path.size() != 1) {
-				break;
-			}
-			auto &existing = table.GetColumns().GetColumn(set_default.column_path[0]);
-			ColumnDefinition column(existing.Name(), existing.Type());
-			column.SetDefaultValue(set_default.expression->Copy());
-			binder->BindDefaultValue(column, defaults, catalog_name, schema.GetSchemaPath());
-			break;
-		}
-		case AlterTableType::ALTER_COLUMN_TYPE: {
-			auto &change = alter.Cast<ChangeColumnTypeInfo>();
-			auto type = change.target_type;
-			binder->BindLogicalType(type);
-			if (change.expression) {
-				vector<Identifier> names;
-				vector<LogicalType> types;
-				for (auto &column : table.GetColumns().Logical()) {
-					names.push_back(column.Name());
-					types.push_back(column.Type());
-				}
-				binder->bind_context.AddGenericBinding(binder->GenerateTableIndex(), table.name, names, types);
-				ExpressionBinder expression_binder(*binder, context);
-				auto expression = change.expression->Copy();
-				expression_binder.Bind(expression);
-			}
-			break;
-		}
-		default:
-			break;
-		}
+		UpstreamCompat::BindAlterDefinition(*binder, table, info.Cast<AlterTableInfo>());
 	} catch (const std::exception &ex) {
 		ErrorData error(ex);
-		if (IsHiddenNameError(enforcement.hidden_names, error) || error.Type() == ExceptionType::CATALOG) {
+		if (MustPropagate(enforcement.hidden_names, error) || error.Type() == ExceptionType::CATALOG) {
 			// a catalog error is raised now, as a planning error: DuckDB would raise it when it alters the table, with
 			// suggestions that may name hidden objects
 			throw;
@@ -187,7 +163,7 @@ void CheckAlterDefinition(EnforcementContext &enforcement, AlterInfo &info, Cata
 //! A DROP or ALTER of an entry that an object the session can't see depends on fails with an error that names that
 //! object: it is refused, naming neither
 void CheckDependents(EnforcementContext &enforcement, CatalogEntry &entry, const string &what) {
-	auto &visibility = *enforcement.visibility;
+	auto &visibility = enforcement.visibility;
 	auto dependencies = entry.ParentCatalog().GetDependencyManager();
 	if (!dependencies) {
 		return;
@@ -223,7 +199,8 @@ bool IsRename(const AlterInfo &info) {
 }
 
 //! SET schema (`schema`) or SET search_path to `value`
-void CheckSearchPath(ClientContext &context, Visibility &visibility, const string &value, bool schema) {
+void CheckSearchPath(Visibility &visibility, const string &value, bool schema) {
+	auto &context = visibility.GetContext();
 	auto set_type = schema ? CatalogSetPathType::SET_SCHEMA : CatalogSetPathType::SET_SCHEMAS;
 	vector<CatalogSearchEntry> written;
 	CatalogSearchPath resolved(context);
@@ -254,21 +231,19 @@ void CheckSearchPath(ClientContext &context, Visibility &visibility, const strin
 namespace VisibilityGuard {
 
 void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &statement) {
-	if (!enforcement.visibility) {
+	if (!enforcement.visibility.Restricts()) {
 		return;
 	}
 	auto &context = enforcement.context;
-	auto &state = enforcement.hidden_names;
-	state.must_fail = false;
-	state.deferred_error.reset();
-	state.definition.reset();
-	VisibilityLookups::Install(binder, context);
-	OwnSetting::HideInShow(context, statement);
+	auto &state = enforcement.bind_state;
+	state = BindState();
+	state.lookups = HiddenLookups::Install(binder, context);
 	if (statement.type == StatementType::PREPARE_STATEMENT) {
 		// DuckDB keeps the prepared statement as written, to plan it again: its names are replaced when it is planned
 		return;
 	}
-	HiddenNames::Rename(context, *enforcement.visibility, statement, state);
+	state.renamed = enforcement.hidden_names.Rename(statement);
+	OwnSetting::HideInShow(context, state.renamed.shows);
 	auto &bound = EffectiveStatement(statement);
 	if (bound.type == StatementType::CREATE_STATEMENT) {
 		auto &info = *bound.Cast<CreateStatement>().info;
@@ -280,11 +255,12 @@ void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &stat
 	}
 }
 
-void PostBind(EnforcementContext &enforcement, bool explained) {
-	if (!enforcement.visibility) {
+void PostBind(EnforcementContext &enforcement, Binder &binder, LogicalOperator &root) {
+	if (!enforcement.visibility.Restricts()) {
 		return;
 	}
-	auto &state = enforcement.hidden_names;
+	auto &state = enforcement.bind_state;
+	bool explained = root.type == LogicalOperatorType::LOGICAL_EXPLAIN;
 	if (state.deferred_error) {
 		auto error = std::move(state.deferred_error);
 		if (!explained) {
@@ -292,18 +268,23 @@ void PostBind(EnforcementContext &enforcement, bool explained) {
 		}
 		return;
 	}
-	if (state.must_fail) {
+	if (state.renamed.must_fail) {
 		// DuckDB raised no error for the name of a missing object that replaced a hidden one: the statement would
 		// run with it
 		PolicyError::Refuse("the statement", "it names objects that are not visible");
 	}
+	auto &bound = explained ? *root.children[0] : root;
+	if (state.lookups && !HiddenLookups::Installed(binder, state.lookups) && !ReplacesLookups(bound)) {
+		// a bind of DuckDB that this extension doesn't know replaced the lookups that hide entries
+		PolicyError::Refuse("the statement", "DuckDB bound it with lookups that don't hide what is not visible");
+	}
 }
 
 void CheckCreate(EnforcementContext &enforcement, SchemaCatalogEntry &schema, CatalogType type) {
-	if (!enforcement.visibility) {
+	if (!enforcement.visibility.Restricts()) {
 		return;
 	}
-	CheckVisibleSchema(*enforcement.visibility, schema, "CREATE");
+	CheckVisibleSchema(enforcement.visibility, schema, "CREATE");
 	if (type == CatalogType::VIEW_ENTRY || type == CatalogType::TABLE_ENTRY) {
 		CheckDefinition(enforcement, schema);
 	} else if ((type == CatalogType::MACRO_ENTRY || type == CatalogType::TABLE_MACRO_ENTRY) &&
@@ -315,12 +296,14 @@ void CheckCreate(EnforcementContext &enforcement, SchemaCatalogEntry &schema, Ca
 }
 
 void CheckCreateSchema(EnforcementContext &enforcement, const CreateInfo &info, const string &catalog_name) {
-	if (!enforcement.visibility) {
+	auto &visibility = enforcement.visibility;
+	if (!visibility.Restricts()) {
 		return;
 	}
 	auto &context = enforcement.context;
-	auto &visibility = *enforcement.visibility;
-	// the name is [catalog, parent schemas..., schema, <no name>]
+	// mirrors DuckDB (DuckCatalog::CreateSchema, duck_catalog.cpp), which looks the parent of a nested schema up only
+	// when it creates it: the name is [catalog, parent schemas..., schema, <no name>], and a catalog that doesn't
+	// exist is read as a schema of the default catalog
 	auto parent = info.GetQualifiedName().Parent().Parent();
 	auto catalog = catalog_name;
 	if (!visibility.CatalogVisible(catalog)) {
@@ -343,12 +326,12 @@ void CheckCreateSchema(EnforcementContext &enforcement, const CreateInfo &info, 
 }
 
 void CheckAlter(EnforcementContext &enforcement, AlterInfo &info, optional_ptr<CatalogEntry> entry) {
-	if (!enforcement.visibility || !entry) {
+	if (!enforcement.visibility.Restricts() || !entry) {
 		return;
 	}
 	if (IsRename(info)) {
 		// the entry takes a name, which `visible` may not list
-		CheckVisibleSchema(*enforcement.visibility, entry->ParentSchema(), "ALTER ... RENAME");
+		CheckVisibleSchema(enforcement.visibility, entry->ParentSchema(), "ALTER ... RENAME");
 	}
 	CheckAlterDefinition(enforcement, info, *entry);
 	if (info.type != AlterType::SET_COMMENT && info.type != AlterType::SET_COLUMN_COMMENT) {
@@ -359,11 +342,11 @@ void CheckAlter(EnforcementContext &enforcement, AlterInfo &info, optional_ptr<C
 
 void CheckDrop(EnforcementContext &enforcement, DropInfo &info, const string &catalog,
                optional_ptr<CatalogEntry> entry) {
-	if (!enforcement.visibility) {
+	if (!enforcement.visibility.Restricts()) {
 		return;
 	}
 	if (info.cascade) {
-		if (!enforcement.visibility->CatalogFullyVisible(catalog)) {
+		if (!enforcement.visibility.CatalogFullyVisible(catalog)) {
 			PolicyError::Refuse("DROP ... CASCADE", "it could drop or name objects that are not visible");
 		}
 		return;
@@ -375,7 +358,7 @@ void CheckDrop(EnforcementContext &enforcement, DropInfo &info, const string &ca
 
 void CheckSetting(EnforcementContext &enforcement, const string &name, SetScope scope,
                   optional_ptr<const Value> value) {
-	if (!enforcement.visibility || scope == SetScope::VARIABLE || !value || value->IsNull()) {
+	if (!enforcement.visibility.Restricts() || scope == SetScope::VARIABLE || !value || value->IsNull()) {
 		return;
 	}
 	auto option = DBConfig::GetOptionByName(Identifier(name));
@@ -384,11 +367,12 @@ void CheckSetting(EnforcementContext &enforcement, const string &name, SetScope 
 	}
 	bool schema = StringUtil::CIEquals(option->name, "schema");
 	if (schema || StringUtil::CIEquals(option->name, "search_path")) {
-		CheckSearchPath(enforcement.context, *enforcement.visibility, value->ToString(), schema);
+		CheckSearchPath(enforcement.visibility, value->ToString(), schema);
 	}
 }
 
-void CheckSessionPath(ClientContext &context, Visibility &visibility) {
+void CheckSessionPath(Visibility &visibility) {
+	auto &context = visibility.GetContext();
 	auto &search_path = *ClientData::Get(context).catalog_search_path;
 	auto check = [&](CatalogSearchEntry entry, const string &what) {
 		if (entry.GetCatalog().empty()) {

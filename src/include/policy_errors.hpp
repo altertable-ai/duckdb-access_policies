@@ -29,8 +29,8 @@ struct PolicyError {
 	//! Rethrows an error from binding the SQL of a policy, naming what it was applied to (`mask "m" to column t.c`).
 	//! Refusals and interruptions are rethrown as they are. Call it from a catch block
 	[[noreturn]] static void RethrowBind(std::exception &ex, const string &what);
-	//! Whether an error must reach the user as it is, wherever it is raised: an interruption, an exhausted memory, or
-	//! an error that invalidates the database
+	//! Whether an error must reach the user as it is, wherever it is raised: an interruption, an exhausted memory, an
+	//! internal error (which invalidates the transaction), or a fatal one (which invalidates the database)
 	static bool IsUnrecoverable(const ErrorData &error);
 	//! Policy names for messages: "a", "b"
 	static string Names(const vector<string> &names);

@@ -21,15 +21,18 @@
 #include "duckdb/parser/query_node/merge_query_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
+#include "duckdb/parser/statement/call_statement.hpp"
 #include "duckdb/parser/statement/copy_statement.hpp"
 #include "duckdb/parser/statement/create_statement.hpp"
 #include "duckdb/parser/statement/delete_statement.hpp"
 #include "duckdb/parser/statement/drop_statement.hpp"
+#include "duckdb/parser/statement/execute_statement.hpp"
 #include "duckdb/parser/statement/explain_statement.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/parser/statement/merge_into_statement.hpp"
 #include "duckdb/parser/statement/prepare_statement.hpp"
 #include "duckdb/parser/statement/select_statement.hpp"
+#include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
@@ -38,7 +41,8 @@ namespace duckdb {
 
 namespace {
 
-//! How the names of a part of a statement resolve
+//! Mirrors DuckDB: how the names of a part of a statement resolve, as DuckDB binds each part (Binder::BindView,
+//! Binder::BindCreateTableInfo, DuckTableEntry::AddColumn, ... with a search path of their own)
 enum class NameScope : uint8_t {
 	//! As the session resolves them: the statement itself
 	SESSION,
@@ -99,8 +103,51 @@ public:
 		case StatementType::CREATE_STATEMENT:
 			Create(*statement.Cast<CreateStatement>().info);
 			break;
-		default:
-			// the other statements name no catalog entry
+		case StatementType::SET_STATEMENT:
+			if (statement.Cast<SetStatement>().set_type == SetType::SET) {
+				auto &value = statement.Cast<SetVariableStatement>().value;
+				if (value) {
+					Expression(*value, scope);
+				}
+			}
+			break;
+		case StatementType::CALL_STATEMENT: {
+			// DuckDB binds CALL f() as SELECT * FROM f()
+			auto &function = statement.Cast<CallStatement>().function;
+			table_functions[function.get()] = function->GetQueryLocation();
+			Expression(*function, scope);
+			break;
+		}
+		case StatementType::EXECUTE_STATEMENT:
+			// the values of the parameters, which DuckDB binds with a binder of its own
+			for (auto &value : statement.Cast<ExecuteStatement>().named_values) {
+				Expression(*value.second, scope);
+			}
+			break;
+		case StatementType::INVALID_STATEMENT:
+		case StatementType::TRANSACTION_STATEMENT:
+		case StatementType::ANALYZE_STATEMENT:
+		case StatementType::VARIABLE_SET_STATEMENT:
+		case StatementType::CREATE_FUNC_STATEMENT:
+		case StatementType::EXPORT_STATEMENT:
+		case StatementType::PRAGMA_STATEMENT:
+		case StatementType::VACUUM_STATEMENT:
+		case StatementType::LOAD_STATEMENT:
+		case StatementType::RELATION_STATEMENT:
+		case StatementType::EXTENSION_STATEMENT:
+		case StatementType::LOGICAL_PLAN_STATEMENT:
+		case StatementType::ATTACH_STATEMENT:
+		case StatementType::DETACH_STATEMENT:
+		case StatementType::MULTI_STATEMENT:
+		case StatementType::COPY_DATABASE_STATEMENT:
+		case StatementType::UPDATE_EXTENSIONS_STATEMENT:
+		case StatementType::CONNECT_STATEMENT:
+		case StatementType::DISCONNECT_STATEMENT:
+		case StatementType::EXTERNAL_RESOURCE_STATEMENT:
+		case StatementType::PASSTHROUGH_STATEMENT:
+		case StatementType::ENUM_SIZE:
+			// no parsed name of a catalog entry (a PRAGMA binds its arguments before the statement is planned, see
+			// the limitations of `visible`; the others are refused, or name databases, files and settings)
 			break;
 		}
 	}
@@ -115,9 +162,12 @@ public:
 		    [&](TableRef &child) { RefFound(child, scope); });
 	}
 
-	vector<reference<ShowRef>> shows;
+	vector<reference<ShowRef>> TakeShows() {
+		return std::move(shows);
+	}
 
 private:
+	vector<reference<ShowRef>> shows;
 	StatementNameVisitor visit;
 	//! The function expressions of the table function references of the node being walked, and where DuckDB locates
 	//! their errors (on the reference)
@@ -165,7 +215,8 @@ private:
 			return name_changed;
 		});
 		walker.Expression(*copy, scope);
-		shows.insert(shows.end(), walker.shows.begin(), walker.shows.end());
+		auto copied_shows = walker.TakeShows();
+		shows.insert(shows.end(), copied_shows.begin(), copied_shows.end());
 		if (changed) {
 			store(std::move(copy));
 		}
@@ -244,7 +295,34 @@ private:
 		}
 	}
 
+	//! The schema (or catalog) that a CREATE creates its entry in, when it names one
+	void CreateTarget(CreateInfo &info) {
+		auto &name = info.GetQualifiedNameMutable();
+		// the name of a schema is [qualification..., schema, <no name>]
+		auto parts = info.type == CatalogType::SCHEMA_ENTRY ? 2 : 1;
+		if (name.Path().size() <= idx_t(parts)) {
+			// in the current schema, which is visible
+			return;
+		}
+		vector<Identifier> qualification(name.Path().begin(), name.Path().end() - parts);
+		auto written = QualifiedName::FromPath(qualification);
+		StatementName target {CatalogType::SCHEMA_ENTRY, written, QueryLocation(), true};
+		if (visit(target)) {
+			auto path = written.Path();
+			path.insert(path.end(), name.Path().end() - parts, name.Path().end());
+			name = QualifiedName::FromPath(std::move(path));
+		}
+	}
+
 	void Create(CreateInfo &info) {
+		switch (info.type) {
+		case CatalogType::INDEX_ENTRY:
+			// in the schema of its table, which DuckDB looks up as a table
+			break;
+		default:
+			CreateTarget(info);
+			break;
+		}
 		switch (info.type) {
 		case CatalogType::VIEW_ENTRY: {
 			auto &view = info.Cast<CreateViewInfo>();
@@ -283,6 +361,7 @@ private:
 		}
 		case CatalogType::INDEX_ENTRY: {
 			auto &index = info.Cast<CreateIndexInfo>();
+			IndexTable(index);
 			for (auto &expression : index.expressions) {
 				Expression(*expression, NameScope::SESSION);
 			}
@@ -293,6 +372,18 @@ private:
 		}
 		default:
 			break;
+		}
+	}
+
+	//! Mirrors DuckDB (Binder::Bind(CreateStatement), bind_create.cpp): the table of an index is looked up in the
+	//! schema of the index. A hidden qualification is replaced in the name of the index
+	void IndexTable(CreateIndexInfo &index) {
+		auto &name = index.GetQualifiedNameMutable();
+		auto written = name.WithName(index.table);
+		StatementName table {CatalogType::TABLE_ENTRY, written, QueryLocation(), true};
+		if (visit(table)) {
+			name = written.WithName(name.Name());
+			index.table = written.Name();
 		}
 	}
 
@@ -435,20 +526,15 @@ private:
 
 namespace StatementNames {
 
-void Visit(SQLStatement &statement, const StatementNameVisitor &visit) {
+vector<reference<ShowRef>> Visit(SQLStatement &statement, const StatementNameVisitor &visit) {
 	NameWalker walker(visit);
 	walker.Statement(statement, NameScope::SESSION);
+	return walker.TakeShows();
 }
 
 void Visit(TableRef &ref, const StatementNameVisitor &visit) {
 	NameWalker walker(visit);
 	walker.Ref(ref, NameScope::SESSION);
-}
-
-vector<reference<ShowRef>> Shows(SQLStatement &statement) {
-	NameWalker walker([](StatementName &) { return false; });
-	walker.Statement(statement, NameScope::SESSION);
-	return std::move(walker.shows);
 }
 
 } // namespace StatementNames

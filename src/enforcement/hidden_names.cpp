@@ -3,24 +3,19 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/common/operator/cast_operators.hpp"
-#include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "policy_errors.hpp"
 #include "statement_names.hpp"
+#include "visibility.hpp"
 #include "upstream_compat.hpp"
 
 namespace duckdb {
 
-HiddenNamesState::HiddenNamesState() = default;
-HiddenNamesState::~HiddenNamesState() = default;
-
-namespace HiddenNames {
-
 namespace {
 
-//! A name that no entry has, for the hidden name `name`: in capitals when it has capitals, so that DuckDB writes both
-//! alike
+//! Mirrors DuckDB: a name that no entry has, for the hidden name `name`. In capitals when the hidden name has capitals,
+//! so that DuckDB quotes both alike in its messages (KeywordHelper::WriteOptionallyQuoted)
 string MissingName(const string &name, idx_t index) {
 	auto missing = "access_policies_missing_" + to_string(index) + "_";
 	if (StringUtil::Lower(name) != name) {
@@ -34,6 +29,17 @@ string Restore(string text, const vector<pair<string, string>> &renamed) {
 		text = StringUtil::Replace(text, names.first, names.second);
 	}
 	return text;
+}
+
+ErrorData Restore(const ErrorData &error, const vector<pair<string, string>> &renamed) {
+	if (renamed.empty()) {
+		return error;
+	}
+	auto extra_info = error.ExtraInfo();
+	for (auto &entry : extra_info) {
+		entry.second = Restore(entry.second, renamed);
+	}
+	return ErrorData(Exception(extra_info, error.Type(), Restore(error.RawMessage(), renamed)));
 }
 
 //! The part of the name that Rename replaces, if it replaces one: what is hidden, where it is written, in a name that
@@ -65,27 +71,8 @@ CatalogType ReferenceKind(CatalogType type) {
 	}
 }
 
-//! The kind of name that an error for a missing entry of the type named `type_name` ("Table", "Macro Function", ...)
-//! comes from
-optional<CatalogType> ErrorReferenceKind(const string &type_name) {
-	static constexpr CatalogType TYPES[] = {CatalogType::TABLE_ENTRY,
-	                                        CatalogType::VIEW_ENTRY,
-	                                        CatalogType::SCALAR_FUNCTION_ENTRY,
-	                                        CatalogType::MACRO_ENTRY,
-	                                        CatalogType::AGGREGATE_FUNCTION_ENTRY,
-	                                        CatalogType::TABLE_FUNCTION_ENTRY,
-	                                        CatalogType::TABLE_MACRO_ENTRY,
-	                                        CatalogType::TYPE_ENTRY};
-	for (auto type : TYPES) {
-		if (CatalogTypeToString(type) == type_name) {
-			return ReferenceKind(type);
-		}
-	}
-	return optional<CatalogType>();
-}
-
 optional_idx Position(const unordered_map<string, string> &extra_info) {
-	auto position = extra_info.find("position");
+	auto position = extra_info.find(UpstreamCompat::ErrorInfo::POSITION);
 	if (position == extra_info.end()) {
 		return optional_idx();
 	}
@@ -96,29 +83,97 @@ optional_idx Position(const unordered_map<string, string> &extra_info) {
 	return result;
 }
 
+//! The catalog error without its suggestions, or nothing when it has none
+optional<ErrorData> WithoutSuggestions(const ErrorData &error) {
+	auto &extra_info = error.ExtraInfo();
+	auto message = UpstreamCompat::WithoutSuggestions(error.RawMessage());
+	if (message == error.RawMessage() && extra_info.find(UpstreamCompat::ErrorInfo::CANDIDATES) == extra_info.end()) {
+		return optional<ErrorData>();
+	}
+	auto without_candidates = extra_info;
+	without_candidates.erase(UpstreamCompat::ErrorInfo::CANDIDATES);
+	return ErrorData(CatalogException(without_candidates, message));
+}
+
+} // namespace
+
+HiddenNames::HiddenNames(Visibility &visibility_p) : visibility(visibility_p) {
+}
+
+HiddenNames::~HiddenNames() = default;
+
+RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
+	RenamedStatement result;
+	// once the target of DROP or ALTER ... IF EXISTS is missing, the statement does nothing, whatever else it names
+	bool does_nothing = false;
+	result.shows = StatementNames::Visit(statement, [&](StatementName &name) {
+		if (!name.replaceable) {
+			return false;
+		}
+		auto hidden = HiddenLookups::Find(visibility, name.name, name.type, name.schema);
+		auto component = RenamedComponent(name, hidden);
+		if (!component.IsValid()) {
+			return false;
+		}
+		auto path = name.name.Path();
+		auto &part = path[component.GetIndex()];
+		auto missing = MissingName(part.GetIdentifierName(), renamed.size());
+		renamed.emplace_back(missing, part.GetIdentifierName());
+		result.renamed.push_back(renamed.back());
+		part = Identifier(missing);
+		name.name = QualifiedName::FromPath(std::move(path));
+		if (name.missing_ok) {
+			does_nothing = true;
+		} else {
+			result.must_fail = true;
+		}
+		return true;
+	});
+	result.must_fail = result.must_fail && !does_nothing;
+	return result;
+}
+
+void HiddenNames::AddReplacement(TableRef &replacement) {
+	if (visibility.Restricts()) {
+		replacements.push_back(replacement.Copy());
+	}
+}
+
+bool HiddenNames::NamesRenamed(const ErrorData &error) const {
+	for (auto &names : renamed) {
+		if (StringUtil::Contains(error.RawMessage(), names.first)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 //! The error of a name that the statement doesn't rename, for an error that its lookup raised: the lookups that hide
 //! entries raise a marked error, and a lookup in a hidden schema raises the error of a missing entry. Nothing for
-//! another error
-optional<ErrorData> RebuildHidden(ClientContext &context, Visibility &visibility, SQLStatement &statement,
-                                  const HiddenNamesState &state, const ErrorData &error) {
+//! another error. A marked error has no position, so its reference is the first, in the order of the statement, with
+//! its kind and last name
+optional<ErrorData> HiddenNames::RebuildHidden(SQLStatement &statement, const ErrorData &error) const {
+	namespace ErrorInfo = UpstreamCompat::ErrorInfo;
 	auto &extra_info = error.ExtraInfo();
-	auto subtype = extra_info.find("error_subtype");
-	auto name = extra_info.find("name");
-	auto type = extra_info.find("type");
+	auto subtype = extra_info.find(ErrorInfo::SUBTYPE);
+	auto name = extra_info.find(ErrorInfo::NAME);
+	auto type = extra_info.find(ErrorInfo::TYPE);
 	if (subtype == extra_info.end() || name == extra_info.end() || type == extra_info.end()) {
 		return optional<ErrorData>();
 	}
-	bool hidden = VisibilityLookups::IsHiddenEntryError(error);
-	bool missing = subtype->second == "MISSING_ENTRY";
+	bool hidden = HiddenLookups::IsHiddenEntryError(error);
+	bool missing = subtype->second == ErrorInfo::MISSING_ENTRY;
 	if (!hidden && !missing) {
 		return optional<ErrorData>();
 	}
-	auto kind = ErrorReferenceKind(type->second);
+	auto entry_type = UpstreamCompat::CatalogTypeOfName(type->second);
+	auto kind = entry_type ? optional<CatalogType>(ReferenceKind(*entry_type)) : optional<CatalogType>();
 	auto position = Position(extra_info);
 	optional<ErrorData> result;
 	// the table references that table functions replace themselves with are bound as they are: none was renamed
 	bool in_replacements = false;
 	auto rebuild = [&](StatementName &reference) {
+		// once found, the rest of the statement is only walked through
 		if (result || !kind || ReferenceKind(reference.type) != *kind) {
 			return false;
 		}
@@ -130,8 +185,7 @@ optional<ErrorData> RebuildHidden(ClientContext &context, Visibility &visibility
 		}
 		optional<HiddenName> found;
 		try {
-			found =
-			    VisibilityLookups::FindHidden(context, visibility, reference.name, reference.type, reference.schema);
+			found = HiddenLookups::Find(visibility, reference.name, reference.type, reference.schema);
 		} catch (std::exception &ex) {
 			if (PolicyError::IsUnrecoverable(ErrorData(ex))) {
 				throw;
@@ -141,16 +195,16 @@ optional<ErrorData> RebuildHidden(ClientContext &context, Visibility &visibility
 		}
 		// the error of a renamed name is already the error of a missing one, and a missing entry of a visible schema
 		// is missing
-		bool renamed = !in_replacements && RenamedComponent(reference, found).IsValid();
-		if (!found || renamed || (missing && found->part == HiddenPart::ENTRY)) {
+		bool was_renamed = !in_replacements && RenamedComponent(reference, found).IsValid();
+		if (!found || was_renamed || (missing && found->part == HiddenPart::ENTRY)) {
 			return false;
 		}
-		result = ErrorData(MissingEntry(context, visibility, *kind, reference.name, *found, reference.location));
+		result = ErrorData(MissingEntry(visibility, *kind, reference.name, *found, reference.location));
 		return false;
 	};
 	StatementNames::Visit(statement, rebuild);
 	in_replacements = true;
-	for (auto &replacement : state.replacements) {
+	for (auto &replacement : replacements) {
 		StatementNames::Visit(*replacement, rebuild);
 	}
 	if (!result && hidden) {
@@ -160,74 +214,19 @@ optional<ErrorData> RebuildHidden(ClientContext &context, Visibility &visibility
 			    CatalogException::MissingEntry(*kind, Identifier(name->second), string(), QueryErrorContext()));
 		}
 		auto unmarked = extra_info;
-		unmarked["error_subtype"] = "MISSING_ENTRY";
+		unmarked[ErrorInfo::SUBTYPE] = ErrorInfo::MISSING_ENTRY;
 		return ErrorData(CatalogException(unmarked, error.RawMessage()));
 	}
 	return result;
 }
 
-//! The catalog error without its suggestions, or nothing when it has none
-optional<ErrorData> WithoutSuggestions(const ErrorData &error) {
-	auto &extra_info = error.ExtraInfo();
-	auto message = UpstreamCompat::WithoutSuggestions(error.RawMessage());
-	if (message == error.RawMessage() && extra_info.find("candidates") == extra_info.end()) {
-		return optional<ErrorData>();
-	}
-	auto without_candidates = extra_info;
-	without_candidates.erase("candidates");
-	return ErrorData(CatalogException(without_candidates, message));
-}
-
-} // namespace
-
-void Rename(ClientContext &context, Visibility &visibility, SQLStatement &statement, HiddenNamesState &state) {
-	// once the target of DROP or ALTER ... IF EXISTS is missing, the statement does nothing, whatever else it names
-	bool does_nothing = false;
-	bool renamed = false;
-	StatementNames::Visit(statement, [&](StatementName &name) {
-		if (!name.replaceable) {
-			return false;
-		}
-		auto hidden = VisibilityLookups::FindHidden(context, visibility, name.name, name.type, name.schema);
-		auto component = RenamedComponent(name, hidden);
-		if (!component.IsValid()) {
-			return false;
-		}
-		auto path = name.name.Path();
-		auto &part = path[component.GetIndex()];
-		auto missing = MissingName(part.GetIdentifierName(), state.renamed.size());
-		state.renamed.emplace_back(missing, part.GetIdentifierName());
-		part = Identifier(missing);
-		name.name = QualifiedName::FromPath(std::move(path));
-		if (name.missing_ok) {
-			does_nothing = true;
-		} else {
-			renamed = true;
-		}
-		return true;
-	});
-	state.must_fail = renamed && !does_nothing;
-}
-
-ErrorData Restore(const ErrorData &error, const vector<pair<string, string>> &renamed) {
-	if (renamed.empty()) {
-		return error;
-	}
-	auto extra_info = error.ExtraInfo();
-	for (auto &entry : extra_info) {
-		entry.second = Restore(entry.second, renamed);
-	}
-	return ErrorData(Exception(extra_info, error.Type(), Restore(error.RawMessage(), renamed)));
-}
-
-optional<ErrorData> Rewrite(ClientContext &context, Visibility &visibility, SQLStatement &statement,
-                            const HiddenNamesState &state, const ErrorData &error) {
+optional<ErrorData> HiddenNames::Rewrite(SQLStatement &statement, const ErrorData &error) const {
 	if (PolicyError::IsUnrecoverable(error)) {
 		return optional<ErrorData>();
 	}
-	auto restored = Restore(error, state.renamed);
+	auto restored = Restore(error, renamed);
 	if (restored.Type() == ExceptionType::CATALOG) {
-		auto rebuilt = RebuildHidden(context, visibility, statement, state, restored);
+		auto rebuilt = RebuildHidden(statement, restored);
 		if (rebuilt) {
 			return rebuilt;
 		}
@@ -242,8 +241,9 @@ optional<ErrorData> Rewrite(ClientContext &context, Visibility &visibility, SQLS
 	return restored;
 }
 
-CatalogException MissingEntry(ClientContext &context, Visibility &visibility, CatalogType type,
-                              const QualifiedName &written, const HiddenName &hidden, QueryLocation location) {
+CatalogException HiddenNames::MissingEntry(Visibility &visibility, CatalogType type, const QualifiedName &written,
+                                           const HiddenName &hidden, QueryLocation location) {
+	auto &context = visibility.GetContext();
 	auto &path = written.Path();
 	if (hidden.part != HiddenPart::ENTRY && type == CatalogType::TABLE_ENTRY) {
 		// as DuckDB reports a table of a missing schema: the qualification as written, without a catalog that
@@ -265,7 +265,5 @@ CatalogException MissingEntry(ClientContext &context, Visibility &visibility, Ca
 	}
 	return CatalogException::MissingEntry(type, written.Name(), string(), QueryErrorContext(location));
 }
-
-} // namespace HiddenNames
 
 } // namespace duckdb

@@ -36,7 +36,8 @@ struct StatementName {
 	//! For a name without a schema that DuckDB looks up in a schema of its own (the table of a foreign key): that
 	//! schema
 	optional_ptr<const QualifiedName> schema;
-	//! The target of DROP or ALTER ... IF EXISTS: a missing one makes the statement do nothing
+	//! The target of DROP or ALTER ... IF EXISTS: a missing one makes the statement do nothing (CREATE ... IF NOT
+	//! EXISTS still fails on a missing schema)
 	bool missing_ok = false;
 };
 
@@ -45,12 +46,10 @@ using StatementNameVisitor = std::function<bool(StatementName &name)>;
 
 namespace StatementNames {
 
-//! Visits the names of catalog entries of the statement, then those of the table references given (the references
-//! that table functions replace themselves with)
-void Visit(SQLStatement &statement, const StatementNameVisitor &visit);
+//! Visits the names of catalog entries of the statement, and returns its SHOW and DESCRIBE references
+vector<reference<ShowRef>> Visit(SQLStatement &statement, const StatementNameVisitor &visit);
+//! Visits the names of catalog entries of a table reference (one that a table function replaced itself with)
 void Visit(TableRef &ref, const StatementNameVisitor &visit);
-//! The SHOW and DESCRIBE references of the statement
-vector<reference<ShowRef>> Shows(SQLStatement &statement);
 
 } // namespace StatementNames
 

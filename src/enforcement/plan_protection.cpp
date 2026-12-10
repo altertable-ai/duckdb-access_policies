@@ -22,7 +22,6 @@
 #include "policy_errors.hpp"
 #include "policy_guard.hpp"
 #include "policy_sql.hpp"
-#include "visibility_rules.hpp"
 
 namespace duckdb {
 
@@ -177,12 +176,7 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 		}
 		auto table = get.GetTable();
 		if (!table) {
-			// with `visible`, catalog listings only keep the visible objects
-			if (enforcement.visibility) {
-				VisibilityRules::ProtectListing(binder, *enforcement.visibility, slot.get());
-			}
-			FunctionRules::Check(FunctionKind::TABLE, enforcement.paths, get.function.GetName().GetIdentifierName(),
-			                     get.parameters, get.named_parameters);
+			FunctionRules::CheckScan(enforcement, binder, slot.get());
 			continue;
 		}
 		StatementGuard::CheckNotMetadata(enforcement, *table, "reading table " + table->name.GetIdentifierName());
@@ -235,7 +229,7 @@ void PlanProtection::ProtectScan(const PendingScan &pending, vector<PendingScan>
 
 	unique_ptr<LogicalOperator> source = std::move(slot);
 	// with `visible`, the policies are not readable: the plan doesn't name them
-	bool named = !enforcement.visibility;
+	bool named = !enforcement.visibility.Restricts();
 	vector<string> applied;
 	if (!table.row_filters.empty()) {
 		source = ApplyRowFilters(std::move(source), pending, table, columns, next_level);

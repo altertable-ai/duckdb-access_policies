@@ -1,10 +1,12 @@
 #include "upstream_compat.hpp"
 
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/parser/constraint.hpp"
+#include "duckdb/parser/parsed_data/alter_table_info.hpp"
 #include "duckdb/parser/parsed_data/create_table_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression_binder.hpp"
@@ -50,6 +52,25 @@ string WithoutSuggestions(const string &message) {
 	return suggestion == string::npos ? message : message.substr(0, suggestion);
 }
 
+optional<CatalogType> CatalogTypeOfName(const string &type_name) {
+	static constexpr CatalogType TYPES[] = {CatalogType::TABLE_ENTRY,
+	                                        CatalogType::VIEW_ENTRY,
+	                                        CatalogType::SCALAR_FUNCTION_ENTRY,
+	                                        CatalogType::MACRO_ENTRY,
+	                                        CatalogType::AGGREGATE_FUNCTION_ENTRY,
+	                                        CatalogType::TABLE_FUNCTION_ENTRY,
+	                                        CatalogType::TABLE_MACRO_ENTRY,
+	                                        CatalogType::TYPE_ENTRY,
+	                                        CatalogType::SEQUENCE_ENTRY,
+	                                        CatalogType::SCHEMA_ENTRY};
+	for (auto type : TYPES) {
+		if (CatalogTypeToString(type) == type_name) {
+			return type;
+		}
+	}
+	return optional<CatalogType>();
+}
+
 vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema) {
 	auto &catalog = schema.ParentCatalog();
 	vector<CatalogSearchEntry> search_path;
@@ -57,6 +78,27 @@ vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema) {
 	search_path.emplace_back(catalog.GetName(), Identifier(INVALID_SCHEMA), true);
 	return search_path;
 }
+
+namespace {
+
+//! Makes the columns referable by name, as the columns of the table named `table`
+void BindColumnsAsTable(Binder &binder, const Identifier &table, const ColumnList &columns) {
+	vector<Identifier> names;
+	vector<LogicalType> types;
+	for (auto &column : columns.Logical()) {
+		names.push_back(column.Name());
+		types.push_back(column.Type());
+	}
+	binder.bind_context.AddGenericBinding(binder.GenerateTableIndex(), table, names, types);
+}
+
+void BindDefault(Binder &binder, SchemaCatalogEntry &schema, const ColumnDefinition &column) {
+	vector<unique_ptr<Expression>> defaults;
+	binder.BindDefaultValue(column, defaults, schema.ParentCatalog().GetName().GetIdentifierName(),
+	                        schema.GetSchemaPath());
+}
+
+} // namespace
 
 void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const CreateTableInfo &definition) {
 	auto table = unique_ptr_cast<CreateInfo, CreateTableInfo>(definition.Copy());
@@ -66,14 +108,7 @@ void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const Creat
 			binder.BindLogicalType(columns.GetColumnMutable(column.Logical()).TypeMutable());
 		}
 	}
-	vector<Identifier> names;
-	vector<LogicalType> types;
-	for (auto &column : columns.Logical()) {
-		names.push_back(column.Name());
-		types.push_back(column.Type());
-	}
-	auto table_index = binder.GenerateTableIndex();
-	binder.bind_context.AddGenericBinding(table_index, table->GetTableName(), names, types);
+	BindColumnsAsTable(binder, table->GetTableName(), columns);
 	for (auto &column : columns.Logical()) {
 		if (column.Generated()) {
 			ExpressionBinder expression_binder(binder, binder.context);
@@ -88,12 +123,50 @@ void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const Creat
 		}
 	}
 	binder.BindConstraints(checks, table->GetTableName(), columns);
-	vector<unique_ptr<Expression>> defaults;
 	for (auto &column : columns.Physical()) {
 		if (column.HasDefaultValue()) {
-			binder.BindDefaultValue(column, defaults, schema.ParentCatalog().GetName().GetIdentifierName(),
-			                        schema.GetSchemaPath());
+			BindDefault(binder, schema, column);
 		}
+	}
+}
+
+void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTableInfo &alter) {
+	auto &schema = table.ParentSchema();
+	switch (alter.alter_table_type) {
+	case AlterTableType::ADD_COLUMN: {
+		auto column = alter.Cast<AddColumnInfo>().new_column.Copy();
+		binder.BindLogicalType(column.TypeMutable());
+		if (column.HasDefaultValue()) {
+			BindDefault(binder, schema, column);
+		}
+		return;
+	}
+	case AlterTableType::SET_DEFAULT: {
+		auto &set_default = alter.Cast<SetDefaultInfo>();
+		if (!set_default.expression || set_default.column_path.size() != 1) {
+			return;
+		}
+		auto &existing = table.GetColumns().GetColumn(set_default.column_path[0]);
+		ColumnDefinition column(existing.Name(), existing.Type());
+		column.SetDefaultValue(set_default.expression->Copy());
+		BindDefault(binder, schema, column);
+		return;
+	}
+	case AlterTableType::ALTER_COLUMN_TYPE: {
+		auto &change = alter.Cast<ChangeColumnTypeInfo>();
+		auto type = change.target_type;
+		binder.BindLogicalType(type);
+		if (change.expression) {
+			BindColumnsAsTable(binder, table.name, table.GetColumns());
+			ExpressionBinder expression_binder(binder, binder.context);
+			auto expression = change.expression->Copy();
+			expression_binder.Bind(expression);
+		}
+		return;
+	}
+	default:
+		// the other alterations add no type, default or conversion
+		return;
 	}
 }
 

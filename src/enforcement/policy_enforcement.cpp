@@ -33,10 +33,9 @@ void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &s
 		return;
 	}
 	PlanProtection(*enforcement, input.binder).Enforce(root);
-	bool explained = root->type == LogicalOperatorType::LOGICAL_EXPLAIN;
-	VisibilityGuard::PostBind(*enforcement, explained);
+	VisibilityGuard::PostBind(*enforcement, input.binder, *root);
 
-	if (explained) {
+	if (root->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
 		auto &explain = root->Cast<LogicalExplain>();
 		if (!explain.logical_plan_unopt.empty()) {
 			explain.logical_plan_unopt = explain.children[0]->ToString(context, explain.format);

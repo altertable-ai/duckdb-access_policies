@@ -11,7 +11,6 @@
 #include "enforcement_context.hpp"
 #include "function_rules.hpp"
 #include "session_state.hpp"
-#include "visibility_rules.hpp"
 
 #include <array>
 #include <utility>
@@ -75,12 +74,8 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	}
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (enforcement) {
-		FunctionRules::Check(FunctionKind::TABLE, enforcement->paths,
-		                     input.table_function.GetName().GetIdentifierName(), input.inputs, input.named_parameters);
-		if (enforcement->visibility) {
-			VisibilityRules::Check(context, *enforcement->visibility,
-			                       input.table_function.GetName().GetIdentifierName(), input.inputs);
-		}
+		FunctionRules::Check(*enforcement, FunctionKind::TABLE, input.table_function.GetName().GetIdentifierName(),
+		                     input.inputs, input.named_parameters);
 	}
 }
 
@@ -163,9 +158,9 @@ static unique_ptr<TableRef> GuardedBindReplace(ClientContext &context, TableFunc
 	CheckBind(context, input);
 	auto result = GetGuards().bind_replaces.originals[SLOT](context, input);
 	auto enforcement = AccessPoliciesState::Enforcement(context);
-	if (result && input.binder && enforcement && enforcement->visibility) {
+	if (result && input.binder && enforcement) {
 		// the errors of what the replacement names are located in its own SQL
-		enforcement->hidden_names.replacements.push_back(result->Copy());
+		enforcement->hidden_names.AddReplacement(*result);
 	}
 	return result;
 }
@@ -181,11 +176,7 @@ template <idx_t SLOT>
 static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input) {
 	auto enforcement = AccessPoliciesState::Enforcement(input.GetClientContext());
 	if (enforcement) {
-		auto name = input.GetBoundFunction().GetName().GetIdentifierName();
-		FunctionRules::Check(FunctionKind::SCALAR, enforcement->paths, name, {}, {});
-		if (enforcement->visibility) {
-			VisibilityRules::CheckScalar(input);
-		}
+		FunctionRules::CheckScalar(*enforcement, input);
 	}
 	auto original = GetGuards().scalar_binds.originals[SLOT];
 	return original ? original(input) : nullptr;

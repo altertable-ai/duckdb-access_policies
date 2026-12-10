@@ -541,3 +541,67 @@ statement error con_plain
 SELECT * FROM memory.main.secre
 ----
 <REGEX>:Catalog Error: Table with name secre does not exist!\nDid you mean .*secret.*
+
+# K1: the values of SET VARIABLE and EXECUTE, and the function of CALL, which DuckDB binds apart from the statement
+statement ok con_v
+PREPARE one_value AS SELECT $1
+
+statement error con_v
+SET VARIABLE x = (SELECT count(*) FROM memory.main.nosuch)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SET VARIABLE x = (SELECT count(*) FROM memory.main.secret)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SET VARIABLE x = memory.main.nosuch_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: .*
+
+statement error con_v
+SET VARIABLE x = memory.main.secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: .*
+
+statement error con_v
+CALL memory.main.nosuch_table()
+----
+<REGEX>:Catalog Error: Table Function with name nosuch_table does not exist!\n?
+
+statement error con_v
+CALL memory.main.secret_table()
+----
+<REGEX>:Catalog Error: Table Function with name secret_table does not exist!\n?
+
+statement error con_v
+CALL nosuch_table()
+----
+<REGEX>:Catalog Error: Table Function with name nosuch_table does not exist!\n?
+
+statement error con_v
+CALL secret_table()
+----
+<REGEX>:Catalog Error: Table Function with name secret_table does not exist!\n?
+
+statement error con_v
+EXECUTE one_value(memory.main.nosuch_macro(1))
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: .*
+
+statement error con_v
+EXECUTE one_value(memory.main.secret_macro(1))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: .*
+
+statement error con_v
+EXECUTE one_value(1::memory.main.nosuch_type)
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n\nLINE 1: .*
+
+statement error con_v
+EXECUTE one_value(1::memory.main.secret_type)
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: .*

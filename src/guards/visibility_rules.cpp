@@ -13,11 +13,13 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "function_rules.hpp"
+#include "hidden_lookups.hpp"
 #include "hidden_names.hpp"
 #include "own_setting.hpp"
 #include "policy_errors.hpp"
 #include "type_oids.hpp"
 #include "upstream_compat.hpp"
+#include "visibility.hpp"
 
 namespace duckdb {
 
@@ -28,7 +30,7 @@ namespace {
 //===--------------------------------------------------------------------===//
 //! A table name that the function looks up outside the binder (pragma_table_info, pragma_show): a hidden table fails
 //! as a missing one
-void CheckNameArgument(ClientContext &context, Visibility &visibility, const Value &argument) {
+void CheckNameArgument(Visibility &visibility, const Value &argument) {
 	if (argument.IsNull()) {
 		return;
 	}
@@ -38,26 +40,29 @@ void CheckNameArgument(ClientContext &context, Visibility &visibility, const Val
 		// the function raises its own error
 		return;
 	}
-	auto hidden = VisibilityLookups::FindHiddenEntry(context, visibility, name, CatalogType::TABLE_ENTRY);
+	auto hidden = HiddenLookups::FindEntry(visibility, name, CatalogType::TABLE_ENTRY);
 	if (hidden) {
-		throw HiddenNames::MissingEntry(context, visibility, CatalogType::TABLE_ENTRY, name, *hidden);
+		throw HiddenNames::MissingEntry(visibility, CatalogType::TABLE_ENTRY, name, *hidden);
 	}
 }
 
-void CheckCatalogArgument(ClientContext &context, Visibility &visibility, const VisibleRule &rule, const string &what,
-                          const Value &argument) {
+void CheckCatalogArgument(Visibility &visibility, const VisibleRule &rule, const string &what, const Value &argument) {
 	if (argument.IsNull()) {
 		return;
 	}
 	auto catalog = argument.ToString();
-	if (!Catalog::GetCatalogEntry(context, Identifier(catalog))) {
+	if (!Catalog::GetCatalogEntry(visibility.GetContext(), Identifier(catalog))) {
 		// the function raises its own error
 		return;
 	}
 	if (!visibility.CatalogVisible(catalog)) {
-		throw UpstreamCompat::MissingCatalog(rule.missing_catalog, catalog);
+		auto error = rule.kind == VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT
+		                 ? UpstreamCompat::CatalogFunctionError::DUCKLAKE
+		                 : UpstreamCompat::CatalogFunctionError::CATALOG;
+		throw UpstreamCompat::MissingCatalog(error, catalog);
 	}
-	if (rule.whole_catalog && !visibility.CatalogFullyVisible(catalog)) {
+	if (rule.reason && !visibility.CatalogFullyVisible(catalog)) {
+		// the function names the schemas and tables of the catalog
 		PolicyError::Refuse(what, rule.reason);
 	}
 }
@@ -160,6 +165,39 @@ private:
 		unique_ptr<NameIterator> name;
 	};
 
+	//! The answer for the last name asked about: the rows of a listing come grouped by catalog and schema
+	struct LastAnswer {
+		string catalog;
+		string schema;
+		bool listed = false;
+		bool valid = false;
+
+		bool Matches(const string &catalog_p, const string &schema_p) const {
+			return valid && catalog == catalog_p && schema == schema_p;
+		}
+		bool Set(string catalog_p, string schema_p, bool listed_p) {
+			catalog = std::move(catalog_p);
+			schema = std::move(schema_p);
+			listed = listed_p;
+			valid = true;
+			return listed;
+		}
+	};
+
+	bool CatalogListed(const string &catalog) const {
+		if (last_catalog.Matches(catalog, string())) {
+			return last_catalog.listed;
+		}
+		return last_catalog.Set(catalog, string(), filter.visible->CatalogListed(catalog));
+	}
+
+	bool SchemaListed(const string &catalog, const string &schema) const {
+		if (last_schema.Matches(catalog, schema)) {
+			return last_schema.listed;
+		}
+		return last_schema.Set(catalog, schema, filter.visible->SchemaListed(catalog, schema));
+	}
+
 	//! Whether the object that the columns name in the row is visible
 	bool KeepObject(const NameIterators &object, idx_t row, bool built_in) const {
 		auto catalog = (*object.catalog)[row];
@@ -167,7 +205,7 @@ private:
 			return false;
 		}
 		auto catalog_name = catalog.GetValue().GetString();
-		if (!filter.visible->CatalogListed(catalog_name)) {
+		if (!CatalogListed(catalog_name)) {
 			return false;
 		}
 		if (built_in || !object.schema || !(*object.schema)[row].IsValid()) {
@@ -180,7 +218,7 @@ private:
 			return false;
 		}
 		if (!object.name) {
-			return filter.visible->SchemaListed(catalog_name, schema_name);
+			return SchemaListed(catalog_name, schema_name);
 		}
 		auto name = (*object.name)[row];
 		// a row without the object (a constraint without a referenced table)
@@ -192,6 +230,8 @@ private:
 	vector<unique_ptr<OidIterator>> entry_oids;
 	unique_ptr<VectorIterator<bool>> internal;
 	vector<NameIterators> names;
+	mutable LastAnswer last_catalog;
+	mutable LastAnswer last_schema;
 };
 
 void VisibleRows(DataChunk &args, ExpressionState &state, Vector &result) {
@@ -222,7 +262,9 @@ idx_t ProjectColumn(LogicalGet &get, const string &function, const char *column_
 		}
 	}
 	if (!index.IsValid()) {
-		throw InternalException("access_policies: %s has no column %s", function, column_name);
+		// the rule of the listing doesn't match this version of DuckDB: test/sql/k_visibility_listings.test fails too
+		PolicyError::Refuse("table function " + function,
+		                    StringUtil::Format("its column %s, which `visible` filters on, is missing", column_name));
 	}
 	auto &column_ids = get.GetColumnIds();
 	for (idx_t i = 0; i < column_ids.size(); i++) {
@@ -266,13 +308,11 @@ shared_ptr<ListingFilter> FreezeFilter(ClientContext &context, Visibility &visib
 	return filter;
 }
 
-//! Puts the scan in `slot` under a filter that keeps the rows for which `keep` (over the columns of the scan at
-//! `positions`) is true, and the filter in a secure view, so that no expression of the query runs on the rows that it
-//! drops
-void FilterScan(LogicalGet &get, unique_ptr<LogicalOperator> &slot, const vector<idx_t> &positions,
-                const char *filter_name, scalar_function_t keep, unique_ptr<FunctionData> bind_data,
-                const std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>)> &above_filter = nullptr) {
-	auto name = get.function.GetName().GetIdentifierName();
+//! The scan in `slot`, under a filter that keeps the rows for which `keep` (over the columns of the scan at
+//! `positions`) is true
+unique_ptr<LogicalOperator> FilterScan(LogicalGet &get, unique_ptr<LogicalOperator> slot,
+                                       const vector<idx_t> &positions, const char *filter_name, scalar_function_t keep,
+                                       unique_ptr<FunctionData> bind_data) {
 	get.ResolveOperatorTypes();
 	auto bindings = get.GetColumnBindings();
 	vector<unique_ptr<Expression>> arguments;
@@ -288,11 +328,13 @@ void FilterScan(LogicalGet &get, unique_ptr<LogicalOperator> &slot, const vector
 	auto filter = make_uniq<LogicalFilter>(std::move(condition));
 	filter->children.push_back(std::move(slot));
 	filter->ResolveOperatorTypes();
-	unique_ptr<LogicalOperator> visible = std::move(filter);
-	if (above_filter) {
-		visible = above_filter(std::move(visible));
-	}
-	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + name, std::move(visible));
+	return std::move(filter);
+}
+
+//! Puts the visible rows of the scan of `function` in a secure view, so that no expression of the query runs on the
+//! rows that the filter drops
+void SecureView(unique_ptr<LogicalOperator> &slot, const string &function, unique_ptr<LogicalOperator> visible) {
+	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + function, std::move(visible));
 }
 
 void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &get, const ListingRule &rule,
@@ -334,24 +376,26 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
 		columns.name = optional_argument(names.name);
 		filter->names.push_back(columns);
 	}
-	std::function<unique_ptr<LogicalOperator>(unique_ptr<LogicalOperator>)> give_type_oids;
+	optional_idx internal_position;
+	optional_idx logical_type_position;
 	if (type_oid.IsValid()) {
-		give_type_oids = [&](unique_ptr<LogicalOperator> visible) {
-			return TypeOids::GiveAgain(get, std::move(visible), scan_index, visible_columns, type_oid.GetIndex(),
-			                           ProjectColumn(get, function, rule.internal),
-			                           ProjectColumn(get, function, "logical_type"));
-		};
+		internal_position = ProjectColumn(get, function, rule.internal);
+		logical_type_position = ProjectColumn(get, function, rule.logical_type);
 	}
-	FilterScan(get, slot, projected, "access_policies_visible", VisibleRows,
-	           make_uniq<ListingFilterData>(std::move(filter)), give_type_oids);
+	auto visible = FilterScan(get, std::move(slot), projected, "access_policies_visible", VisibleRows,
+	                          make_uniq<ListingFilterData>(std::move(filter)));
+	if (type_oid.IsValid()) {
+		visible = TypeOids::GiveAgain(get, std::move(visible), scan_index, visible_columns, type_oid.GetIndex(),
+		                              internal_position.GetIndex(), logical_type_position.GetIndex());
+	}
+	SecureView(slot, function, std::move(visible));
 }
 
 } // namespace
 
-void VisibilityRules::Check(ClientContext &context, Visibility &visibility, const string &function,
-                            const vector<Value> &inputs) {
-	auto &rule = FunctionRules::RuleFor(FunctionKind::TABLE, function).visible;
-	auto what = StringUtil::Format("table function %s", function);
+namespace VisibilityRules {
+
+void CheckArguments(Visibility &visibility, const VisibleRule &rule, const string &what, const vector<Value> &inputs) {
 	switch (rule.kind) {
 	case VisibleRuleKind::UNAFFECTED:
 	case VisibleRuleKind::LISTING:
@@ -361,40 +405,44 @@ void VisibilityRules::Check(ClientContext &context, Visibility &visibility, cons
 		PolicyError::Refuse(what, rule.reason);
 	case VisibleRuleKind::NAME_ARGUMENT:
 		if (rule.argument < inputs.size()) {
-			CheckNameArgument(context, visibility, inputs[rule.argument]);
+			CheckNameArgument(visibility, inputs[rule.argument]);
 		}
 		return;
 	case VisibleRuleKind::CATALOG_ARGUMENT:
+	case VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT:
 		if (rule.argument < inputs.size()) {
-			CheckCatalogArgument(context, visibility, rule, what, inputs[rule.argument]);
+			CheckCatalogArgument(visibility, rule, what, inputs[rule.argument]);
 		}
 		return;
 	}
 }
 
-void VisibilityRules::CheckScalar(BindScalarFunctionInput &input) {
-	auto name = input.GetBoundFunction().GetName().GetIdentifierName();
-	if (FunctionRules::RuleFor(FunctionKind::SCALAR, name).visible.kind == VisibleRuleKind::OWN_SETTING) {
+void CheckScalar(const VisibleRule &rule, BindScalarFunctionInput &input) {
+	if (rule.kind == VisibleRuleKind::OWN_SETTING) {
 		OwnSetting::CheckCurrentSetting(input);
 	}
 }
 
-void VisibilityRules::ProtectListing(Binder &binder, Visibility &visibility, unique_ptr<LogicalOperator> &slot) {
+void ProtectListing(Binder &binder, Visibility &visibility, const VisibleRule &rule,
+                    unique_ptr<LogicalOperator> &slot) {
 	auto &get = slot->Cast<LogicalGet>();
 	auto function = get.function.GetName().GetIdentifierName();
-	auto &rule = FunctionRules::RuleFor(FunctionKind::TABLE, function).visible;
 	switch (rule.kind) {
 	case VisibleRuleKind::LISTING:
 		ProtectObjectListing(binder, visibility, get, rule.listing, slot);
 		return;
 	case VisibleRuleKind::OWN_SETTING: {
 		auto name = ProjectColumn(get, function, "name");
-		FilterScan(get, slot, {name}, "access_policies_visible_settings", VisibleSettings, nullptr);
+		auto visible =
+		    FilterScan(get, std::move(slot), {name}, "access_policies_visible_settings", VisibleSettings, nullptr);
+		SecureView(slot, function, std::move(visible));
 		return;
 	}
 	default:
 		return;
 	}
 }
+
+} // namespace VisibilityRules
 
 } // namespace duckdb

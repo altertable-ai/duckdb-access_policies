@@ -27,8 +27,8 @@ struct ClosedPath {
 //! statement of a connection with policies can attach or detach a database
 class PathGuard {
 public:
-	//! With `visible` (`visibility` given), the errors don't name the catalogs that are not visible
-	PathGuard(ClientContext &context, optional_ptr<Visibility> visibility);
+	//! The errors don't name the catalogs that are not visible
+	PathGuard(ClientContext &context, Visibility &visibility);
 
 	//! Throws when `path`, or any path the glob pattern `path` can match, is a closed path or lies under one.
 	//! `what` names the operation in the error
@@ -41,7 +41,7 @@ private:
 	const vector<ClosedPath> &ClosedPaths();
 
 	ClientContext &context;
-	optional_ptr<Visibility> visibility;
+	Visibility &visibility;
 	optional<vector<ClosedPath>> closed;
 };
 

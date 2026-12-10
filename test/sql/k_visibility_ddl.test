@@ -306,3 +306,74 @@ query II con_v
 EXPLAIN SELECT * FROM memory.main.customers
 ----
 physical_plan	<REGEX>:.*access_policies: memory\.main\.customers \(row filters\).*
+
+# K5: the schema or catalog that a CREATE creates in, and the table of an index, fail as missing ones when hidden
+statement error con_v
+CREATE INDEX i ON memory.nosuch.inside(a)
+----
+<REGEX>:Catalog Error: Table with name "nosuch\.inside" does not exist because schema "nosuch" does not exist\.\n?
+
+statement error con_v
+CREATE INDEX i ON memory.hid.inside(a)
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+CREATE INDEX i ON nosuchdb.main.t(x)
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE INDEX i ON hiddendb.main.t(x)
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE SEQUENCE memory.nosuch.s
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE SEQUENCE memory.hid.s
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE MACRO memory.nosuch.m2(x) AS x
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE MACRO memory.hid.m2(x) AS x
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE TYPE memory.nosuch.ty AS INTEGER
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TYPE memory.hid.ty AS INTEGER
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE TABLE IF NOT EXISTS memory.nosuch.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE IF NOT EXISTS memory.hid.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE TABLE nosuchdb.main.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name nosuchdb does not exist!\n?
+
+statement error con_v
+CREATE TABLE hiddendb.main.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name hiddendb does not exist!\n?

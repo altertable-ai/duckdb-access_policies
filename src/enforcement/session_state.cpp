@@ -65,7 +65,7 @@ void AccessPoliciesState::Latch(ClientContext &context, const Value &value) {
 	auto parsed = AccessPolicies::Parse(context, StringValue::Get(value));
 	if (parsed->visible) {
 		Visibility visibility(context, parsed->visible);
-		VisibilityGuard::CheckSessionPath(context, visibility);
+		VisibilityGuard::CheckSessionPath(visibility);
 	}
 	policies = std::move(parsed);
 }
@@ -91,11 +91,10 @@ RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQL
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
 	auto enforcement = Enforcement(context);
-	if (!enforcement || !enforcement->visibility) {
+	if (!enforcement || !enforcement->visibility.Restricts()) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	auto rewritten =
-	    HiddenNames::Rewrite(context, *enforcement->visibility, statement, enforcement->hidden_names, error);
+	auto rewritten = enforcement->hidden_names.Rewrite(statement, error);
 	if (!rewritten) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}

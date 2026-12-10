@@ -168,6 +168,21 @@ ducklake_settings	catalog argument
 pragma_table_info	name argument
 range	unaffected
 
+# the catalog listings: a new one needs a rule that names its columns
+query I
+SELECT string_agg(function_name, ' ' ORDER BY function_name) FROM access_policies_function_rules()
+WHERE visible_rule = 'listing'
+----
+duckdb_columns duckdb_constraints duckdb_databases duckdb_dependencies duckdb_functions duckdb_indexes duckdb_schemas duckdb_sequences duckdb_tables duckdb_triggers duckdb_types duckdb_views pragma_database_size
+
+# every listing has the columns that its rule filters on in this version of DuckDB (a missing one is refused)
+foreach listing duckdb_columns duckdb_constraints duckdb_databases duckdb_dependencies duckdb_functions duckdb_indexes duckdb_schemas duckdb_sequences duckdb_tables duckdb_triggers duckdb_types duckdb_views pragma_database_size
+
+statement ok con_v
+SELECT * FROM ${listing}()
+
+endloop
+
 # an expression of the query that raises an error never runs on the rows of hidden objects
 query I con_v
 SELECT table_name FROM duckdb_tables() WHERE CASE WHEN table_name = 'secret' THEN error('found it') ELSE true END

@@ -14,7 +14,8 @@ namespace duckdb {
 
 namespace {
 
-//! The oids that have been given, over the rows of one scan
+//! The oids that have been given, over the rows of one scan. One local state sees every row in order: duckdb_types()
+//! has no local state, so DuckDB scans it on one thread (DuckDBTypesFunction, duckdb_types.cpp)
 struct GivenOids : public FunctionLocalState {
 	unordered_set<int64_t> given;
 };

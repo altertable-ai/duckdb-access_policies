@@ -29,6 +29,7 @@ set(EXTENSION_SOURCES
     src/enforcement/policy_guard.cpp
     src/enforcement/policy_resolver.cpp
     src/enforcement/session_state.cpp
+    src/enforcement/hidden_lookups.cpp
     src/enforcement/hidden_names.cpp
     src/enforcement/own_setting.cpp
     src/enforcement/statement_names.cpp

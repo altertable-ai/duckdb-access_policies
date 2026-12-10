@@ -2,9 +2,12 @@
 
 #include "duckdb/common/case_insensitive_map.hpp"
 #include "duckdb/function/table_function.hpp"
+#include "duckdb/planner/operator/logical_get.hpp"
+#include "enforcement_context.hpp"
 #include "path_guard.hpp"
 #include "policy_errors.hpp"
 #include "rules_listing.hpp"
+#include "visibility_rules.hpp"
 
 namespace duckdb {
 
@@ -33,10 +36,6 @@ constexpr const char *VISIBLE_OPTIONS_REASON =
 //===--------------------------------------------------------------------===//
 // How `visible` applies
 //===--------------------------------------------------------------------===//
-VisibleRule Unaffected() {
-	return VisibleRule();
-}
-
 VisibleRule Listing(vector<ListingNames> names, const char *schema_oid = nullptr) {
 	VisibleRule rule;
 	rule.kind = VisibleRuleKind::LISTING;
@@ -65,15 +64,20 @@ VisibleRule NameArgument(idx_t argument) {
 	return rule;
 }
 
-//! With `whole_catalog_reason`, refused unless the whole catalog is visible
-VisibleRule CatalogArgument(UpstreamCompat::CatalogFunctionError missing_catalog,
-                            const char *whole_catalog_reason = nullptr) {
+//! The catalog given as the first argument. With `whole_catalog_reason`, refused unless the whole catalog is visible
+VisibleRule CatalogArgument(VisibleRuleKind kind, const char *whole_catalog_reason) {
 	VisibleRule rule;
-	rule.kind = VisibleRuleKind::CATALOG_ARGUMENT;
-	rule.missing_catalog = missing_catalog;
-	rule.whole_catalog = whole_catalog_reason != nullptr;
+	rule.kind = kind;
 	rule.reason = whole_catalog_reason;
 	return rule;
+}
+
+VisibleRule CatalogArgument(const char *whole_catalog_reason = nullptr) {
+	return CatalogArgument(VisibleRuleKind::CATALOG_ARGUMENT, whole_catalog_reason);
+}
+
+VisibleRule DuckLakeCatalogArgument(const char *whole_catalog_reason = nullptr) {
+	return CatalogArgument(VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT, whole_catalog_reason);
 }
 
 VisibleRule RefusedWhenVisible(const char *reason) {
@@ -83,18 +87,16 @@ VisibleRule RefusedWhenVisible(const char *reason) {
 	return rule;
 }
 
-constexpr auto DUCKLAKE = UpstreamCompat::CatalogFunctionError::DUCKLAKE;
-
 //===--------------------------------------------------------------------===//
 // Function rules
 //===--------------------------------------------------------------------===//
 FunctionRule Refused(const char *reason) {
-	return {FunctionAccess::REFUSED, reason, RefusedWhenVisible(reason)};
+	return {FunctionAccess::REFUSED, reason, VisibleRule()};
 }
-FunctionRule Allowed(VisibleRule visible) {
+FunctionRule Allowed(VisibleRule visible = VisibleRule()) {
 	return {FunctionAccess::ALLOWED, nullptr, std::move(visible)};
 }
-FunctionRule CheckPaths(VisibleRule visible) {
+FunctionRule CheckPaths(VisibleRule visible = VisibleRule()) {
 	return {FunctionAccess::CHECK_PATHS, nullptr, std::move(visible)};
 }
 
@@ -104,6 +106,7 @@ ListingRule TypesListing() {
 	listing.schema_oid = "schema_oid";
 	listing.internal = "internal";
 	listing.type_oid = "type_oid";
+	listing.logical_type = "logical_type";
 	return listing;
 }
 
@@ -159,89 +162,89 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"copy_database", Refused("it copies whole databases, which bypasses the policies")},
 	    {"import_database", Refused("it imports whole databases, which bypasses the policies")},
 	    // files
-	    {"glob", CheckPaths(Unaffected())},
-	    {"read_blob", CheckPaths(Unaffected())},
-	    {"read_text", CheckPaths(Unaffected())},
-	    {"read_csv", CheckPaths(Unaffected())},
-	    {"read_csv_auto", CheckPaths(Unaffected())},
-	    {"read_single_csv_file", CheckPaths(Unaffected())},
-	    {"sniff_csv", CheckPaths(Unaffected())},
-	    {"read_json", CheckPaths(Unaffected())},
-	    {"read_json_auto", CheckPaths(Unaffected())},
-	    {"read_json_objects", CheckPaths(Unaffected())},
-	    {"read_json_objects_auto", CheckPaths(Unaffected())},
-	    {"read_ndjson", CheckPaths(Unaffected())},
-	    {"read_ndjson_auto", CheckPaths(Unaffected())},
-	    {"read_ndjson_objects", CheckPaths(Unaffected())},
-	    {"read_single_json_file", CheckPaths(Unaffected())},
-	    {"read_parquet", CheckPaths(Unaffected())},
-	    {"parquet_scan", CheckPaths(Unaffected())},
-	    {"read_single_parquet_file", CheckPaths(Unaffected())},
-	    {"parquet_bloom_probe", CheckPaths(Unaffected())},
-	    {"parquet_file_metadata", CheckPaths(Unaffected())},
-	    {"parquet_full_metadata", CheckPaths(Unaffected())},
-	    {"parquet_kv_metadata", CheckPaths(Unaffected())},
-	    {"parquet_metadata", CheckPaths(Unaffected())},
-	    {"parquet_page_index", CheckPaths(Unaffected())},
-	    {"parquet_schema", CheckPaths(Unaffected())},
-	    {"read_duckdb", CheckPaths(Unaffected())},
-	    {"which_secret", CheckPaths(Unaffected())},
-	    {"enable_profiling", CheckPaths(Unaffected())},
+	    {"glob", CheckPaths()},
+	    {"read_blob", CheckPaths()},
+	    {"read_text", CheckPaths()},
+	    {"read_csv", CheckPaths()},
+	    {"read_csv_auto", CheckPaths()},
+	    {"read_single_csv_file", CheckPaths()},
+	    {"sniff_csv", CheckPaths()},
+	    {"read_json", CheckPaths()},
+	    {"read_json_auto", CheckPaths()},
+	    {"read_json_objects", CheckPaths()},
+	    {"read_json_objects_auto", CheckPaths()},
+	    {"read_ndjson", CheckPaths()},
+	    {"read_ndjson_auto", CheckPaths()},
+	    {"read_ndjson_objects", CheckPaths()},
+	    {"read_single_json_file", CheckPaths()},
+	    {"read_parquet", CheckPaths()},
+	    {"parquet_scan", CheckPaths()},
+	    {"read_single_parquet_file", CheckPaths()},
+	    {"parquet_bloom_probe", CheckPaths()},
+	    {"parquet_file_metadata", CheckPaths()},
+	    {"parquet_full_metadata", CheckPaths()},
+	    {"parquet_kv_metadata", CheckPaths()},
+	    {"parquet_metadata", CheckPaths()},
+	    {"parquet_page_index", CheckPaths()},
+	    {"parquet_schema", CheckPaths()},
+	    {"read_duckdb", CheckPaths()},
+	    {"which_secret", CheckPaths()},
+	    {"enable_profiling", CheckPaths()},
 	    // DuckLake functions that return neither rows, files nor statistics of tables, and change no data
-	    {"ducklake_snapshots", Allowed(CatalogArgument(DUCKLAKE, VISIBLE_SNAPSHOTS_REASON))},
-	    {"ducklake_current_snapshot", Allowed(CatalogArgument(DUCKLAKE))},
-	    {"ducklake_last_committed_snapshot", Allowed(CatalogArgument(DUCKLAKE))},
-	    {"ducklake_settings", Allowed(CatalogArgument(DUCKLAKE))},
-	    {"ducklake_options", Allowed(CatalogArgument(DUCKLAKE, VISIBLE_OPTIONS_REASON))},
-	    {"ducklake_set_commit_message", Allowed(CatalogArgument(DUCKLAKE))},
+	    {"ducklake_snapshots", Allowed(DuckLakeCatalogArgument(VISIBLE_SNAPSHOTS_REASON))},
+	    {"ducklake_current_snapshot", Allowed(DuckLakeCatalogArgument())},
+	    {"ducklake_last_committed_snapshot", Allowed(DuckLakeCatalogArgument())},
+	    {"ducklake_settings", Allowed(DuckLakeCatalogArgument())},
+	    {"ducklake_options", Allowed(DuckLakeCatalogArgument(VISIBLE_OPTIONS_REASON))},
+	    {"ducklake_set_commit_message", Allowed(DuckLakeCatalogArgument())},
 	    // SQL that runs in the connection, with its policies
-	    {"query", Allowed(Unaffected())},
-	    {"query_table", Allowed(Unaffected())},
-	    {"summary", Allowed(Unaffected())},
+	    {"query", Allowed()},
+	    {"query_table", Allowed()},
+	    {"summary", Allowed()},
 	    // values computed from the arguments
-	    {"range", Allowed(Unaffected())},
-	    {"generate_series", Allowed(Unaffected())},
-	    {"unnest", Allowed(Unaffected())},
-	    {"repeat", Allowed(Unaffected())},
-	    {"repeat_row", Allowed(Unaffected())},
-	    {"json_each", Allowed(Unaffected())},
-	    {"json_tree", Allowed(Unaffected())},
-	    {"test_all_types", Allowed(Unaffected())},
-	    {"test_vector_types", Allowed(Unaffected())},
-	    {"icu_calendar_names", Allowed(Unaffected())},
-	    {"pg_timezone_names", Allowed(Unaffected())},
-	    {"access_policies_function_rules", Allowed(Unaffected())},
-	    {"access_policies_setting_rules", Allowed(Unaffected())},
+	    {"range", Allowed()},
+	    {"generate_series", Allowed()},
+	    {"unnest", Allowed()},
+	    {"repeat", Allowed()},
+	    {"repeat_row", Allowed()},
+	    {"json_each", Allowed()},
+	    {"json_tree", Allowed()},
+	    {"test_all_types", Allowed()},
+	    {"test_vector_types", Allowed()},
+	    {"icu_calendar_names", Allowed()},
+	    {"pg_timezone_names", Allowed()},
+	    {"access_policies_function_rules", Allowed()},
+	    {"access_policies_setting_rules", Allowed()},
 	    // the catalog, the settings and the state of the connection
 	    {"duckdb_approx_database_count", Allowed(RefusedWhenVisible(VISIBLE_CATALOGS_REASON))},
-	    {"duckdb_available_metrics", Allowed(Unaffected())},
+	    {"duckdb_available_metrics", Allowed()},
 	    {"duckdb_columns", Allowed(Listing({{"database_name", "schema_name", "table_name"}}, "schema_oid"))},
-	    {"duckdb_connection_count", Allowed(Unaffected())},
+	    {"duckdb_connection_count", Allowed()},
 	    // a foreign key names the table it references, in the same schema
 	    {"duckdb_constraints", Allowed(Listing({{"database_name", "schema_name", "table_name"},
 	                                            {"database_name", "schema_name", "referenced_table"}},
 	                                           "schema_oid"))},
-	    {"duckdb_coordinate_systems", Allowed(Unaffected())},
+	    {"duckdb_coordinate_systems", Allowed()},
 	    {"duckdb_databases", Allowed(Listing({{"database_name", nullptr, nullptr}}))},
 	    {"duckdb_dependencies", Allowed(Listing(DependenciesListing()))},
-	    {"duckdb_dialects", Allowed(Unaffected())},
-	    {"duckdb_eviction_queues", Allowed(Unaffected())},
-	    {"duckdb_extension_repositories", Allowed(Unaffected())},
-	    {"duckdb_extensions", Allowed(Unaffected())},
+	    {"duckdb_dialects", Allowed()},
+	    {"duckdb_eviction_queues", Allowed()},
+	    {"duckdb_extension_repositories", Allowed()},
+	    {"duckdb_extensions", Allowed()},
 	    {"duckdb_external_file_cache", Allowed(RefusedWhenVisible(VISIBLE_FILES_REASON))},
-	    {"duckdb_external_resource_types", Allowed(Unaffected())},
-	    {"duckdb_external_resources", Allowed(Unaffected())},
+	    {"duckdb_external_resource_types", Allowed()},
+	    {"duckdb_external_resources", Allowed()},
 	    // it has no schema oid
 	    {"duckdb_functions", Allowed(Listing({{"database_name", "schema_name", "function_name"}}))},
-	    {"duckdb_grammar_extensions", Allowed(Unaffected())},
+	    {"duckdb_grammar_extensions", Allowed()},
 	    {"duckdb_indexes", Allowed(Listing({{"database_name", "schema_name", "table_name"}}, "schema_oid"))},
-	    {"duckdb_keywords", Allowed(Unaffected())},
-	    {"duckdb_memory", Allowed(Unaffected())},
-	    {"duckdb_optimizers", Allowed(Unaffected())},
-	    {"duckdb_prepared_statements", Allowed(Unaffected())},
+	    {"duckdb_keywords", Allowed()},
+	    {"duckdb_memory", Allowed()},
+	    {"duckdb_optimizers", Allowed()},
+	    {"duckdb_prepared_statements", Allowed()},
 	    {"duckdb_schemas", Allowed(Listing({{"database_name", "schema_name", nullptr}}, "oid"))},
-	    {"duckdb_secret_type_parameters", Allowed(Unaffected())},
-	    {"duckdb_secret_types", Allowed(Unaffected())},
+	    {"duckdb_secret_type_parameters", Allowed()},
+	    {"duckdb_secret_types", Allowed()},
 	    {"duckdb_secrets", Allowed(RefusedWhenVisible(VISIBLE_SECRETS_REASON))},
 	    {"duckdb_sequences", Allowed(Listing({{"database_name", "schema_name", "sequence_name"}}, "schema_oid"))},
 	    {"duckdb_settings", Allowed(OwnSetting())},
@@ -249,50 +252,50 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"duckdb_temporary_files", Allowed(RefusedWhenVisible(VISIBLE_FILES_REASON))},
 	    {"duckdb_triggers", Allowed(Listing({{"database_name", "schema_name", "table_name"}}, "schema_oid"))},
 	    {"duckdb_types", Allowed(Listing(TypesListing()))},
-	    {"duckdb_variables", Allowed(Unaffected())},
+	    {"duckdb_variables", Allowed()},
 	    {"duckdb_views", Allowed(Listing({{"database_name", "schema_name", "view_name"}}, "schema_oid"))},
-	    {"pragma_collations", Allowed(Unaffected())},
+	    {"pragma_collations", Allowed()},
 	    {"pragma_database_size", Allowed(Listing({{"database_name", nullptr, nullptr}}))},
-	    {"pragma_metadata_info", Allowed(CatalogArgument(UpstreamCompat::CatalogFunctionError::CATALOG))},
-	    {"pragma_platform", Allowed(Unaffected())},
+	    {"pragma_metadata_info", Allowed(CatalogArgument())},
+	    {"pragma_platform", Allowed()},
 	    {"pragma_show", Allowed(NameArgument(0))},
 	    {"pragma_table_info", Allowed(NameArgument(0))},
-	    {"pragma_user_agent", Allowed(Unaffected())},
-	    {"pragma_version", Allowed(Unaffected())},
+	    {"pragma_user_agent", Allowed()},
+	    {"pragma_version", Allowed()},
 	    // pragmas
 	    {"add_parquet_key", Refused(SHARED_STATE_REASON)},
-	    {"collations", Allowed(Unaffected())},
-	    {"database_list", Allowed(Unaffected())},
-	    {"database_size", Allowed(Unaffected())},
+	    {"collations", Allowed()},
+	    {"database_list", Allowed()},
+	    {"database_size", Allowed()},
 	    {"disable_checkpoint_on_shutdown",
 	     Refused("it changes the configuration of the database for every connection")},
 	    {"enable_checkpoint_on_shutdown", Refused("it changes the configuration of the database for every connection")},
-	    {"disable_object_cache", Allowed(Unaffected())},
-	    {"enable_object_cache", Allowed(Unaffected())},
-	    {"disable_optimizer", Allowed(Unaffected())},
-	    {"enable_optimizer", Allowed(Unaffected())},
-	    {"disable_print_progress_bar", Allowed(Unaffected())},
-	    {"enable_print_progress_bar", Allowed(Unaffected())},
-	    {"disable_profile", Allowed(Unaffected())},
-	    {"enable_profile", Allowed(Unaffected())},
-	    {"disable_profiling", Allowed(Unaffected())},
-	    {"disable_progress_bar", Allowed(Unaffected())},
-	    {"enable_progress_bar", Allowed(Unaffected())},
-	    {"disable_verification", Allowed(Unaffected())},
-	    {"enable_verification", Allowed(Unaffected())},
-	    {"disable_verify_parallelism", Allowed(Unaffected())},
-	    {"verify_parallelism", Allowed(Unaffected())},
-	    {"extension_versions", Allowed(Unaffected())},
-	    {"functions", Allowed(Unaffected())},
-	    {"metadata_info", Allowed(Unaffected())},
-	    {"platform", Allowed(Unaffected())},
-	    {"show", Allowed(Unaffected())},
-	    {"show_databases", Allowed(Unaffected())},
-	    {"show_tables", Allowed(Unaffected())},
-	    {"show_tables_expanded", Allowed(Unaffected())},
-	    {"table_info", Allowed(Unaffected())},
-	    {"user_agent", Allowed(Unaffected())},
-	    {"version", Allowed(Unaffected())},
+	    {"disable_object_cache", Allowed()},
+	    {"enable_object_cache", Allowed()},
+	    {"disable_optimizer", Allowed()},
+	    {"enable_optimizer", Allowed()},
+	    {"disable_print_progress_bar", Allowed()},
+	    {"enable_print_progress_bar", Allowed()},
+	    {"disable_profile", Allowed()},
+	    {"enable_profile", Allowed()},
+	    {"disable_profiling", Allowed()},
+	    {"disable_progress_bar", Allowed()},
+	    {"enable_progress_bar", Allowed()},
+	    {"disable_verification", Allowed()},
+	    {"enable_verification", Allowed()},
+	    {"disable_verify_parallelism", Allowed()},
+	    {"verify_parallelism", Allowed()},
+	    {"extension_versions", Allowed()},
+	    {"functions", Allowed()},
+	    {"metadata_info", Allowed()},
+	    {"platform", Allowed()},
+	    {"show", Allowed()},
+	    {"show_databases", Allowed()},
+	    {"show_tables", Allowed()},
+	    {"show_tables_expanded", Allowed()},
+	    {"table_info", Allowed()},
+	    {"user_agent", Allowed()},
+	    {"version", Allowed()},
 	};
 	return rules;
 }
@@ -332,6 +335,7 @@ const char *VisibleKindName(VisibleRuleKind kind) {
 	case VisibleRuleKind::NAME_ARGUMENT:
 		return "name argument";
 	case VisibleRuleKind::CATALOG_ARGUMENT:
+	case VisibleRuleKind::DUCKLAKE_CATALOG_ARGUMENT:
 		return "catalog argument";
 	case VisibleRuleKind::REFUSED:
 		return "refused";
@@ -343,7 +347,7 @@ const char *VisibleKindName(VisibleRuleKind kind) {
 
 const FunctionRule &FunctionRules::RuleFor(FunctionKind kind, const string &name) {
 	static const FunctionRule UNKNOWN_TABLE_FUNCTION = Refused(UNKNOWN_REASON);
-	static const FunctionRule SCALAR_FUNCTION = Allowed(Unaffected());
+	static const FunctionRule SCALAR_FUNCTION = Allowed();
 	bool scalar = kind == FunctionKind::SCALAR;
 	auto &rules = scalar ? ScalarRules() : TableRules();
 	auto entry = rules.find(name);
@@ -353,23 +357,44 @@ const FunctionRule &FunctionRules::RuleFor(FunctionKind kind, const string &name
 	return scalar ? SCALAR_FUNCTION : UNKNOWN_TABLE_FUNCTION;
 }
 
-void FunctionRules::Check(FunctionKind kind, PathGuard &paths, const string &name, const vector<Value> &inputs,
-                          const named_argument_map_t &named_parameters) {
+void FunctionRules::Check(EnforcementContext &enforcement, FunctionKind kind, const string &name,
+                          const vector<Value> &inputs, const named_argument_map_t &named_parameters) {
 	auto &rule = RuleFor(kind, name);
 	auto what = StringUtil::Format("%s function %s", KindName(kind), name);
 	switch (rule.access) {
 	case FunctionAccess::REFUSED:
 		PolicyError::Refuse(what, rule.reason);
 	case FunctionAccess::ALLOWED:
-		return;
+		break;
 	case FunctionAccess::CHECK_PATHS:
 		for (auto &input : inputs) {
-			paths.CheckValue(input, what);
+			enforcement.paths.CheckValue(input, what);
 		}
 		for (auto &entry : named_parameters) {
-			paths.CheckValue(entry.second, what);
+			enforcement.paths.CheckValue(entry.second, what);
 		}
-		return;
+		break;
+	}
+	if (kind == FunctionKind::TABLE && enforcement.visibility.Restricts()) {
+		VisibilityRules::CheckArguments(enforcement.visibility, rule.visible, what, inputs);
+	}
+}
+
+void FunctionRules::CheckScalar(EnforcementContext &enforcement, BindScalarFunctionInput &input) {
+	auto name = input.GetBoundFunction().GetName().GetIdentifierName();
+	Check(enforcement, FunctionKind::SCALAR, name, {}, {});
+	if (enforcement.visibility.Restricts()) {
+		VisibilityRules::CheckScalar(RuleFor(FunctionKind::SCALAR, name).visible, input);
+	}
+}
+
+void FunctionRules::CheckScan(EnforcementContext &enforcement, Binder &binder, unique_ptr<LogicalOperator> &slot) {
+	auto &get = slot->Cast<LogicalGet>();
+	auto name = get.function.GetName().GetIdentifierName();
+	Check(enforcement, FunctionKind::TABLE, name, get.parameters, get.named_parameters);
+	if (enforcement.visibility.Restricts()) {
+		VisibilityRules::ProtectListing(binder, enforcement.visibility, RuleFor(FunctionKind::TABLE, name).visible,
+		                                slot);
 	}
 }
 

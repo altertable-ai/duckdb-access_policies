@@ -197,7 +197,7 @@ private:
 //===--------------------------------------------------------------------===//
 // Closed paths
 //===--------------------------------------------------------------------===//
-static vector<ClosedPath> GetClosedPaths(ClientContext &context, optional_ptr<Visibility> visibility) {
+static vector<ClosedPath> GetClosedPaths(ClientContext &context, Visibility &visibility) {
 	vector<ClosedPath> result;
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto &db_manager = DatabaseManager::Get(context);
@@ -217,7 +217,7 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context, optional_ptr<Vi
 		}
 		auto name = database->GetName().GetIdentifierName();
 		// a catalog that is not visible is not named
-		auto description = !visibility || visibility->CatalogVisible(name)
+		auto description = visibility.CatalogVisible(name)
 		                       ? StringUtil::Format("the data of DuckLake catalog \"%s\"", name)
 		                       : string("the data of an attached DuckLake catalog");
 		for (auto &data_path : DuckLakeMetadata::GetDataPaths(context, *database)) {
@@ -236,7 +236,7 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context, optional_ptr<Vi
 	return result;
 }
 
-PathGuard::PathGuard(ClientContext &context_p, optional_ptr<Visibility> visibility_p)
+PathGuard::PathGuard(ClientContext &context_p, Visibility &visibility_p)
     : context(context_p), visibility(visibility_p) {
 }
 

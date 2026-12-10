@@ -14,15 +14,16 @@
 
 namespace duckdb {
 
-class SQLStatement;
+class ShowRef;
 
 namespace OwnSetting {
 
 //! Whether a setting name is the policies' own
 bool IsOwnSetting(const string &name);
-//! SHOW of the setting shows what SHOW of an unknown setting does: DuckDB then describes a table of that name, or (with
-//! show_behavior = 'setting') raises its error
-void HideInShow(ClientContext &context, SQLStatement &statement);
+//! SHOW of the setting, among the SHOW references of a statement, shows what SHOW of an unknown setting does. Mirrors
+//! DuckDB (Binder::Bind(ShowRef), bind_showref.cpp): it then describes a table of that name, or (with show_behavior =
+//! 'setting') raises its error
+void HideInShow(ClientContext &context, const vector<reference<ShowRef>> &shows);
 //! current_setting() of the setting fails as for an unknown setting
 void CheckCurrentSetting(BindScalarFunctionInput &input);
 

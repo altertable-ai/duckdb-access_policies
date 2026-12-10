@@ -110,7 +110,7 @@ static const char *RefusalReason(StatementType type) {
 // Helpers
 //===--------------------------------------------------------------------===//
 static void CheckNotMetadataCatalog(EnforcementContext &enforcement, const string &catalog, const string &what) {
-	if (enforcement.visibility && !enforcement.visibility->CatalogVisible(catalog)) {
+	if (!enforcement.visibility.CatalogVisible(catalog)) {
 		// a hidden catalog fails as a missing one when it is looked up
 		return;
 	}
@@ -234,7 +234,7 @@ static void AddDataWrite(EnforcementContext &enforcement, TableCatalogEntry &tab
 		}
 		auto linked = LookupTable(enforcement.context,
 		                          ForeignKeyTarget(table.ParentCatalog().GetName(), table.ParentSchema().name, info));
-		if (linked && enforcement.visibility && !enforcement.visibility->IsVisible(*linked)) {
+		if (linked && !enforcement.visibility.IsVisible(*linked)) {
 			// a row inserted into the referenced table can't break the foreign key, and tells nothing
 			if (row_write == RowWrite::INSERT && info.type == ForeignKeyType::FK_TYPE_PRIMARY_KEY_TABLE) {
 				continue;
@@ -470,7 +470,7 @@ void StatementGuard::CheckOperator(EnforcementContext &enforcement, LogicalOpera
 	}
 	case LogicalOperatorType::LOGICAL_PRAGMA: {
 		auto &info = *op.Cast<LogicalPragma>().info;
-		FunctionRules::Check(FunctionKind::PRAGMA, enforcement.paths, info.function.GetName().GetIdentifierName(),
+		FunctionRules::Check(enforcement, FunctionKind::PRAGMA, info.function.GetName().GetIdentifierName(),
 		                     info.parameters, info.named_parameters);
 		break;
 	}

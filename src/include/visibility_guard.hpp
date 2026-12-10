@@ -13,6 +13,8 @@
 
 #include "duckdb.hpp"
 #include "duckdb/common/enums/set_scope.hpp"
+#include "hidden_lookups.hpp"
+#include "hidden_names.hpp"
 
 namespace duckdb {
 
@@ -22,23 +24,42 @@ class CatalogEntry;
 struct CreateInfo;
 struct DropInfo;
 struct EnforcementContext;
+class LogicalOperator;
 class SchemaCatalogEntry;
 class SQLStatement;
 class Visibility;
 
 namespace VisibilityGuard {
 
-//! Before the statement binds: installs the lookups that hide entries, hides the policies' own setting from SHOW, and
-//! replaces the hidden names that resolve as the session resolves them by missing ones (HiddenNames::Rename)
+//! What the checks keep about the statement being bound, from PreBind to PostBind
+struct BindState {
+	BindState();
+	~BindState();
+	BindState(BindState &&) noexcept;
+	BindState &operator=(BindState &&) noexcept;
+
+	//! What PreBind replaced in the statement
+	RenamedStatement renamed;
+	//! The error that DuckDB raises only when it runs the statement (DROP SCHEMA of a missing schema): raised once the
+	//! statement is bound and checked, before it runs
+	unique_ptr<ErrorData> deferred_error;
+	//! The view or table that the statement creates, after its hidden names were replaced: DuckDB binds its definition
+	//! with lookups of its own, so it is bound again once the statement is bound
+	unique_ptr<CreateInfo> definition;
+	//! The lookups installed on the binder of the statement
+	HidingLookupToken lookups;
+};
+
+//! Before the statement binds: installs the lookups that hide entries, replaces the hidden names that resolve as the
+//! session resolves them by missing ones (HiddenNames::Rename), and hides the policies' own setting from SHOW
 void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &statement);
 //! Once the statement is bound and its plan checked: raises the error that DuckDB raises only when it runs the
 //! statement (unless it is only explained), and refuses a statement that bound although a hidden name in it was
-//! replaced by a missing one: the name of a missing object never reaches execution
-void PostBind(EnforcementContext &enforcement, bool explained);
+//! replaced by a missing one, or that DuckDB bound with lookups of its own where nothing checks it again
+void PostBind(EnforcementContext &enforcement, Binder &binder, LogicalOperator &root);
 
 //! An entry is created in `schema` only when the schema is fully visible, where the new entry is visible to its
-//! creator; in a hidden schema, it fails as in a missing one. The definition of a view or table is bound again with
-//! the lookups that hide entries
+//! creator. The definition of a view or table is bound again with the lookups that hide entries
 void CheckCreate(EnforcementContext &enforcement, SchemaCatalogEntry &schema, CatalogType type);
 //! A schema is created only in a fully visible catalog. A nested schema in a hidden schema fails as in a missing one,
 //! and so does a schema in a hidden catalog: DuckDB then reads the catalog's name as the name of a schema
@@ -54,7 +75,7 @@ void CheckDrop(EnforcementContext &enforcement, DropInfo &info, const string &ca
 void CheckSetting(EnforcementContext &enforcement, const string &name, SetScope scope, optional_ptr<const Value> value);
 //! `visible` is set only where the connection's current schema and search path are visible: the session would
 //! otherwise resolve names in a schema it can't see
-void CheckSessionPath(ClientContext &context, Visibility &visibility);
+void CheckSessionPath(Visibility &visibility);
 
 } // namespace VisibilityGuard
 

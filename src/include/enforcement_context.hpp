@@ -16,22 +16,24 @@
 #include "policy_config.hpp"
 #include "policy_resolver.hpp"
 #include "visibility.hpp"
+#include "visibility_guard.hpp"
 
 namespace duckdb {
 
 struct EnforcementContext {
 	EnforcementContext(ClientContext &context_p, shared_ptr<const AccessPolicies> policies_p)
-	    : context(context_p), policies(std::move(policies_p)),
-	      visibility(policies->visible ? make_uniq<Visibility>(context, policies->visible) : nullptr),
-	      paths(context, visibility.get()), resolver(context, *policies) {
+	    : context(context_p), policies(std::move(policies_p)), visibility(context, policies->visible),
+	      hidden_names(visibility), paths(context, visibility), resolver(context, *policies) {
 	}
 
 	ClientContext &context;
 	shared_ptr<const AccessPolicies> policies;
-	//! What the statement may see, or nullptr without `visible`
-	unique_ptr<Visibility> visibility;
+	//! What the statement may see: everything without `visible`
+	Visibility visibility;
 	//! With `visible`: the hidden names of the statement, from its bind to its errors
-	HiddenNamesState hidden_names;
+	HiddenNames hidden_names;
+	//! With `visible`: what the checks keep about the statement being bound
+	VisibilityGuard::BindState bind_state;
 	PathGuard paths;
 	PolicyResolver resolver;
 };
