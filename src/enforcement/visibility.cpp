@@ -5,7 +5,6 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
-#include "duckdb/function/scalar_function.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_data.hpp"
 #include "duckdb/main/database_manager.hpp"
@@ -14,11 +13,6 @@
 #include "duckdb/parser/statement/drop_statement.hpp"
 #include "duckdb/parser/tableref.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "duckdb/planner/operator/logical_filter.hpp"
-#include "duckdb/planner/operator/logical_get.hpp"
-#include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "ducklake_metadata.hpp"
 #include "enforcement_context.hpp"
 #include "session_state.hpp"
@@ -266,17 +260,14 @@ void Install(Binder &binder, ClientContext &context) {
 	});
 }
 
-void CheckNameArgument(ClientContext &context, Visibility &visibility, const string &function,
-                       const vector<Value> &inputs) {
-	if (function != "pragma_table_info" && function != "pragma_show") {
-		return;
-	}
-	if (inputs.empty() || inputs[0].IsNull()) {
+void CheckNameArgument(ClientContext &context, Visibility &visibility, const Value &argument) {
+	if (argument.IsNull()) {
 		return;
 	}
 	QualifiedName name;
 	string error;
-	if (!QualifiedName::TryParse(inputs[0].ToString(), name, error)) {
+	if (!QualifiedName::TryParse(argument.ToString(), name, error)) {
+		// the function raises its own error
 		return;
 	}
 	auto part = FindHidden(context, visibility, name, CatalogType::TABLE_ENTRY);
@@ -326,128 +317,5 @@ void CheckDrop(ClientContext &context, Visibility &visibility, DropStatement &st
 }
 
 } // namespace VisibilityLookups
-
-//===--------------------------------------------------------------------===//
-// Listings
-//===--------------------------------------------------------------------===//
-namespace {
-
-struct ListingColumns {
-	const char *catalog;
-	const char *schema;
-	const char *name;
-};
-
-const unordered_map<string, ListingColumns> &Listings() {
-	static const unordered_map<string, ListingColumns> listings = {
-	    {"duckdb_databases", {"database_name", nullptr, nullptr}},
-	    {"duckdb_schemas", {"database_name", "schema_name", nullptr}},
-	    {"duckdb_tables", {"database_name", "schema_name", "table_name"}},
-	    {"duckdb_views", {"database_name", "schema_name", "view_name"}},
-	    {"duckdb_columns", {"database_name", "schema_name", "table_name"}},
-	    {"duckdb_indexes", {"database_name", "schema_name", "table_name"}},
-	    {"duckdb_constraints", {"database_name", "schema_name", "table_name"}},
-	    {"duckdb_sequences", {"database_name", "schema_name", "sequence_name"}},
-	    {"duckdb_types", {"database_name", "schema_name", "type_name"}},
-	    {"duckdb_functions", {"database_name", "schema_name", "function_name"}},
-	};
-	return listings;
-}
-
-struct VisibleData : public FunctionData {
-	explicit VisibleData(shared_ptr<const VisibleSet> visible_p) : visible(std::move(visible_p)) {
-	}
-	shared_ptr<const VisibleSet> visible;
-
-	unique_ptr<FunctionData> Copy() const override {
-		return make_uniq<VisibleData>(visible);
-	}
-	bool Equals(const FunctionData &other) const override {
-		return visible == other.Cast<VisibleData>().visible;
-	}
-};
-
-void VisibleFunction(DataChunk &args, ExpressionState &state, Vector &result) {
-	auto &data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<VisibleData>();
-	for (idx_t row = 0; row < args.size(); row++) {
-		vector<string> parts;
-		bool has_null = false;
-		for (idx_t column = 0; column < args.ColumnCount(); column++) {
-			auto value = args.GetValue(column, row);
-			has_null = has_null || value.IsNull();
-			parts.push_back(value.IsNull() ? string() : value.ToString());
-		}
-		bool visible;
-		if (has_null) {
-			visible = false;
-		} else if (parts.size() == 1) {
-			visible = data.visible->CatalogVisible(parts[0]);
-		} else if (parts.size() == 2) {
-			visible = data.visible->SchemaVisible(parts[0], parts[1]);
-		} else {
-			visible = data.visible->EntryVisible(parts[0], parts[1], parts[2]);
-		}
-		result.SetValue(row, Value::BOOLEAN(visible));
-	}
-}
-
-} // namespace
-
-namespace VisibilityListings {
-
-bool ProtectListing(Binder &binder, Visibility &visibility, unique_ptr<LogicalOperator> &slot) {
-	auto &get = slot->Cast<LogicalGet>();
-	auto function_name = get.function.GetName().GetIdentifierName();
-	auto entry = Listings().find(function_name);
-	if (entry == Listings().end()) {
-		return false;
-	}
-	vector<idx_t> positions;
-	for (auto column_name : {entry->second.catalog, entry->second.schema, entry->second.name}) {
-		if (!column_name) {
-			continue;
-		}
-		optional_idx index;
-		for (idx_t i = 0; i < get.names.size(); i++) {
-			if (get.names[i].GetIdentifierName() == column_name) {
-				index = i;
-			}
-		}
-		if (!index.IsValid()) {
-			throw InternalException("access_policies: %s has no column %s", function_name, column_name);
-		}
-		auto &column_ids = get.GetColumnIds();
-		optional_idx position;
-		for (idx_t i = 0; i < column_ids.size(); i++) {
-			if (!column_ids[i].IsVirtualColumn() && column_ids[i].GetPrimaryIndex() == index.GetIndex()) {
-				position = i;
-			}
-		}
-		if (!position.IsValid()) {
-			get.AddColumnId(index.GetIndex());
-			position = get.GetColumnIds().size() - 1;
-		}
-		positions.push_back(position.GetIndex());
-	}
-	get.ResolveOperatorTypes();
-	auto bindings = get.GetColumnBindings();
-	vector<unique_ptr<Expression>> arguments;
-	vector<LogicalType> argument_types;
-	for (auto position : positions) {
-		arguments.push_back(make_uniq<BoundColumnRefExpression>(get.types[position], bindings[position]));
-		argument_types.push_back(get.types[position]);
-	}
-	ScalarFunction function("access_policies_visible", argument_types, LogicalType::BOOLEAN, VisibleFunction);
-	function.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
-	auto condition = make_uniq<BoundFunctionExpression>(BoundScalarFunction(function), std::move(arguments),
-	                                                    make_uniq<VisibleData>(visibility.Freeze()));
-	auto filter = make_uniq<LogicalFilter>(std::move(condition));
-	filter->children.push_back(std::move(slot));
-	filter->ResolveOperatorTypes();
-	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + function_name, std::move(filter));
-	return true;
-}
-
-} // namespace VisibilityListings
 
 } // namespace duckdb

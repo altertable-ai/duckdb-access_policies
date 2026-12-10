@@ -93,21 +93,13 @@ static constexpr const char *HIDDEN_ENTRY_SUBTYPE = "ACCESS_POLICIES_HIDDEN";
 HiddenPart FindHidden(ClientContext &context, Visibility &visibility, const QualifiedName &written, CatalogType type);
 //! Makes the binder, and the binders it creates, treat the entries that are not visible as missing
 void Install(Binder &binder, ClientContext &context);
-//! Table functions that take a table name and look it up outside the binder (pragma_table_info, pragma_show)
-void CheckNameArgument(ClientContext &context, Visibility &visibility, const string &function,
-                       const vector<Value> &inputs);
+//! The table name that a table function looks up outside the binder (pragma_table_info, pragma_show): a hidden table
+//! fails as a missing one
+void CheckNameArgument(ClientContext &context, Visibility &visibility, const Value &name);
 //! DROP looks its entry up outside the binder, so it is checked before binding. A DROP of an entry that is not
 //! visible, or in a schema or catalog that is not, fails as if the entry were missing, and with IF EXISTS does nothing
 void CheckDrop(ClientContext &context, Visibility &visibility, DropStatement &statement);
 
 } // namespace VisibilityLookups
-
-namespace VisibilityListings {
-
-//! Puts the scan of a catalog listing (duckdb_tables, ...) in a secure view that keeps the visible rows. Returns
-//! false when the scan is not a catalog listing
-bool ProtectListing(Binder &binder, Visibility &visibility, unique_ptr<LogicalOperator> &slot);
-
-} // namespace VisibilityListings
 
 } // namespace duckdb

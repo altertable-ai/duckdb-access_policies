@@ -11,7 +11,7 @@
 #include "enforcement_context.hpp"
 #include "function_rules.hpp"
 #include "session_state.hpp"
-#include "visibility.hpp"
+#include "visibility_rules.hpp"
 
 #include <array>
 #include <utility>
@@ -78,8 +78,8 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 		FunctionRules::Check(FunctionKind::TABLE, enforcement->paths,
 		                     input.table_function.GetName().GetIdentifierName(), input.inputs, input.named_parameters);
 		if (enforcement->visibility) {
-			VisibilityLookups::CheckNameArgument(context, *enforcement->visibility,
-			                                     input.table_function.GetName().GetIdentifierName(), input.inputs);
+			VisibilityRules::Check(context, *enforcement->visibility,
+			                       input.table_function.GetName().GetIdentifierName(), input.inputs);
 		}
 	}
 }

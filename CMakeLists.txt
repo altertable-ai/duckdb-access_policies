@@ -36,7 +36,8 @@ set(EXTENSION_SOURCES
     src/guards/function_rules.cpp
     src/guards/setting_rules.cpp
     src/guards/path_guard.cpp
-    src/guards/statement_guard.cpp)
+    src/guards/statement_guard.cpp
+    src/guards/visibility_rules.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

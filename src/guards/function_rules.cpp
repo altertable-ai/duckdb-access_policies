@@ -5,6 +5,7 @@
 #include "path_guard.hpp"
 #include "policy_errors.hpp"
 #include "rules_listing.hpp"
+#include "visibility_rules.hpp"
 
 namespace duckdb {
 
@@ -291,23 +292,24 @@ vector<string> FunctionRules::RefusedScalarFunctions() {
 void FunctionRules::Register(ExtensionLoader &loader) {
 	RulesListing listing;
 	listing.function_name = "access_policies_function_rules";
-	listing.columns = {{"function_name", LogicalType::VARCHAR},
-	                   {"function_kind", LogicalType::VARCHAR},
-	                   {"allowed", LogicalType::BOOLEAN},
-	                   {"checks_paths", LogicalType::BOOLEAN},
-	                   {"reason", LogicalType::VARCHAR}};
+	listing.columns = {{"function_name", LogicalType::VARCHAR}, {"function_kind", LogicalType::VARCHAR},
+	                   {"allowed", LogicalType::BOOLEAN},       {"checks_paths", LogicalType::BOOLEAN},
+	                   {"reason", LogicalType::VARCHAR},        {"visible_rule", LogicalType::VARCHAR}};
 	listing.rows = [] {
 		vector<vector<Value>> rows;
-		auto add = [&](const case_insensitive_map_t<FunctionRule> &rules, const char *kind) {
+		auto add = [&](const case_insensitive_map_t<FunctionRule> &rules, const char *kind, bool scalar) {
 			for (auto &entry : rules) {
 				auto &rule = entry.second;
+				auto visible_rule = scalar ? nullptr : VisibilityRules::RuleFor(entry.first);
 				rows.push_back({Value(entry.first), Value(kind), Value::BOOLEAN(rule.access != FunctionAccess::REFUSED),
 				                Value::BOOLEAN(rule.access == FunctionAccess::CHECK_PATHS),
-				                rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR)});
+				                rule.reason ? Value(rule.reason) : Value(LogicalType::VARCHAR),
+				                visible_rule ? Value(VisibilityRules::KindName(visible_rule->kind))
+				                             : Value(LogicalType::VARCHAR)});
 			}
 		};
-		add(TableRules(), "table or pragma");
-		add(ScalarRules(), "scalar");
+		add(TableRules(), "table or pragma", false);
+		add(ScalarRules(), "scalar", true);
 		return rows;
 	};
 	listing.Register(loader);

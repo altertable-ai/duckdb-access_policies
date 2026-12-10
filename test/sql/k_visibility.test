@@ -63,6 +63,34 @@ CREATE MACRO memory.main.secret_table() AS TABLE SELECT 1
 statement ok
 CREATE TYPE memory.main.secret_type AS ENUM ('a')
 
+statement ok
+CREATE INDEX ok_a ON memory.vis.ok(a)
+
+statement ok
+CREATE INDEX secret_salary ON memory.main.secret(salary)
+
+statement ok
+CREATE SEQUENCE memory.vis.ok_seq
+
+statement ok
+CREATE TYPE memory.vis.color AS ENUM ('red')
+
+statement ok
+CREATE TYPE memory.hid.mood AS ENUM ('ok')
+
+# a schema nested in a hidden one, with the name of a visible one
+statement ok
+CREATE SCHEMA memory.hid.vis
+
+statement ok
+CREATE TABLE memory.hid.vis.nested(x INTEGER)
+
+statement ok
+CREATE TABLE memory.main.fk_parent(id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE memory.main.fk_child(pid INTEGER REFERENCES memory.main.fk_parent(id), n INTEGER CHECK (n > 0))
+
 # K0: `visible` is validated when it is set
 statement error con_k0_empty
 SET access_policies = '{"visible": []}'
@@ -744,6 +772,113 @@ query I con_v
 SELECT count(*) FROM duckdb_functions() WHERE function_name = 'm'
 ----
 0
+
+# the expected rows are those of stock DuckDB where the hidden objects were never created
+query IIII con_v
+SELECT database_name, schema_name, index_name, table_name FROM duckdb_indexes() ORDER BY ALL
+----
+memory	vis	ok_a	ok
+
+query III con_v
+SELECT database_name, schema_name, sequence_name FROM duckdb_sequences() ORDER BY ALL
+----
+memory	vis	ok_seq
+
+query III con_v
+SELECT database_name, schema_name, type_name FROM duckdb_types() WHERE NOT internal ORDER BY ALL
+----
+memory	vis	color
+
+# built-in types are listed in each catalog, and only in visible ones
+query I con_v
+SELECT DISTINCT database_name FROM duckdb_types() WHERE internal ORDER BY ALL
+----
+memory
+system
+temp
+
+query I con_v
+SELECT count(*) FROM duckdb_types() WHERE type_name = 'integer' AND database_name = 'memory'
+----
+1
+
+# the dependency of the index of memory.vis.ok, not those of memory.main.secret and memory.hid.vis
+query I con_v
+SELECT count(*) FROM duckdb_dependencies()
+----
+1
+
+query I con_v
+SELECT name FROM (SHOW TABLES) ORDER BY ALL
+----
+customers
+v_secret
+
+query I con_v
+SELECT database_name FROM (SHOW DATABASES) ORDER BY ALL
+----
+memory
+
+query I con_v
+SELECT database_name FROM pragma_database_size() ORDER BY ALL
+----
+memory
+
+# a schema nested in a hidden schema, and its tables, are hidden, though a visible schema has its name
+query II con_v
+SELECT schema_name, table_name FROM duckdb_tables() WHERE schema_name = 'vis' ORDER BY ALL
+----
+vis	ok
+
+query II con_v
+SELECT schema_name, parent_schema FROM duckdb_schemas() WHERE schema_name = 'vis' ORDER BY ALL
+----
+vis	NULL
+
+# a constraint that names a hidden table is hidden: here, the foreign key of a visible table
+statement ok con_fk
+SET access_policies = '{"visible": [{"tables": ["memory.main.fk_child"]}]}'
+
+query II con_fk
+SELECT table_name, constraint_type FROM duckdb_constraints() ORDER BY ALL
+----
+fk_child	CHECK
+
+query II
+SELECT table_name, constraint_type FROM duckdb_constraints() WHERE table_name LIKE 'fk_%' ORDER BY ALL
+----
+fk_child	CHECK
+fk_child	FOREIGN KEY
+fk_parent	NOT NULL
+fk_parent	PRIMARY KEY
+
+# listings that would tell about hidden objects are refused
+statement error con_v
+SELECT count(*) FROM duckdb_approx_database_count()
+----
+<REGEX>:Permission Error: access_policies: .*duckdb_approx_database_count.*
+
+statement error con_v
+SELECT * FROM duckdb_temporary_files()
+----
+<REGEX>:Permission Error: access_policies: .*duckdb_temporary_files.*
+
+# every table function that a connection with policies can call says how `visible` applies to it
+query I
+SELECT count(*) FROM access_policies_function_rules() WHERE allowed AND visible_rule IS NULL
+----
+0
+
+query II
+SELECT function_name, visible_rule FROM access_policies_function_rules()
+WHERE function_name IN ('duckdb_tables', 'pragma_table_info', 'ducklake_settings', 'duckdb_secrets', 'range')
+ORDER BY ALL
+----
+duckdb_secrets	refused
+duckdb_tables	listing
+ducklake_settings	catalog argument
+pragma_table_info	name argument
+range	unaffected
 
 # an expression of the query that raises an error never runs on the rows of hidden objects
 query I con_v

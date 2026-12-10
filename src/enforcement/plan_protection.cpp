@@ -22,7 +22,7 @@
 #include "policy_errors.hpp"
 #include "policy_guard.hpp"
 #include "policy_sql.hpp"
-#include "visibility.hpp"
+#include "visibility_rules.hpp"
 
 namespace duckdb {
 
@@ -179,7 +179,7 @@ vector<PlanProtection::PendingScan> PlanProtection::Collect(unique_ptr<LogicalOp
 		if (!table) {
 			// with `visible`, catalog listings only keep the visible objects
 			if (enforcement.visibility) {
-				VisibilityListings::ProtectListing(binder, *enforcement.visibility, slot.get());
+				VisibilityRules::ProtectListing(binder, *enforcement.visibility, slot.get());
 			}
 			FunctionRules::Check(FunctionKind::TABLE, enforcement.paths, get.function.GetName().GetIdentifierName(),
 			                     get.parameters, get.named_parameters);

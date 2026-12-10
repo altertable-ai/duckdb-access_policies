@@ -95,3 +95,36 @@ query I con_tx
 SELECT count(*) FROM lake.main.orders
 ----
 2
+
+# L3: DuckLake functions that take a catalog: a hidden catalog fails as a missing one
+query I con_t
+SELECT count(*) > 0 FROM ducklake_settings('lake')
+----
+true
+
+statement ok con_memory
+SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+
+statement error con_memory
+SELECT * FROM ducklake_settings('nosuchdb')
+----
+<REGEX>:Binder Error: Failed to find attached database "nosuchdb"\n\nLINE 1: SELECT \* FROM ducklake_settings\('nosuchdb'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_memory
+SELECT * FROM ducklake_settings('lake')
+----
+<REGEX>:Binder Error: Failed to find attached database "lake"\n\nLINE 1: SELECT \* FROM ducklake_settings\('lake'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+# ducklake_snapshots lists the names of changed objects: it needs the whole catalog to be visible
+statement error con_t
+SELECT count(*) FROM ducklake_snapshots('lake')
+----
+<REGEX>:Permission Error: access_policies: .*ducklake_snapshots.*
+
+statement ok con_lake
+SET access_policies = '{"visible": [{"catalogs": ["lake"]}]}'
+
+query I con_lake
+SELECT count(*) > 0 FROM ducklake_snapshots('lake')
+----
+true
