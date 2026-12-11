@@ -12,7 +12,10 @@ INSERT INTO memory.people VALUES (1, 'p1@x.io'), (2, 'p2@x.io'), (3, 'p3@x.io')
 
 # C2: a table selector, on a native table
 statement ok con_native
-SET access_policies = $${"row_filters": [{"name": "t", "tables": ["memory.main.people"], "filter": "id <> 2"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_native
+CREATE TEMP ROW FILTER POLICY t ON memory.main.people USING (id <> 2)
 
 query I con_native
 SELECT id FROM memory.people ORDER BY id
@@ -38,8 +41,11 @@ DELETE FROM memory.people
 
 # C3: several filters on one table are combined with AND
 statement ok con_and
-SET access_policies = $${"row_filters": [{"name": "fr", "tables": ["lake.main.users"], "filter": "country = 'FR'"},
-                                         {"name": "after_first", "tables": ["lake.main.users"], "filter": "id > 1"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_and
+CREATE TEMP ROW FILTER POLICY fr ON lake.main.users USING (country = 'FR');
+CREATE TEMP ROW FILTER POLICY after_first ON lake.main.users USING (id > 1);
 
 query I con_and
 SELECT id FROM lake.users
@@ -53,8 +59,11 @@ physical_plan	<REGEX>:.*Secure View.*"fr", "after_first".*
 
 # C4: the filter sees real values, the user sees masked ones (age is masked)
 statement ok con_real
-SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"}}],
-  "row_filters": [{"name": "older", "tables": ["lake.main.users"], "filter": "age > 30"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_real
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val) -> NULL;
+CREATE TEMP ROW FILTER POLICY older ON lake.main.users USING (age > 30);
 
 query II con_real
 SELECT id, age FROM lake.users ORDER BY id
@@ -67,27 +76,31 @@ SELECT count(*) FROM lake.users WHERE age > 30
 ----
 0
 
-# a filter can use the principal, qualified names and casts
-statement ok con_principal
-SET access_policies = $${"principal": "alice@x.io",
-  "row_filters": [{"name": "own_row", "tables": ["lake.main.users"], "filter": "users.email = access_policies_principal()"}]}$$
+# a filter can use qualified column names
+statement ok con_qualified
+SET active_grammar_extensions = ['access_policies']
 
-query II con_principal
+statement ok con_qualified
+CREATE TEMP ROW FILTER POLICY own_row ON lake.main.users USING (users.email = 'alice@x.io')
+
+query II con_qualified
 SELECT id, email FROM lake.users
 ----
 1	alice@x.io
 
 # C7: a filter with a subquery; the table it reads gets its own policies
 statement ok
-CREATE TABLE lake.acl(user_id INTEGER, principal VARCHAR)
+CREATE TABLE lake_rw.acl(user_id INTEGER, principal VARCHAR)
 
 statement ok
-INSERT INTO lake.acl VALUES (1, 'svc_mcp'), (2, 'svc_mcp'), (3, 'someone_else')
+INSERT INTO lake_rw.acl VALUES (1, 'svc_mcp'), (2, 'svc_mcp'), (3, 'someone_else')
 
 statement ok con_acl
-SET access_policies = $${"principal": "svc_mcp",
-  "row_filters": [{"name": "acl", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM lake.main.acl WHERE principal = access_policies_principal())"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_acl
+CREATE TEMP ROW FILTER POLICY acl ON lake.main.users
+  USING (id IN (SELECT user_id FROM lake.main.acl WHERE principal = 'svc_mcp'))
 
 query I con_acl
 SELECT id FROM lake.users ORDER BY id
@@ -102,9 +115,11 @@ SELECT count(*) FROM lake.users u WHERE EXISTS (SELECT 1 FROM lake.acl a WHERE a
 
 # a correlated subquery
 statement ok con_correlated
-SET access_policies = $${"principal": "svc_mcp",
-  "row_filters": [{"name": "acl_exists", "tables": ["lake.main.users"],
-                   "filter": "EXISTS (SELECT 1 FROM lake.main.acl a WHERE a.user_id = users.id AND a.principal = access_policies_principal())"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_correlated
+CREATE TEMP ROW FILTER POLICY acl_exists ON lake.main.users
+  USING (EXISTS (SELECT 1 FROM lake.main.acl a WHERE a.user_id = users.id AND a.principal = 'svc_mcp'))
 
 query I con_correlated
 SELECT id FROM lake.users ORDER BY id
@@ -114,10 +129,11 @@ SELECT id FROM lake.users ORDER BY id
 
 # the table the subquery reads has a row filter of its own, which applies inside the filter too
 statement ok con_acl_filtered
-SET access_policies = $${"principal": "svc_mcp",
-  "row_filters": [{"name": "acl", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM lake.main.acl)"},
-                  {"name": "acl_rows", "tables": ["lake.main.acl"], "filter": "user_id <> 2"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_acl_filtered
+CREATE TEMP ROW FILTER POLICY acl ON lake.main.users USING (id IN (SELECT user_id FROM lake.main.acl));
+CREATE TEMP ROW FILTER POLICY acl_rows ON lake.main.acl USING (user_id <> 2);
 
 query I con_acl_filtered
 SELECT id FROM lake.users ORDER BY id
@@ -127,10 +143,12 @@ SELECT id FROM lake.users ORDER BY id
 
 # the table the subquery reads has a mask, which applies inside the filter too
 statement ok con_acl_masked
-SET access_policies = $${"principal": "svc_mcp",
-  "masks": [{"name": "acl_principal", "columns": ["lake.main.acl.principal"], "default": "'hidden'"}],
-  "row_filters": [{"name": "acl", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM lake.main.acl WHERE principal = access_policies_principal())"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_acl_masked
+CREATE TEMP MASKING POLICY acl_principal ON COLUMN principal IN lake.main.acl AS (val) -> 'hidden';
+CREATE TEMP ROW FILTER POLICY acl ON lake.main.users
+  USING (id IN (SELECT user_id FROM lake.main.acl WHERE principal = 'svc_mcp'));
 
 query I con_acl_masked
 SELECT count(*) FROM lake.users
@@ -139,8 +157,11 @@ SELECT count(*) FROM lake.users
 
 # a filter that reads its own table fails closed
 statement ok con_recursive
-SET access_policies = $${"row_filters": [{"name": "self", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT id FROM lake.main.users WHERE country = 'FR')"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_recursive
+CREATE TEMP ROW FILTER POLICY self ON lake.main.users
+  USING (id IN (SELECT id FROM lake.main.users WHERE country = 'FR'))
 
 statement error con_recursive
 SELECT * FROM lake.users
@@ -148,67 +169,92 @@ SELECT * FROM lake.users
 <REGEX>:.*access_policies.*"self".*lake.main.users.*itself.*
 
 # what a filter may use
+statement ok con_unqualified
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_unqualified
-SET access_policies = $${"row_filters": [{"name": "unqualified", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM acl)"}]}$$
+CREATE TEMP ROW FILTER POLICY unqualified ON lake.main.users USING (id IN (SELECT user_id FROM acl))
 ----
-<REGEX>:.*Invalid value.*access_policies.*unqualified.*catalog and schema.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "unqualified".*catalog and schema.*
+
+statement ok con_temp
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_temp
-SET access_policies = $${"row_filters": [{"name": "temp_table", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM temp.main.acl)"}]}$$
+CREATE TEMP ROW FILTER POLICY temp_table ON lake.main.users USING (id IN (SELECT user_id FROM temp.main.acl))
 ----
-<REGEX>:.*Invalid value.*access_policies.*temp_table.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "temp_table".*
+
+statement ok con_cte
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_cte
-SET access_policies = $${"row_filters": [{"name": "with_cte", "tables": ["lake.main.users"],
-                   "filter": "id IN (WITH a AS (SELECT user_id FROM lake.main.acl) SELECT user_id FROM a)"}]}$$
+CREATE TEMP ROW FILTER POLICY with_cte ON lake.main.users
+  USING (id IN (WITH a AS (SELECT user_id FROM lake.main.acl) SELECT user_id FROM a))
 ----
-<REGEX>:.*Invalid value.*access_policies.*with_cte.*WITH.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "with_cte".*WITH.*
+
+statement ok con_table_function
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_table_function
-SET access_policies = $${"row_filters": [{"name": "table_function", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT range FROM range(3))"}]}$$
+CREATE TEMP ROW FILTER POLICY table_function ON lake.main.users USING (id IN (SELECT range FROM range(3)))
 ----
-<REGEX>:.*Invalid value.*access_policies.*table_function.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "table_function".*
+
+statement ok con_variable
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_variable
-SET access_policies = $${"row_filters": [{"name": "with_variable", "tables": ["lake.main.users"],
-                   "filter": "country = getvariable('country')"}]}$$
+CREATE TEMP ROW FILTER POLICY with_variable ON lake.main.users USING (country = getvariable('country'))
 ----
-<REGEX>:.*Invalid value.*access_policies.*with_variable.*getvariable.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "with_variable".*getvariable.*
 
 statement ok con_missing_column
-SET access_policies = $${"row_filters": [{"name": "missing_column", "tables": ["lake.main.users"],
-                   "filter": "region = 'EU'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_missing_column
+CREATE TEMP ROW FILTER POLICY missing_column ON lake.main.users USING (region = 'EU')
 
 statement error con_missing_column
 SELECT count(*) FROM lake.users
 ----
 <REGEX>:.*access_policies.*missing_column.*region.*
 
+statement ok con_invalid
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_invalid
-SET access_policies = $${"row_filters": [{"name": "invalid_sql", "tables": ["lake.main.users"], "filter": "id >"}]}$$
+CREATE TEMP ROW FILTER POLICY invalid_sql ON lake.main.users USING (id >)
 ----
-<REGEX>:.*Invalid value.*access_policies.*invalid_sql.*
+<REGEX>:.*Parser Error: syntax error at or near "\)".*
 
 statement ok con_aggregate
-SET access_policies = $${"row_filters": [{"name": "with_aggregate", "tables": ["lake.main.users"], "filter": "max(id) > 1"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_aggregate
+CREATE TEMP ROW FILTER POLICY with_aggregate ON lake.main.users USING (max(id) > 1)
 
 statement error con_aggregate
 SELECT count(*) FROM lake.users
 ----
 <REGEX>:.*access_policies.*with_aggregate.*
 
+statement ok con_user_function
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_user_function
-SET access_policies = $${"row_filters": [{"name": "user_function", "tables": ["lake.main.users"], "filter": "memory.main.allowed(id)"}]}$$
+CREATE TEMP ROW FILTER POLICY user_function ON lake.main.users USING (memory.main.allowed(id))
 ----
-<REGEX>:.*Invalid value.*access_policies.*user_function.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "user_function".*
 
 # a macro the user creates cannot stand in for a window function the filter calls
 statement ok con_window
-SET access_policies = $${"row_filters": [{"name": "first_acl", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM (SELECT user_id, row_number() OVER (ORDER BY user_id) AS rn FROM lake.main.acl) WHERE rn = 1)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_window
+CREATE TEMP ROW FILTER POLICY first_acl ON lake.main.users
+  USING (id IN (SELECT user_id FROM (SELECT user_id, row_number() OVER (ORDER BY user_id) AS rn FROM lake.main.acl) WHERE rn = 1))
 
 query I con_window
 SELECT id FROM lake.users
@@ -236,8 +282,11 @@ SELECT id FROM lake.users
 
 # casts resolve to built-in types only
 statement ok con_casts
-SET access_policies = $${"row_filters": [{"name": "casts", "tables": ["lake.main.users"],
-                   "filter": "{'c': country}::STRUCT(c VARCHAR) = {'c': 'FR'} AND list_contains(CAST([1, 3] AS BIGINT[]), id) AND id::DECIMAL(10, 2) > 0"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_casts
+CREATE TEMP ROW FILTER POLICY casts ON lake.main.users
+  USING ({'c': country}::STRUCT(c VARCHAR) = {'c': 'FR'} AND list_contains(CAST([1, 3] AS BIGINT[]), id) AND id::DECIMAL(10, 2) > 0)
 
 query I con_casts
 SELECT id FROM lake.users ORDER BY id
@@ -249,44 +298,56 @@ statement ok
 CREATE TYPE memory.main.country_code AS ENUM ('FR', 'US')
 
 statement ok con_user_type
-SET access_policies = $${"row_filters": [{"name": "user_type", "tables": ["lake.main.users"],
-                   "filter": "country::country_code = 'FR'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_user_type
+CREATE TEMP ROW FILTER POLICY user_type ON lake.main.users USING (country::country_code = 'FR')
 
 statement error con_user_type
 SELECT count(*) FROM lake.users
 ----
 <REGEX>:.*access_policies.*user_type.*country_code.*
 
+statement ok con_user_type_qualified
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_user_type_qualified
-SET access_policies = $${"row_filters": [{"name": "user_type", "tables": ["lake.main.users"],
-                   "filter": "country::memory.main.country_code = 'FR'"}]}$$
+CREATE TEMP ROW FILTER POLICY user_type ON lake.main.users USING (country::memory.main.country_code = 'FR')
 ----
-<REGEX>:.*Invalid value.*access_policies.*user_type.*built-in types.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "user_type".*built-in types.*
 
 # time travel in a filter is checked like the rest of it, and sampling is refused
+statement ok con_at
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_at
-SET access_policies = $${"row_filters": [{"name": "at_variable", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM lake.main.acl AT (VERSION => getvariable('v')))"}]}$$
+CREATE TEMP ROW FILTER POLICY at_variable ON lake.main.users
+  USING (id IN (SELECT user_id FROM lake.main.acl AT (VERSION => getvariable('v'))))
 ----
-<REGEX>:.*Invalid value.*access_policies.*at_variable.*getvariable.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "at_variable".*getvariable.*
+
+statement ok con_sample
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_sample
-SET access_policies = $${"row_filters": [{"name": "sampled", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM lake.main.acl USING SAMPLE 50%)"}]}$$
+CREATE TEMP ROW FILTER POLICY sampled ON lake.main.users
+  USING (id IN (SELECT user_id FROM lake.main.acl USING SAMPLE 50%))
 ----
-<REGEX>:.*Invalid value.*access_policies.*sampled.*sample.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "sampled".*sample.*
 
 statement error con_sample
-SET access_policies = $${"row_filters": [{"name": "sampled", "tables": ["lake.main.users"],
-                   "filter": "id IN (SELECT user_id FROM lake.main.acl TABLESAMPLE 50%)"}]}$$
+CREATE TEMP ROW FILTER POLICY sampled ON lake.main.users
+  USING (id IN (SELECT user_id FROM lake.main.acl TABLESAMPLE 50%))
 ----
-<REGEX>:.*Invalid value.*access_policies.*sampled.*sample.*
+<REGEX>:.*Invalid Input Error: access_policies: row filter policy "sampled".*sample.*
 
 # filters that read each other's tables fail closed
 statement ok con_cycle
-SET access_policies = $${"row_filters": [
-  {"name": "users_by_acl", "tables": ["lake.main.users"], "filter": "id IN (SELECT user_id FROM lake.main.acl)"},
-  {"name": "acl_by_users", "tables": ["lake.main.acl"], "filter": "user_id IN (SELECT id FROM lake.main.users)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_cycle
+CREATE TEMP ROW FILTER POLICY users_by_acl ON lake.main.users USING (id IN (SELECT user_id FROM lake.main.acl));
+CREATE TEMP ROW FILTER POLICY acl_by_users ON lake.main.acl USING (user_id IN (SELECT id FROM lake.main.users));
 
 statement error con_cycle
 SELECT * FROM lake.users
@@ -296,7 +357,10 @@ SELECT * FROM lake.users
 # a filter that fails at run time fails the query, without the message of the error: it would quote the value read,
 # of a row that the filter may hide
 statement ok con_runtime_error
-SET access_policies = $${"row_filters": [{"name": "bad_cast", "tables": ["lake.main.users"], "filter": "CAST(country AS INTEGER) > 0"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_runtime_error
+CREATE TEMP ROW FILTER POLICY bad_cast ON lake.main.users USING (CAST(country AS INTEGER) > 0)
 
 statement error con_runtime_error
 SELECT count(*) FROM lake.users
@@ -305,7 +369,11 @@ SELECT count(*) FROM lake.users
 
 # an error raised by error() with a constant message keeps its message: it carries no value
 statement ok con_error_message
-SET access_policies = $${"row_filters": [{"name": "deny_us", "tables": ["lake.main.users"], "filter": "CASE WHEN country = 'US' THEN error('denied: US rows') ELSE true END"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_error_message
+CREATE TEMP ROW FILTER POLICY deny_us ON lake.main.users
+  USING (CASE WHEN country = 'US' THEN error('denied: US rows') ELSE true END)
 
 statement error con_error_message
 SELECT count(*) FROM lake.users
@@ -314,7 +382,11 @@ SELECT count(*) FROM lake.users
 
 # a filter whose subquery fails is guarded too
 statement ok con_subquery_error
-SET access_policies = $${"row_filters": [{"name": "bad_subquery", "tables": ["lake.main.users"], "filter": "EXISTS (SELECT 1 FROM lake.main.acl a WHERE a.user_id = users.id AND CAST(users.email AS INTEGER) > 0)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_subquery_error
+CREATE TEMP ROW FILTER POLICY bad_subquery ON lake.main.users
+  USING (EXISTS (SELECT 1 FROM lake.main.acl a WHERE a.user_id = users.id AND CAST(users.email AS INTEGER) > 0))
 
 statement error con_subquery_error
 SELECT count(*) FROM lake.users
@@ -329,7 +401,10 @@ statement ok
 INSERT INTO memory.generated VALUES (1, 'a@x.io'), (2, 'b@y.io')
 
 statement ok con_generated
-SET access_policies = $${"row_filters": [{"name": "x_only", "tables": ["memory.main.generated"], "filter": "email LIKE '%@x.io'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_generated
+CREATE TEMP ROW FILTER POLICY x_only ON memory.main.generated USING (email LIKE '%@x.io')
 
 query II con_generated
 SELECT id, domain FROM memory.generated
@@ -338,7 +413,10 @@ SELECT id, domain FROM memory.generated
 
 # a filter cannot use a generated column, which the scan does not read
 statement ok con_generated_column
-SET access_policies = $${"row_filters": [{"name": "by_domain", "tables": ["memory.main.generated"], "filter": "domain = 'x.io'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_generated_column
+CREATE TEMP ROW FILTER POLICY by_domain ON memory.main.generated USING (domain = 'x.io')
 
 statement error con_generated_column
 SELECT id FROM memory.generated
@@ -384,7 +462,10 @@ RESET GLOBAL disabled_optimizers
 # a macro the user creates cannot stand in for a function that a built-in macro calls (list_sum calls
 # list_aggr)
 statement ok con_shadow
-SET access_policies = $${"row_filters": [{"name": "small_ids", "tables": ["lake.main.users"], "filter": "list_sum([id]) < 2"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_shadow
+CREATE TEMP ROW FILTER POLICY small_ids ON lake.main.users USING (list_sum([id]) < 2)
 
 query I con_shadow
 SELECT id FROM lake.users
@@ -411,7 +492,10 @@ statement ok con_admin
 CREATE VIEW memory.allowed_v AS SELECT c FROM allowed
 
 statement ok con_view
-SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed_v)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_view
+CREATE TEMP ROW FILTER POLICY allowed ON lake.main.users USING (email IN (SELECT c FROM memory.main.allowed_v))
 
 statement error con_view
 SELECT id FROM lake.users
@@ -428,7 +512,10 @@ SELECT id FROM lake.users
 
 # a temporary table cannot stand in for a table the filter names in full
 statement ok con_table
-SET access_policies = $${"row_filters": [{"name": "allowed", "tables": ["lake.main.users"], "filter": "email IN (SELECT c FROM memory.main.allowed)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_table
+CREATE TEMP ROW FILTER POLICY allowed ON lake.main.users USING (email IN (SELECT c FROM memory.main.allowed))
 
 statement ok con_table
 CREATE TEMP TABLE allowed AS SELECT 'bob@x.io' AS c

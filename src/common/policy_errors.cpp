@@ -11,8 +11,8 @@ void PolicyError::Refuse(const string &what, const string &reason) {
 	throw PermissionException(Format("%s is refused while policies are set: %s", what, reason));
 }
 
-void PolicyError::InvalidSetting(const string &message) {
-	throw InvalidInputException("Invalid value for \"%s\": %s", ACCESS_POLICIES_SETTING, message);
+void PolicyError::InvalidPolicy(const string &message) {
+	throw InvalidInputException(Format("%s", message));
 }
 
 bool PolicyError::IsUnrecoverable(const ErrorData &error) {

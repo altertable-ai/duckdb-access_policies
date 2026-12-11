@@ -13,13 +13,18 @@ is one `SELECT * FROM lake.users` away from being bypassed; a filtered table can
 read through its Parquet files, its change history or its statistics. `access_policies` enforces the policies inside
 DuckDB's planner, on every query of the connection, and closes the paths around them.
 
-- **Tag-driven or by name.** Select columns and tables by the tags stored in
-  [DuckLake](https://github.com/duckdb/ducklake)'s metadata (`pii = true`, `scope = country`), or by name in
-  any catalog. Tag a new column and it is masked on the next query, on every connection.
+- **Policies in SQL.** `CREATE TEMP MASKING POLICY` and `CREATE TEMP ROW FILTER POLICY` declare the policies of a
+  connection, and `SET lock_access_policies = true` freezes them. An error names the statement, so the policy at fault.
+- **Tag-driven or by name.** Mask columns by the tags stored in
+  [DuckLake](https://github.com/duckdb/ducklake)'s metadata (`pii`), or by name, in any catalog. Tag a new
+  column and it is masked on the next query, on every connection.
+- **Read-only DuckLake.** A DuckLake catalog that a policy of the connection can match must be attached `READ_ONLY`;
+  attached read-write, its tables are refused. Other catalogs stay as attached. Whatever manages the lake writes its
+  data and tags through an attach of its own.
 - **Masks that keep the schema.** A masked column keeps its name and type; the mask is any SQL expression over its
-  value (`'***'`, `left(val, 2) || '***'`, `sha256(val)`, `round(val, -4)`), chosen per type.
+  value (`'***'`, `left(val, 2) || '***'`, `sha256(val)`, `round(val, -4)`), with one overload per type.
 - **Row filters with real logic.** A filter is a SQL condition over the table's columns, with subqueries over other
-  tables (an ACL, a team membership table) and the principal's attributes.
+  tables (an ACL, a team membership table).
 - **The query behaves as if the table only held what it may see.** `WHERE`, joins, aggregates, window functions,
   views, CTEs, `CREATE TABLE AS`, `COPY ... TO`, `SUMMARIZE` and `stats()` all see the filtered rows and the masked
   values. Counting how many emails end in `@corp.com` returns 0.
@@ -32,15 +37,15 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
   the plain plan; protected ones go through a [secure view](#the-secure-view), so filters still push down to the scan
   and its zone maps. Finding a DuckLake table's tags takes one metadata query per catalog and statement (see
   [metadata queries](#metadata-queries)).
-- **Policy-agnostic.** The host decides which policies apply to a principal and sets them on its connection. The
-  extension knows nothing about users, roles or where policies come from.
+- **Policy-agnostic.** The host decides which policies apply to a principal and runs their statements on its
+  connection. The extension knows nothing about users, roles or where policies come from.
 
 ## Contents
 
 - [Quick start](#quick-start)
 - [Installation](#installation)
 - [How a host uses it](#how-a-host-uses-it)
-- [The `access_policies` setting](#the-access_policies-setting)
+- [Policy statements](#policy-statements)
 - [Selecting columns and tables](#selecting-columns-and-tables)
 - [Masks](#masks)
 - [Row filters](#row-filters)
@@ -59,11 +64,11 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
 
 ## Quick start
 
-Start the shell built from this repository (see [installation](#installation)) and load DuckLake and the extension:
+First, prepare a lake as whatever manages it would. Start the shell built from this repository (see
+[installation](#installation)), load DuckLake and attach a lake read-write:
 
 ```sql
 LOAD './build/release/extension/ducklake/ducklake.duckdb_extension';
-LOAD './build/release/extension/access_policies/access_policies.duckdb_extension';
 
 ATTACH 'ducklake:lake.ducklake' AS lake (DATA_PATH 'lake_data/');
 
@@ -79,7 +84,7 @@ INSERT INTO lake.customers VALUES
 ```
 
 Tags live in DuckLake's metadata tables, and whatever manages the catalog writes them. Tag `email` and `phone` as
-`pii = true`, and the table as `scope = country`:
+`pii`:
 
 ```sql
 INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
@@ -95,52 +100,31 @@ JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
 WHERE t.table_name = 'customers'
   AND c.column_name IN ('email', 'phone')
   AND c.end_snapshot IS NULL;
-
-INSERT INTO __ducklake_metadata_lake.ducklake_tag
-SELECT t.table_id,
-       (SELECT max(snapshot_id)
-        FROM __ducklake_metadata_lake.ducklake_snapshot),
-       NULL,
-       'scope',
-       'country'
-FROM __ducklake_metadata_lake.ducklake_table t
-WHERE t.table_name = 'customers'
-  AND t.end_snapshot IS NULL;
 ```
 
-Now set the policies of a French support agent on the connection. Every column tagged `pii` is masked, and every
-table tagged `scope = country` only shows the agent's country:
+Quit that shell, and start another one for the connection you hand over: it loads the extension and attaches the
+lake read-only. Then create the policies of a French support agent on it, and lock them. The policy statements come
+from the extension's grammar, which the connection activates first. Every column tagged `pii` is masked, and the
+customers table only shows French customers:
 
 ```sql
-SET access_policies = $${
-  "principal": "support_fr",
-  "attributes": {
-    "country": "FR"
-  },
-  "masks": [
-    {
-      "name": "pii",
-      "tag": {
-        "name": "pii",
-        "value": "true"
-      },
-      "by_type": {
-        "VARCHAR": "'***'"
-      },
-      "default": "NULL"
-    }
-  ],
-  "row_filters": [
-    {
-      "name": "own_country",
-      "tag": {
-        "name": "scope",
-        "value": "country"
-      },
-      "filter": "country = access_policies_attribute('country')"
-    }
-  ]
-}$$;
+LOAD './build/release/extension/ducklake/ducklake.duckdb_extension';
+LOAD './build/release/extension/access_policies/access_policies.duckdb_extension';
+
+ATTACH 'ducklake:lake.ducklake' AS lake (DATA_PATH 'lake_data/', READ_ONLY);
+
+SET active_grammar_extensions = ['access_policies'];
+
+CREATE TEMP MASKING POLICY pii
+  ON TAG pii
+  AS (val VARCHAR) -> '***',
+     (val)         -> NULL;
+
+CREATE TEMP ROW FILTER POLICY own_country
+  ON lake.main.customers
+  USING (country = 'FR');
+
+SET lock_access_policies = true;
 
 SELECT * FROM lake.customers;
 ```
@@ -169,9 +153,9 @@ SELECT plan, count(*) FROM lake.customers GROUP BY plan;
 And the paths around the policies are closed:
 
 ```sql
-SET access_policies = '{}';
--- Permission Error: "access_policies" is already set for this connection and
--- cannot be changed or reset
+DROP MASKING POLICY pii;
+-- Permission Error: access_policies: DROP MASKING POLICY is refused: the
+-- policies of this connection are locked (lock_access_policies)
 
 UPDATE lake.customers SET email = 'x' WHERE id = 1;
 -- Permission Error: access_policies: UPDATE on table lake.main.customers is
@@ -193,9 +177,9 @@ SET TimeZone = 'UTC';
 -- (access_policies_setting_rules() lists the settings that can be changed)
 ```
 
-Policies don't need DuckLake: the `columns` and `tables` selectors name columns and tables in any catalog. In a new
-connection (the first one's policies are latched), a manager sees the employees of the teams they lead, looked up in a
-`teams` table, with emails reduced to their domain and salaries rounded:
+Policies don't need DuckLake: a mask can select columns by name, and both kinds of policy name their tables in any
+catalog. In a new connection (the first one's policies are locked), a manager sees the employees of the teams they
+lead, looked up in a `teams` table, with emails reduced to their domain and salaries rounded:
 
 ```sql
 CREATE TABLE employees(
@@ -209,34 +193,21 @@ INSERT INTO employees VALUES
 CREATE TABLE teams(lead VARCHAR, team VARCHAR);
 INSERT INTO teams VALUES ('ann', 'growth');
 
-SET access_policies = $${
-  "principal": "ann",
-  "masks": [
-    {
-      "name": "email_domain",
-      "columns": [
-        "memory.main.employees.email"
-      ],
-      "default": "'***@' || split_part(val, '@', 2)"
-    },
-    {
-      "name": "salary_band",
-      "columns": [
-        "memory.main.employees.salary"
-      ],
-      "default": "round(val, -4)"
-    }
-  ],
-  "row_filters": [
-    {
-      "name": "my_teams",
-      "tables": [
-        "memory.main.employees"
-      ],
-      "filter": "team IN (SELECT team FROM memory.main.teams WHERE lead = 'ann')"
-    }
-  ]
-}$$;
+SET active_grammar_extensions = ['access_policies'];
+
+CREATE TEMP MASKING POLICY email_domain
+  ON COLUMN email IN memory.main.employees
+  AS (val VARCHAR) -> '***@' || split_part(val, '@', 2);
+
+CREATE TEMP MASKING POLICY salary_band
+  ON COLUMN salary IN memory.main.employees
+  AS (val DECIMAL) -> round(val, -4);
+
+CREATE TEMP ROW FILTER POLICY my_teams
+  ON memory.main.employees
+  USING (team IN (SELECT team FROM memory.main.teams WHERE lead = 'ann'));
+
+SET lock_access_policies = true;
 
 SELECT * FROM employees;
 ```
@@ -297,184 +268,191 @@ The extension is meant for a host (an API server, an MCP server, a notebook back
 with **one connection per principal**:
 
 1. Open a connection, `LOAD` the extensions and `ATTACH` the catalogs the principal may use. `ATTACH`, `LOAD` and
-   `CREATE SECRET` are refused once policies are set.
-2. Decide which policies apply to the principal (from your users, roles, groups, whatever), and set them with
-   `SET access_policies = '<json>'`. The value can't be changed or reset afterwards.
-3. Hand the connection over. Every statement it runs from then on is checked.
+   `CREATE SECRET` are refused once the connection has a policy. Attach `READ_ONLY` the DuckLake catalogs that its
+   policies can match (see [metadata queries](#metadata-queries)): while policies are set, the tables of such a
+   catalog attached read-write are refused, since the extension can only tell which table a statement reads when the
+   transaction can't have changed the catalog's schema. Other catalogs stay as attached. Tags are written by other
+   connections (or processes) that attach the catalog read-write, on the same metadata.
+2. Decide which policies apply to the principal (from your users, roles, groups, whatever), and run a script on the
+   connection: `SET active_grammar_extensions = ['access_policies']`, their `CREATE TEMP ... POLICY` statements, then
+   `SET lock_access_policies = true`. The script can be one query, statements separated by `;`.
+3. Hand the connection over. Every statement it runs from then on is checked, and its policies can't change.
 
-A connection that hasn't set `access_policies` is not affected at all, so trusted connections (the host's own, an
-admin's, the one that writes the tags) keep working as usual in the same database. A connection set to `{}` has no
-policies and isn't restricted either.
+A connection without policies is not affected at all, so trusted connections (the host's own, an admin's, the one
+that writes the tags) keep working as usual in the same database. A principal no policy applies to gets a script that
+only locks: its connection isn't restricted, and can't create policies either.
+
+Without the lock, the connection could drop its own policies: the lock is what makes them binding. A policy applies
+from the statement after the one that creates it, locked or not.
 
 The extension only closes the paths to data that it protects. Lock down the rest of the process on the host side,
 with `enable_external_access`, `allowed_directories` and `lock_configuration`. Two more things are the host's:
 
-- **Check that `SET access_policies` succeeded** before handing the connection over. A value that is refused (invalid
-  JSON, an unknown key, a `visible` that hides the current schema) leaves the connection without policies, which is a
-  connection that is not restricted at all.
+- **Check that every statement of the script succeeded** before handing the connection over. A statement that is
+  refused (a policy whose SQL is invalid, a visibility policy that hides the current schema) changes nothing, which
+  leaves the connection less restricted than intended.
 - **Turn off `autoinstall_known_extensions` and `autoload_known_extensions`** (before `lock_configuration`) unless
   the principal may load extensions: `LOAD` is refused once policies are set, but DuckDB loads a known extension by
   itself when a statement names one of its functions, settings or file types (`FROM 'https://...'`, `sqlite_scan`,
   `start_ui()`), and installs it first when auto-install is on. The functions of an extension loaded that way are
   refused like any table function the extension doesn't know, but its code runs in the process.
 
-## The `access_policies` setting
+## Policy statements
 
-```json
-{
-  "principal": "svc_mcp",
-  "attributes": {
-    "country": "FR",
-    "team": "growth"
-  },
-  "masks": [
-    {
-      "name": "pii",
-      "tag": {
-        "name": "pii",
-        "value": "true"
-      },
-      "by_type": {
-        "VARCHAR": "'PII_MASKED'",
-        "JSON": "'\"PII_MASKED\"'"
-      },
-      "default": "NULL"
-    },
-    {
-      "name": "people_emails",
-      "columns": [
-        "memory.main.people.email"
-      ],
-      "default": "'hidden'"
-    }
-  ],
-  "row_filters": [
-    {
-      "name": "own_country",
-      "tag": {
-        "name": "scope",
-        "value": "country"
-      },
-      "filter": "country = access_policies_attribute('country')"
-    },
-    {
-      "name": "growth_orders",
-      "tables": [
-        "lake.sales.orders"
-      ],
-      "filter": "team = access_policies_attribute('team')"
-    }
-  ]
-}
+The statements are added to DuckDB's grammar by the grammar extension `access_policies`. Like any grammar extension,
+it applies to the connections that activate it, before their first policy statement:
+
+```sql
+SET active_grammar_extensions = ['access_policies'];
 ```
 
-| Field | Type | Description |
-|---|---|---|
-| `principal` | string, optional | who the connection acts for, returned by `access_policies_principal()` |
-| `attributes` | object of strings, optional | returned by `access_policies_attribute(name)` |
-| `masks` | list, optional | each with a `name`, one selector (`tag` or `columns`), and optional `by_type` (object of SQL expressions keyed by type id) and `default` (SQL expression, `NULL` when missing) |
-| `row_filters` | list, optional | each with a `name`, one selector (`tag` or `tables`), and a `filter` (SQL condition) |
-| `visible` | list, optional | the catalogs, schemas and tables the connection sees, each entry with one selector (`catalogs`, `schemas`, `tables` or `tag`); everything else behaves as if it didn't exist (see [hiding catalogs, schemas and tables](#hiding-catalogs-schemas-and-tables)) |
+Without it, the statements are syntax errors. `active_grammar_extensions` replaces the list of the connection's grammar
+extensions, so list the others it uses too. A connection with policies can't change it: like most settings, it is
+refused while policies are set.
 
-| Selector | Form | Selects |
-|---|---|---|
-| `tag` | `{"name": n}` or `{"name": n, "value": v}` | DuckLake columns (masks) or tables (row filters) with that tag |
-| `columns` | `["catalog.schema.table.column", ...]` | columns by name, in any catalog (masks) |
-| `tables` | `["catalog.schema.table", ...]` | tables by name, in any catalog (row filters); any entry of a schema by name: table, view, macro, sequence, type (`visible`) |
-| `catalogs` | `["catalog", ...]` | catalogs by name, and everything in them (`visible`) |
-| `schemas` | `["catalog.schema", ...]` | schemas by name, and everything in them (`visible`) |
+```sql
+CREATE TEMP MASKING POLICY name
+  ON { TAG tag [= 'value'] [, ...] | COLUMN column [, ...] }
+  [IN tables [, ...]]
+  AS (val TYPE) -> expression [, ...] [, (val) -> expression]
 
-Names in `columns` and `tables` are quoted like SQL identifiers when needed.
+CREATE TEMP ROW FILTER POLICY name
+  ON tables [, ...]
+  USING (condition)
 
-A selector that matches nothing is not an error, since what it names can be created later: a mask or a row filter
-whose `columns` or `tables` name a view, or a table or a column that doesn't exist (a misspelled one too), protects
-nothing. A view is protected through the tables it reads. `EXPLAIN` on a table shows the policies that apply to it.
+CREATE TEMP VISIBILITY POLICY name
+  ON { CATALOG catalog | SCHEMA catalog.schema | TABLE catalog.schema.name | TAG tag [= 'value'] } [, ...]
 
-- **Session only.** `SET access_policies = '<json>'` (or `SET SESSION`). `SET GLOBAL access_policies` is refused.
-- **Validated at `SET` time.** Invalid JSON, unknown or missing fields, fields of the wrong type, duplicate policy names
-  and a policy with zero or several selectors are errors, and the setting stays unset. So is SQL in a policy that
-  doesn't parse or uses what it may not use (see [what a mask can use](#what-a-mask-can-use) and
-  [the filter is bound on its own](#the-filter-is-bound-on-its-own)):
+DROP [TEMP] { MASKING | ROW FILTER | VISIBILITY } POLICY [IF EXISTS] name
+
+SET lock_access_policies = true
+```
+
+A visibility policy lists what the connection sees (see [hiding catalogs, schemas and
+tables](#hiding-catalogs-schemas-and-tables)). `CATALOG`, `SCHEMA`, `TABLE` and `TAG` apply to the names after them,
+until the next one: `ON TABLE a.b.c, a.b.d, SCHEMA a.e`.
+
+where `tables` is one of:
+
+| Form | Selects |
+|---|---|
+| `catalog.schema.table` | that table |
+| `ALL TABLES IN SCHEMA catalog.schema` | every table of the schema, including the ones created later |
+| `ALL TABLES IN CATALOG catalog` | every table of the catalog, including the ones created later |
+
+For example, the policies of an analyst who reads the rows of one site, with personal data masked:
+
+```sql
+CREATE TEMP MASKING POLICY pii_masking
+  ON TAG pii
+  AS (val VARCHAR) -> left(val, 2) || '***',
+     (val JSON)    -> '"***"',
+     (val DECIMAL) -> round(val, -3),
+     (val DATE)    -> date_trunc('year', val),
+     (val)         -> NULL;
+
+CREATE TEMP MASKING POLICY salary_band
+  ON COLUMN salary IN lake.hr.employees
+  AS (val DECIMAL) -> round(val, -4);
+
+CREATE TEMP ROW FILTER POLICY site_12
+  ON ALL TABLES IN CATALOG shipments, ALL TABLES IN SCHEMA dbt.main
+  USING (site_id = 12);
+
+SET lock_access_policies = true;
+```
+
+- **`TEMP` only.** Policies live for the connection, like temporary tables, macros and secrets.
+- **Names** are identifiers (double-quoted when needed), unique across masks and row filters, compared
+  case-insensitively.
+- **Names in `ON` and `IN` are fully qualified**: a table is `catalog.schema.table`, a schema `catalog.schema`, so
+  that `USE`, the search path or a temporary table can't change what a policy covers.
+- **Validated when it runs.** A syntax error, in the statement or in the SQL of a mask or filter, is a parser error
+  that points at it. SQL that uses what it may not use (see [what a mask can use](#what-a-mask-can-use) and
+  [the filter is bound on its own](#the-filter-is-bound-on-its-own)), an unknown type, two overloads for one type,
+  a name already taken, or a `DROP` of a policy that doesn't exist are errors, and change nothing:
 
   ```sql
-  SET access_policies = $${
-    "masks": [
-      {
-        "name": "m",
-        "columns": [
-          "memory.main.t.email"
-        ],
-        "default": "random()::VARCHAR"
-      }
-    ]
-  }$$;
-  -- Invalid Input Error: Invalid value for "access_policies": mask "m"
-  -- cannot call random: its value can change from one call to the next
+  CREATE TEMP MASKING POLICY m
+    ON COLUMN email
+    AS (val VARCHAR) -> random()::VARCHAR;
+  -- Invalid Input Error: access_policies: masking policy "m" cannot call
+  -- random: its value can change from one call to the next
   ```
 
   What depends on the table, such as its columns and their types, is checked when a query uses the policy (see
   [failing closed](#failing-closed)).
-- **Latched.** Once a connection has a value, every later `SET`, `SET SESSION` or `RESET` of `access_policies` fails,
-  and so does `RESET ALL`. `{}` is valid: it means no policies, and it latches the setting too.
+- **Locked.** Once `SET lock_access_policies = true` has run, every `CREATE` and `DROP` of a policy is refused, and so
+  is every later `SET`, `SET SESSION` or `RESET` of `lock_access_policies`. `SET GLOBAL lock_access_policies` is
+  refused.
 
-Two functions read the latched setting, so nothing in SQL can change what they return (`SET VARIABLE` has no effect):
+`duckdb_access_policies()` lists the policies of the connection, as written:
 
-| Function | Returns |
-|---|---|
-| `access_policies_principal()` | the `principal` field, or `NULL` |
-| `access_policies_attribute(name)` | that attribute, or `NULL` |
+```sql
+FROM duckdb_access_policies();
+```
+
+| policy_name | policy_type | target | body |
+|---|---|---|---|
+| pii_masking | MASKING | `TAG pii` | `(val VARCHAR) -> (left(val, 2) \|\| '***'), ...` |
+| salary_band | MASKING | `COLUMN salary IN lake.hr.employees` | `(val DECIMAL) -> round(val, -4)` |
+| site_12 | ROW FILTER | `ALL TABLES IN CATALOG shipments, ALL TABLES IN SCHEMA dbt.main` | `(site_id = 12)` |
 
 ## Selecting columns and tables
 
-- **Tag selector**: a mask matches a column, and a row filter a table, whose DuckLake tag `name` has exactly the value
-  `value` (any value without `value`). Names and values are compared exactly. A tag on a table never masks its
-  columns. A tag on a field of a `STRUCT` column masks the whole column.
-- **Columns and tables selectors**: columns or tables by name, in any catalog. Names are matched like DuckDB names
-  (case-insensitively) against the table the query resolved, so `USE`, the search path, aliases, quoting and case
-  don't matter.
-- **Tags come from DuckLake's metadata tables**, `ducklake_tag` and `ducklake_column_tag` in
-  `__ducklake_metadata_<catalog>`, read for the catalog's latest snapshot on every statement (see
-  [metadata queries](#metadata-queries) for how many queries that takes, and when). A key named `comment` is a
-  DuckLake comment, not a tag. Column tags are keyed by column id, so a tag follows a renamed column and a renamed
-  table.
+- **`ON TAG`**: a mask matches a column that has any of the DuckLake tags, with exactly the value given after `=`
+  (any value without one). Names and values are compared exactly. A tag on a field of a `STRUCT` column masks the
+  whole column. Tags on tables select no columns.
+- **`ON COLUMN`**: a mask matches the columns with any of these names.
+- **`IN`** narrows a mask to tables; without it, a mask applies to the columns it matches in every table of every
+  catalog. A row filter's `ON` names its tables the same way.
+- **Names are matched like DuckDB names** (case-insensitively) against the table the query resolved, so `USE`, the
+  search path, aliases, quoting and case don't matter. `ALL TABLES IN ...` is resolved at query time, so a table
+  created after the policy is covered.
+- **Tags come from DuckLake's metadata tables**, `ducklake_column_tag` in `__ducklake_metadata_<catalog>`, read for
+  the catalog's latest snapshot on every statement (see [metadata queries](#metadata-queries) for how many queries that
+  takes, and when). A key named `comment` is a DuckLake comment, not a tag. Column tags are keyed by column id, so a
+  tag follows a renamed column and a renamed table, and names in policies refer to the latest snapshot.
 - **Changes from other connections apply to the next query**, including `EXECUTE` of a statement prepared before the
-  change: while policies are set, prepared statements are bound again every time they run.
+  change: while a connection has policies, prepared statements are bound again every time they run.
 - **Time travel uses the latest tags.** `AT (VERSION => n)` and `AT (TIMESTAMP => ...)` read old rows with the tags of
   the latest snapshot, so going back to before a column was tagged doesn't show it in clear. A read
   `AT (TIMESTAMP => ...)` is refused when the snapshot DuckLake reads can't be told: when the times of the catalog's
   snapshots don't increase with their ids (clock skew between writers), or when its schema changed after the snapshot
   the transaction reads (in the transaction, since it started, or since the snapshot the catalog is attached at).
   `AT (VERSION => n)` has no such limit.
-- Catalogs that aren't DuckLake have no tags: only the `columns` and `tables` selectors work there.
+- Catalogs that aren't DuckLake have no tags: `ON TAG` selects nothing there, without an error. Mask their columns by
+  name.
 
 ## Masks
 
-```json
-{
-  "name": "pii",
-  "tag": {
-    "name": "pii",
-    "value": "true"
-  },
-  "by_type": {
-    "VARCHAR": "left(val, 2) || '***'",
-    "JSON": "'\"***\"'",
-    "DECIMAL": "round(val, -3)"
-  },
-  "default": "NULL"
-}
+```sql
+CREATE TEMP MASKING POLICY pii
+  ON TAG pii = 'true'
+  AS (val VARCHAR) -> left(val, 2) || '***',
+     (val JSON)    -> '"***"',
+     (val DECIMAL) -> round(val, -3),
+     (val)         -> NULL;
 ```
 
 - **Name and type don't change.** The mask's result is cast to the column's type. When that cast fails, the query
   fails with an error that names the policy and the column.
-- **`by_type` keys are DuckDB type ids** (`VARCHAR`, `JSON`, `INTEGER`, `DECIMAL`, `TIMESTAMP WITH TIME ZONE`, `LIST`,
-  `STRUCT`, `MAP`, ...), case-insensitive. Parameterized types match by id: `DECIMAL(18,2)` uses `DECIMAL` and
-  `INTEGER[]` uses `LIST`. A `JSON` column uses its `JSON` key, or else its `VARCHAR` key. Other types use `default`.
+- **One overload per type.** The body follows DuckDB's macro syntax: each overload names its parameter, the column's
+  real value, and a DuckDB type id (`VARCHAR`, `JSON`, `INTEGER`, `DECIMAL`, `TIMESTAMP WITH TIME ZONE`, `LIST`,
+  `STRUCT`, `MAP`, ...), case-insensitive and without parameters. Parameterized types match by id: `DECIMAL(18,2)`
+  uses `DECIMAL` and `INTEGER[]` uses `LIST`. A `JSON` column uses its `JSON` overload, or else its `VARCHAR` one.
+  Other types use the overload without a type, or are masked with `NULL` when there is none: a column a mask matches
+  is never left in clear.
+- **Each overload is bound only against columns of its type**, which is why the types are part of the statement and not
+  a `CASE typeof(val)` in one expression: DuckDB binds every branch of a `CASE`, so a `round(val, -3)` branch would
+  fail on a `VARCHAR` column even when it is never taken.
 - **The query behaves as if the table stored the masked values**: projections, `*`, `* EXCLUDE`, `COLUMNS(...)`, the
   row as a struct (`SELECT u FROM t u`, `to_json(u)`), `WHERE`, joins, `GROUP BY`, `ORDER BY`, aggregates, window
   functions, subqueries, CTEs, views (whoever created them), `query()` and `query_table()`, `CREATE TABLE AS`,
   `INSERT ... SELECT`, `COPY ... TO`, `SUMMARIZE` and `stats()`. Nested types and `JSON` are masked as a whole.
-- **Two masks on one column** is an error that names both policies, for any query on that table.
+- **One mask per column: the last one.** When several masks match a column, the one created last applies, and only
+  that one. A mask dropped and created again counts as created last. Since tags are read at query time, which masks
+  match a column can change from one query to the next: the order of creation is what decides between them.
 - **Errors raised by a mask don't show their message**: a failing `CAST` or function would quote the value it read
   (`Could not convert string 'alice@x.io'`). The query fails with an error that names the mask and the column, and
   nothing else. `error()` with a constant message keeps its message, since the policy chose it.
@@ -489,22 +467,29 @@ or type created by the user can't stand in for one.
 
 ## Row filters
 
-A row filter's `filter` is one SQL condition. JSON strings can't span lines, so it is written on one line in the
-setting. Formatted, a filter that shows the documents the principal owns or that an ACL table shares with them reads:
+A row filter's `USING` is one SQL condition. A filter that shows the documents that `ann` owns or that an ACL table
+shares with her reads:
 
 ```sql
-owner = access_policies_principal()
-OR id IN (
-  SELECT doc_id
-  FROM lake.main.acl
-  WHERE reader = access_policies_principal()
-)
+CREATE TEMP ROW FILTER POLICY readable_documents
+  ON lake.main.documents
+  USING (
+    owner = 'ann'
+    OR id IN (
+      SELECT doc_id
+      FROM lake.main.acl
+      WHERE reader = 'ann'
+    )
+  );
 ```
 
-- **A filter is a SQL condition over the table's real values** (not the masked ones), which can call the
-  `access_policies_*` functions and built-in functions, name the table's columns with or without the table's name, and
-  use subqueries (also correlated) over other tables, but not views. Those tables get their own policies inside the
-  subquery.
+- **A filter is a SQL condition over the table's real values** (not the masked ones), which can call built-in
+  functions, name the table's columns with or without the table's name, and use subqueries (also correlated) over
+  other tables, but not views. Those tables get their own policies inside the subquery.
+- **The same filter for every table it names.** A filter over `ALL TABLES IN CATALOG c` names columns that every table
+  of `c` must have: a query on a table without them fails (see [failing closed](#failing-closed)).
+- **No principal attributes.** A filter doesn't depend on who reads: the host writes the principal's values in it
+  (`owner = 'ann'`), or creates one policy per value (one per site, each for the principals of that site).
 - **Several filters on one table are combined with `AND`.**
 - **Filter first, then mask**: the filters decide which rows exist, the masks apply to what is returned.
 - **Hidden rows never affect results**: counts, aggregates, `GROUP BY`, window functions, joins, `EXISTS`, `IN`,
@@ -519,7 +504,7 @@ OR id IN (
 ### The filter is bound on its own
 
 It sees the table's columns, not the columns, CTEs or parameters of the query. Functions (window functions included)
-and types resolve to built-in ones only, so a macro the user creates can't stand in for `access_policies_attribute` or
+and types resolve to built-in ones only, so a macro the user creates can't stand in for `split_part` or
 `row_number`. Tables in its subqueries must be named with their catalog and schema (`lake.main.acl`), not in the
 `temp` or `system` catalogs, so that the search path, `USE` or a temporary table can't change what they refer to.
 `WITH`, table functions, sampling, parameters and the functions described in
@@ -530,24 +515,27 @@ and types resolve to built-in ones only, so a macro the user creates can't stand
 `visible` is an allow-list, as in Snowflake and Databricks: the connection sees what it lists, and everything else
 behaves as if it didn't exist, with the errors DuckDB raises for missing objects.
 
-```json
-{
-  "visible": [
-    {"catalogs": ["memory"]},
-    {"schemas": ["lake.sales"]},
-    {"tables": ["lake.main.customers", "lake.main.orders_view"]},
-    {"tag": {"name": "domain", "value": "sales"}}
-  ]
-}
+It is made of the connection's visibility policies, created before the lock:
+
+```sql
+CREATE TEMP VISIBILITY POLICY analyst_scope
+  ON CATALOG memory,
+     SCHEMA lake.sales,
+     TABLE lake.main.customers, lake.main.orders_view,
+     TAG domain = 'sales';
 ```
+
+Below, `visible` is what the visibility policies of the connection list, together: a connection with several sees
+what any of them lists. `TABLE` lists any entry of a schema by name: table, view, macro, sequence, type. `TAG` lists
+the DuckLake tables and views with that tag.
 
 - **What is visible**: a listed catalog and everything in it; a listed schema, everything in it, and its catalog (not
   the catalog's other schemas); a listed or tagged table, and its schema and catalog (not their other entries). The
   `system` and `temp` catalogs are always visible: built-in functions, and what the session creates in `temp`. A schema
   is *fully visible* when it or its catalog is listed, and *partly visible* when it is only the parent of listed or
   tagged tables. A schema nested in another one is visible only when its catalog is listed.
-- **`visible` alone is a policy**: the connection is restricted, as with masks or row filters. Without `visible`,
-  everything is visible.
+- **A visibility policy alone restricts the connection**, as masks or row filters do. Without one, everything is
+  visible.
 - **A DuckLake table is visible for what it is now**, as policies apply to it: by its name and its tags at the latest
   snapshot, not by the name it has in the snapshot read. A read `AT (VERSION => n)` or `AT (TIMESTAMP => ...)`, or in a
   transaction that started earlier, of a name that was then a table renamed since fails as for a missing table when
@@ -599,7 +587,7 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   check would tell about its rows; `INSERT` into the referenced table is allowed. The refusal itself tells that some
   hidden object depends on the visible one.
 - **The current schema stays visible**: `USE`, `SET schema` and `SET search_path` fail on a hidden catalog or schema
-  as on a missing one, and `SET access_policies` with a `visible` that hides the connection's current schema or an
+  as on a missing one, and a `CREATE` or `DROP` of a visibility policy that hides the connection's current schema or an
   entry of its search path is refused. A host that sets `visible` on a fresh connection whose current schema is
   `memory.main` and doesn't list it runs `USE` first. `RESET schema` and `RESET search_path` are refused when the
   default schema they would go back to is hidden.
@@ -625,11 +613,9 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   that name itself nor create a temporary object that has it.
 - **Refused writes don't name the policies**: a write to a protected table is refused with
   `is refused: policies protect the table`, without the names of the masks and row filters.
-- **The policies are not readable**: `current_setting('access_policies')`, `SHOW access_policies` and
-  `duckdb_settings()` behave as for a setting that doesn't exist, since the policies name the objects that row filters
-  read and that `visible` lists. `EXPLAIN` shows which kinds of policies apply to a table, without their names. The
-  host reads the value from its own connection; `access_policies_principal()` and `access_policies_attribute()` keep
-  working.
+- **The policies are not readable**: `duckdb_access_policies()` is refused, since the policies name the objects that
+  row filters read and that `visible` lists. `EXPLAIN` shows which kinds of policies
+  apply to a table, without their names.
 - **Errors of the extension don't name hidden catalogs**: a path in the data of a hidden DuckLake catalog is refused
   as `in the data of an attached DuckLake catalog`.
 
@@ -693,7 +679,7 @@ What `visible` doesn't hide:
 
 A policy must give the same result for the same row whatever the session does, so its SQL can't call a built-in
 function whose value the session can change or that changes from one call to the next. Every overload of every
-function it calls is checked when the policies are set, and a function the policy calls that isn't a built-in one is
+function it calls is checked when the policy is created, and a function the policy calls that isn't a built-in one is
 refused then. Each time a policy is applied, every function, macro and type that binding it resolves is checked
 again, also in the bodies of built-in macros: it must be a built-in one, so a macro the user creates can't stand in
 for a function they call (a temporary `string_split` for `split_part`). For the same reason a row filter can't read
@@ -737,7 +723,7 @@ succeeds tells whether a hidden row references it.
 
 ## Closing the other paths to the data
 
-In a session with at least one policy (a session with `{}` is not restricted):
+In a session with at least one policy, locked or not (a session without policies is not restricted):
 
 - **DuckLake functions** that return rows, change history, data files or statistics of tables, or that change data,
   are refused (see [the table below](#ducklake-functions)).
@@ -752,8 +738,9 @@ In a session with at least one policy (a session with `{}` is not restricted):
   replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM`
   are refused on a path that holds the data of an attached DuckLake catalog: under its data path, and the schemas,
   tables, data files and delete files that its metadata records at absolute paths elsewhere (such as files registered
-  with `ducklake_add_data_files`). They are refused on the file (and WAL) of any attached database too. So is a
-  directory above a closed path, since directories are read and written recursively.
+  with `ducklake_add_data_files`). They are refused on the file of any attached database too, and on its write-ahead
+  log files (DuckDB's `.wal`, SQLite's `-wal`, `-shm` and `-journal`). So is a directory above a closed path, since
+  directories are read and written recursively.
   - Paths are normalized before the check: file URLs (`file:/`, `file://`, `file://localhost/`), relative paths (also
     against `file_search_path`), `./`, `..`, doubled slashes, case and symbolic links. A path is checked as DuckDB
     opens it, and as read more loosely (surrounding whitespace, backslashes, a scheme that no file system is loaded
@@ -784,8 +771,8 @@ In a session with at least one policy (a session with `{}` is not restricted):
 - **Statements**: `ATTACH`, `DETACH`, `INSTALL`, `LOAD`, `UPDATE EXTENSIONS`, `ALTER DATABASE`, `EXPORT DATABASE`,
   `COPY FROM DATABASE`, `VACUUM`, `ANALYZE`, `CREATE TRIGGER` (trigger bodies run with the privileges of other
   connections), `CREATE SECRET` and `DROP SECRET` (secrets are shared by every connection, and decide where and with
-  which credentials files are read and written), and statements added by parser extensions. `DROP` of an entry kind
-  the extension doesn't know is refused.
+  which credentials files are read and written), and statements added by parser extensions other than the policy
+  statements. `DROP` of an entry kind the extension doesn't know is refused.
 - **Core functions** that read storage directly: `pragma_storage_info` / `PRAGMA storage_info` (minimum and maximum of
   every segment), `duckdb_table_sample` and `seq_scan`.
 - **`PRAGMA disable_checkpoint_on_shutdown` and `PRAGMA enable_checkpoint_on_shutdown`**: they change the
@@ -894,8 +881,8 @@ With `visible`, the boundary names the table and the kinds of policies that appl
 
 ## Performance
 
-- **No overhead without policies.** A connection that hasn't set `access_policies`, or set it to `{}`, runs no extra
-  query and gets the same plans as without the extension.
+- **No overhead without policies.** A connection without policies, locked or not, runs no extra query and gets the
+  same plans as without the extension.
 - **Plain plans when nothing matches.** A table no policy matches, and a query that reads no masked column of a table
   that only masks protect, get the same plan as without the extension. For a DuckLake table, telling that still takes
   the [tags query](#metadata-queries).
@@ -915,7 +902,8 @@ With `visible`, the boundary names the table and the kinds of policies that appl
 ### Metadata queries
 
 The extension reads DuckLake's metadata through a connection of its own, one per connection with policies. That
-connection is opened the first time it is needed, and pins its settings then (6 `SET SESSION` statements, once). Nothing
+connection is opened the first time it is needed, and pins its search path then (one `SET SESSION`, which
+`lock_configuration` allows); its SQL spells out collations and sort orders, so global settings don't change it. Nothing
 read from the metadata is kept from one statement to the next, so that a tag changed by another connection applies to
 the next statement.
 
@@ -930,8 +918,8 @@ A connection with policies runs, for each statement:
 | `PREPARE`, then `EXECUTE` | `PREPARE` as above, and every `EXECUTE` again, since prepared statements are bound again each time they run |
 | gives a path to a file function, `COPY` or `profiling_output` | two **path queries** per attached DuckLake catalog, once per statement however many paths it gives: the catalog's data path (`ducklake_settings`), and the absolute paths its metadata records |
 
-A policy can match a catalog when it has a `tag` selector (any DuckLake catalog), or when its `columns` or `tables`
-selector names that catalog. With only `columns` and `tables` selectors, catalogs they don't name are never queried.
+A policy can match a catalog when it is a mask without `IN` (any DuckLake catalog), or when its `IN` or `ON` names
+that catalog. When every mask has an `IN`, catalogs that no policy names are never queried.
 
 With `visible`, a statement also runs one **entries query** per DuckLake catalog that is partly visible or that a
 `tag` selector can select from, the first time it resolves a name or lists objects in it: the tables and views the
@@ -940,7 +928,7 @@ visible schema runs one more tags query for it, when its name is resolved. Catal
 `visible`.
 
 The tags query is one SQL statement over the metadata tables of the catalog (`ducklake_snapshot`, `ducklake_schema`,
-`ducklake_table`, `ducklake_column`, `ducklake_tag` and `ducklake_column_tag`). On a metadata catalog stored in a local
+`ducklake_table`, `ducklake_column` and `ducklake_column_tag`). On a metadata catalog stored in a local
 DuckDB file, it adds about 13 ms to each statement that reads a DuckLake table, whether a tag matches or not. That
 barely changes with the size of the catalog (measured from 2 to 6,000 snapshots and 20,000 columns). With a metadata
 catalog on a remote database (PostgreSQL, MySQL), each query is also a round trip to it.
@@ -956,7 +944,6 @@ The query fails rather than returning unprotected data when:
 - a row filter doesn't bind (for example after a column it uses was dropped), reads its own table, or fails when it
   runs (without the message of the error, which could quote a value);
 - a mask fails when it runs (without the message of the error either);
-- two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a
   table or column that was dropped since), or the transaction changed the schema of the DuckLake catalog; with
   `visible`, the tables and views that can't be told apart are hidden;
@@ -965,23 +952,27 @@ The query fails rather than returning unprotected data when:
 
 ## Limitations
 
-- **The policies are visible to the session** unless it has `visible`: `current_setting('access_policies')` returns
-  the JSON, including the mask expressions. Don't put secrets in them.
+- **The policies are visible to the session** unless it has a visibility policy: `duckdb_access_policies()` lists them,
+  including the SQL of masks and filters. Don't put secrets in them.
 - **Only the data files and database files are closed.** Other files stay readable and writable; use
   `enable_external_access`, `allowed_directories` and `lock_configuration` on the host side for those.
 - **Masks and filters can only call built-in functions**, not macros or functions of other catalogs, and not those
-  that depend on the session or change from call to call. Use `access_policies_attribute` to make them depend on the
-  principal.
+  that depend on the session or change from call to call. They don't depend on the principal: the host writes
+  the principal's values into the policies it creates.
 - **Tables that row filters read should not be writable by the session**: a filter such as
   `id IN (SELECT user_id FROM lake.main.acl ...)` trusts `lake.main.acl`. Protect such tables with a policy of the
   session (protected tables are read-only) or keep them in a catalog the session can't write.
 - **Row filters can't use generated columns** (the scan doesn't read them), views, `WITH`, table functions or
   sampling; tables in their subqueries must be fully qualified.
-- **A DuckLake table is found by its name at the snapshot the transaction reads**, and its tags and names at the
-  latest snapshot: a table renamed or replaced by another connection during the transaction keeps the policies of the
-  table the transaction reads. A transaction that changes the schema of a DuckLake catalog (creates, alters or drops
-  anything in it) can't read the catalog's tables until it commits, since its changes are not in the metadata yet.
-  Time travel to a table or column that no longer exists at the latest snapshot is refused.
+- **DuckLake catalogs that a policy can match must be attached read-only**: while policies are set, the tables of
+  such a catalog attached read-write are refused, writes to them included. A mask without `IN` can match every DuckLake
+  catalog.
+  With visibility policies, the tables and views of a DuckLake catalog attached read-write are never visible by tag,
+  nor by name in a schema that is only partly visible: their metadata isn't read, so they are hidden, as missing ones.
+- **A DuckLake table is found by its name at the snapshot the transaction reads**, as DuckLake's
+  `ducklake_current_snapshot()` reports it, and its tags and names at the latest snapshot: a table renamed or replaced
+  by another connection during the transaction keeps the policies of the table the transaction reads. Time travel to
+  a table or column that no longer exists at the latest snapshot is refused.
 - **Rows inlined by DuckLake** live in the metadata catalog, which is refused; DuckLake still reads them for queries
   on the table.
 - **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks of each kind. If loading
@@ -998,7 +989,11 @@ The query fails rather than returning unprotected data when:
   rows that could match, hidden ones included: a session can find the range of the values of a column that way, not
   the rows. A mask is not affected: the query's filters see masked values. Don't rely on row filters to keep the
   range of a column secret from a session that can time its queries.
-- **Prepared statements** are bound again on every `EXECUTE` while policies are set, so that tag changes apply.
+- **Policy statements are not transactional**: a `CREATE` or `DROP` of a policy takes effect when it runs, and a
+  `ROLLBACK` doesn't undo it. Policies live for the connection only: nothing is stored, and every new connection starts
+  without any.
+- **Prepared statements** are bound again on every `EXECUTE` while the connection has policies, so that tag and
+  policy changes apply.
 - **Views and view columns have no tags of their own**: a view is protected through the tables it reads.
 
 ## Development
@@ -1030,10 +1025,10 @@ columns by writing to its metadata tables.
 
 | File | Covers |
 |---|---|
-| `a_configuration.test` | the setting: validation, latching, scopes, the functions |
-| `b_masking.test`, `b_masking_policies.test` | masks: tags, selectors, types, query shapes, time travel, renames, refusals |
-| `c_row_filters.test`, `c_row_filters_policies.test` | row filters: tags, selectors, AND, filter before mask, hidden rows, subqueries, refusals |
-| `d_writes.test` | writes and DDL on protected and unprotected tables |
+| `a_configuration.test` | the policy statements: syntax, validation, `DROP`, the lock, `duckdb_access_policies()` |
+| `b_masking.test`, `b_masking_policies.test` | masks: tags, column names, overloads, query shapes, time travel, renames, refusals |
+| `c_row_filters.test`, `c_row_filters_policies.test` | row filters: tables, AND, filter before mask, hidden rows, subqueries, refusals |
+| `d_writes.test` | writes and DDL on protected and unprotected tables; DuckLake catalogs a policy can match, attached read-write, refused |
 | `e_closed_paths.test` | DuckLake functions, metadata catalogs, data files, statements, optimizer settings |
 | `e_closed_path_aliases.test` | other names of a closed path: file URLs, symbolic links under a glob (through `test/links/tempdir`), paths as DuckDB reads them, firmlinks on macOS |
 | `f_performance.test` | plain plans when nothing matches, EXPLAIN, pushdown |
@@ -1041,28 +1036,32 @@ columns by writing to its metadata tables.
 | `h_snapshots.test` | tables resolved at the snapshot the transaction reads, renames, time zones of `AT (TIMESTAMP)` |
 | `i_time_travel.test` | `AT (TIMESTAMP)` reads refused when the snapshot DuckLake reads can't be told |
 | `j_metadata_connection.test` | macros, global settings and secrets don't change how the metadata is read |
-| `k_visibility.test` | `visible`: validation, visible objects working, policies reading hidden tables |
+| `k_visibility.test` | visibility policies: validation, the union of several, visible objects working, policies reading hidden tables |
 | `k_visibility_lookups.test` | `visible`: every way to name a hidden object fails as for a missing one (each hidden case next to the same missing case), without suggestions |
-| `k_visibility_listings.test` | `visible`: catalog listings, table functions, the policies' own setting |
+| `k_visibility_listings.test` | `visible`: catalog listings and table functions |
 | `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
 | `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path`, `RESET` |
 | `k_visibility_paths.test` | `visible`: names resolved only once bound (computed strings, macro parameters, types in strings), objects of the host that use hidden ones, listings however reached, plans, profiles and JSON errors |
 | `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, a catalog and a schema of the same name, replacement names that can't be guessed, `make_type` |
-| `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
+| `k_visibility_selectors.test` | `visible`: `TABLE` listing any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
 | `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
 | `k_visibility_other_lookups.test` | `visible`: the lookups that the binder of the statement doesn't make: sequences in the parameters of `EXECUTE`, the arguments of `PRAGMA` and index expressions, `index_key`, the owner of `ALTER SEQUENCE ... OWNED BY`; every scalar function of the build is on the reviewed list |
 | `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |
 | `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files, time travel and transactions to a table renamed since |
+| `k_locked_configuration.test` | a host that locks the configuration: policies set, locked and enforced under `lock_configuration` |
+
+The tests keep DuckLake's metadata in SQLite (vendored as the `sqlite_scanner` submodule), attached twice on the same
+metadata: `lake_rw` read-write, where the setup and connections without policies write data and tags, and `lake`
+read-only, which sessions with policies read. A DuckDB metadata file can't be attached twice in one database.
 
 ### Layout
 
 | Path | Contents |
 |---|---|
-| `src/config/` | the setting: parsing and validating the JSON, checking the SQL of policies and what it may use from the catalog |
-| `src/enforcement/` | applying the policies to each statement: finding the policies of each table, binding masks, wrapping scans in secure views, keeping values out of policy errors |
+| `src/config/` | the policies: the `CREATE TEMP ... POLICY` statements and `duckdb_access_policies()`, checking the SQL of policies and what it may use from the catalog |
+| `src/enforcement/` | the policies and lock of each connection, and applying them to each statement: finding the policies of each table, binding masks, wrapping scans in secure views, keeping values out of policy errors |
 | `src/guards/` | what a connection with policies may not do: statements, writes and DDL, closed paths, the rules for table functions and settings |
 | `src/ducklake/` | reading tags, ids and data paths from DuckLake's metadata, through a connection of its own |
-| `src/functions/` | `access_policies_principal()` and `access_policies_attribute()` |
 | `src/common/` | error messages, and the `access_policies_*_rules()` listings |
 | `src/extension/` | the extension's entry point |
 
@@ -1072,8 +1071,8 @@ See [docs/UPDATING.md](docs/UPDATING.md) for moving to new DuckDB and DuckLake v
 
 Bug reports, questions and pull requests are welcome on
 [GitHub](https://github.com/altertable-ai/duckdb-access_policies/issues). If you find a way to read data that a policy
-should hide, please report it privately rather than in a public issue. A good bug report includes the value of
-`access_policies`, the statements that set up the tables (and tags), and the query. Pull requests should come with
+should hide, please report it privately rather than in a public issue. A good bug report includes the policy
+statements, the statements that set up the tables (and tags), and the query. Pull requests should come with
 sqllogictest coverage for any behavior change (see [development](#development)) and pass `make format-check` and
 `make tidy-check`.
 

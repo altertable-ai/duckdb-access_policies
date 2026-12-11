@@ -1,60 +1,148 @@
 # name: test/sql/a_configuration.test
-# description: A. The access_policies setting and the principal functions
+# description: A. The policy statements, the lock and duckdb_access_policies()
 # group: [sql]
 
 include test/sql/setup/ducklake_users.test_template
 
-# A1: without the setting, nothing is masked
+# A1: without policies, nothing is masked
 query II
 SELECT email, age FROM lake.users WHERE id = 1
 ----
 alice@x.io	31
 
-# A2: invalid values are rejected and leave the setting unset
-statement error
-SET access_policies = 'not json'
+query I
+SELECT count(*) FROM duckdb_access_policies()
 ----
-access_policies
+0
+
+# A2: the statements are those of the grammar extension "access_policies", which a connection activates
+statement error
+CREATE TEMP MASKING POLICY m ON TAG pii AS (val) -> NULL
+----
+<REGEX>:.*Parser Error: syntax error at or near "MASKING".*
+
+query II
+SELECT name, active FROM duckdb_grammar_extensions() WHERE name = 'access_policies'
+----
+access_policies	false
+
+statement ok
+SET active_grammar_extensions = ['access_policies']
+
+query II
+SELECT name, active FROM duckdb_grammar_extensions() WHERE name = 'access_policies'
+----
+access_policies	true
+
+# invalid statements are rejected and create nothing
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "default": "NULL"}]}$$
+CREATE MASKING POLICY m ON TAG pii AS (val) -> NULL
 ----
-selector
+<REGEX>:.*CREATE MASKING POLICY: policies only live for the connection: write CREATE TEMP.*
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}}, {"name": "a", "tag": {"name": "y"}}]}$$
+CREATE TEMP MASKING POLICY m AS (val) -> NULL
 ----
-duplicate
+<REGEX>:.*syntax error at or near "AS".*
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}, "columns": ["memory.main.t.c"]}]}$$
+CREATE TEMP MASKING POLICY m ON users.email AS (val) -> NULL
 ----
-selector
+<REGEX>:.*syntax error at or near "users".*
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}, "colour": "red"}]}$$
+CREATE TEMP MASKING POLICY m ON COLUMN users.email AS (val) -> NULL
 ----
-colour
+<REGEX>:.*a column is named without its table, which IN names.*
 
 statement error
-SET access_policies = $${"row_filters": [{"name": "f", "tables": ["memory.main.t"]}]}$$
+CREATE TEMP MASKING POLICY m ON COLUMN email IN main.users AS (val) -> NULL
 ----
-filter
+<REGEX>:.*a table must be named with its catalog and schema: catalog.schema.table.*
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "columns": ["main.t.c"]}]}$$
+CREATE TEMP MASKING POLICY m ON COLUMN email IN ALL TABLES IN SCHEMA main AS (val) -> NULL
 ----
-access_policies
+<REGEX>:.*a schema must be named with its catalog: catalog.schema.*
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}, "by_type": {"NOT_A_TYPE": "NULL"}}]}$$
+CREATE TEMP MASKING POLICY m ON COLUMN email IN ALL TABLES IN CATALOG lake.main AS (val) -> NULL
 ----
-NOT_A_TYPE
+<REGEX>:.*a catalog name has a single part.*
 
 statement error
-SET access_policies = $${"masks": [{"name": "a", "tag": {"name": "x"}}], "row_filters": [{"name": "a", "tables": ["memory.main.t"], "filter": "true"}]}$$
+CREATE TEMP MASKING POLICY m ON COLUMN email
 ----
-duplicate
+<REGEX>:.*syntax error at or near.*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS val -> NULL
+----
+<REGEX>:.*syntax error at or near "val".*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val VARCHAR) ->
+----
+<REGEX>:.*syntax error at or near.*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val DECIMAL(18, 2)) -> NULL
+----
+<REGEX>:.*an overload names a type id, such as DECIMAL or LIST, without parameters.*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val NOT_A_TYPE) -> NULL
+----
+<REGEX>:.*masking policy "m": unknown type "NOT_A_TYPE".*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val VARCHAR) -> 'a', (val varchar) -> 'b'
+----
+<REGEX>:.*masking policy "m" has more than one overload for type VARCHAR.*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> 'a', (v) -> 'b'
+----
+<REGEX>:.*masking policy "m" has more than one overload for every other type.*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> 'a' 'b' 'c'
+----
+<REGEX>:.*syntax error at or near "'b'".*
+
+statement error
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> 'a' extra
+----
+<REGEX>:.*syntax error at or near "extra".*
+
+statement error
+CREATE TEMP ROW FILTER POLICY f ON lake.main.users
+----
+<REGEX>:.*syntax error at or near.*
+
+statement error
+CREATE TEMP ROW FILTER POLICY f ON lake.main.users USING id = 1
+----
+<REGEX>:.*syntax error at or near "id".*
+
+statement error
+CREATE TEMP ROW FILTER POLICY f ON TAG scope USING (true)
+----
+<REGEX>:.*syntax error at or near "scope".*
+
+statement error
+CREATE TEMP ROW FILTER POLICY f ON lake.main.users USING (id = 1) extra
+----
+<REGEX>:.*syntax error at or near "extra".*
+
+statement error
+DROP MASKING POLICY missing
+----
+<REGEX>:.*there is no masking policy named "missing".*
+
+statement ok
+DROP MASKING POLICY IF EXISTS missing
 
 query I
 SELECT email FROM lake.users WHERE id = 1
@@ -62,139 +150,281 @@ SELECT email FROM lake.users WHERE id = 1
 alice@x.io
 
 query I
-SELECT access_policies_principal() IS NULL
+SELECT count(*) FROM duckdb_access_policies()
 ----
-true
+0
 
-# A3: the setting latches
+# A3: a policy applies from the statement after the one that creates it, and is listed
 statement ok
-SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
-  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+CREATE TEMP MASKING POLICY pii
+  ON TAG pii = 'true'
+  AS (val VARCHAR) -> 'PII_MASKED',
+     (val JSON)    -> '"PII_MASKED"',
+     (val)         -> NULL
+
+query II
+SELECT email, age FROM lake.users WHERE id = 1
+----
+PII_MASKED	NULL
+
+query IIII
+SELECT * FROM duckdb_access_policies()
+----
+pii	MASKING	TAG pii = 'true'	(val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"', (val) -> NULL
+
+# policy names are unique across both kinds, compared case-insensitively
+statement error
+CREATE TEMP ROW FILTER POLICY PII ON lake.main.users USING (true)
+----
+<REGEX>:.*a policy named "PII" already exists.*
+
+# a DROP names the kind of the policy
+statement error
+DROP ROW FILTER POLICY pii
+----
+<REGEX>:.*there is no row filter policy named "pii".*
+
+# policy statements are not refused by the policies themselves
+statement ok
+CREATE TEMP ROW FILTER POLICY "Own Country" ON lake.main.users, ALL TABLES IN SCHEMA lake.other_schema USING (country = 'FR')
+
+query II
+SELECT id, email FROM lake.users ORDER BY id
+----
+1	PII_MASKED
+3	PII_MASKED
+
+query III
+SELECT policy_name, policy_type, target FROM duckdb_access_policies() ORDER BY ALL
+----
+Own Country	ROW FILTER	lake.main.users, ALL TABLES IN SCHEMA lake.other_schema
+pii	MASKING	TAG pii = 'true'
+
+statement ok
+DROP ROW FILTER POLICY "own country"
+
+query I
+SELECT count(*) FROM lake.users
+----
+3
+
+# a policy restricts the connection as soon as it exists: ATTACH is refused before the lock
+statement error
+ATTACH ':memory:' AS other
+----
+<REGEX>:.*access_policies: ATTACH is refused while policies are set.*
+
+# and so is changing the grammar, which the policy statements and the queries are parsed with
+statement error
+SET active_grammar_extensions = []
+----
+<REGEX>:.*access_policies: SET active_grammar_extensions is refused while policies are set.*
+
+# a statement prepared before a policy was dropped or created is planned again with the current policies
+statement ok
+PREPARE read_email AS SELECT email FROM lake.users WHERE id = 1
+
+query I
+EXECUTE read_email
+----
+PII_MASKED
+
+statement ok
+DROP MASKING POLICY pii
+
+query I
+EXECUTE read_email
+----
+alice@x.io
+
+statement ok
+CREATE TEMP MASKING POLICY pii ON TAG pii AS (val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"'
+
+query I
+EXECUTE read_email
+----
+PII_MASKED
+
+# A4: the lock refuses every policy statement, and itself
+statement ok
+SET lock_access_policies = true
 
 statement error
-SET access_policies = '{}'
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> NULL
 ----
-access_policies
+<REGEX>:.*access_policies: CREATE MASKING POLICY is refused: the policies of this connection are locked \(lock_access_policies\).*
 
 statement error
-SET SESSION access_policies = '{}'
+CREATE TEMP ROW FILTER POLICY f ON lake.main.users USING (true)
 ----
-access_policies
+<REGEX>:.*access_policies: CREATE ROW FILTER POLICY is refused: the policies of this connection are locked.*
 
 statement error
-RESET access_policies
+DROP MASKING POLICY pii
 ----
-access_policies
+<REGEX>:.*access_policies: DROP MASKING POLICY is refused: the policies of this connection are locked.*
 
 statement error
-SET GLOBAL access_policies = '{}'
+DROP MASKING POLICY IF EXISTS pii
 ----
-access_policies
+<REGEX>:.*access_policies: DROP MASKING POLICY is refused: the policies of this connection are locked.*
+
+statement error
+SET lock_access_policies = false
+----
+<REGEX>:.*"lock_access_policies" is set for this connection and cannot be changed or reset.*
+
+statement error
+SET SESSION lock_access_policies = false
+----
+lock_access_policies
+
+statement error
+RESET lock_access_policies
+----
+lock_access_policies
+
+statement error
+SET GLOBAL lock_access_policies = false
+----
+lock_access_policies
 
 query I
 SELECT email FROM lake.users WHERE id = 1
 ----
 PII_MASKED
 
-# A4: the principal functions read the latched value, and SET VARIABLE doesn't change them
-query II
-SELECT access_policies_principal(), access_policies_attribute('country')
+query I
+SELECT count(*) FROM duckdb_access_policies()
 ----
-svc_mcp	FR
+1
 
-statement ok
-SET VARIABLE country = 'US'
-
-query II
-SELECT access_policies_attribute('country'), access_policies_attribute('missing') IS NULL
-----
-FR	true
-
-# A5: a connection without the setting still sees real values
+# A5: a connection without policies still sees real values, and its own policies only
 query I con2
 SELECT email FROM lake.users WHERE id = 1
 ----
 alice@x.io
 
 query I con2
-SELECT access_policies_principal() IS NULL
+SELECT count(*) FROM duckdb_access_policies()
 ----
-true
+0
 
-# A6: '{}' is valid, masks nothing, and latches
+# A6: a connection locked without policies is not restricted, and cannot create any
 statement ok con3
-SET access_policies = '{}'
+SET lock_access_policies = true
 
 query I con3
 SELECT email FROM lake.users WHERE id = 1
 ----
 alice@x.io
 
-statement error con3
-SET access_policies = '{"masks": []}'
-----
-access_policies
+statement ok con3
+SET active_grammar_extensions = ['access_policies']
 
-# SET GLOBAL is refused even before the setting is latched, and leaves it unset
-statement error con4
-SET GLOBAL access_policies = '{}'
+statement error con3
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> NULL
 ----
-access_policies
+<REGEX>:.*CREATE MASKING POLICY is refused: the policies of this connection are locked.*
+
+# a whole script runs as one query, grammar activation included, and SET lock_access_policies = false before the
+# lock changes nothing
+statement ok con_script
+SET active_grammar_extensions = ['access_policies'];
+SET lock_access_policies = false;
+CREATE TEMP MASKING POLICY email_mask ON COLUMN email IN lake.main.users AS (val) -> 'hidden';
+CREATE TEMP ROW FILTER POLICY first_two ON ALL TABLES IN CATALOG lake USING (id < 3);
+SET lock_access_policies = true;
+
+query II con_script
+SELECT id, email FROM lake.users ORDER BY id
+----
+1	hidden
+2	hidden
+
+statement error con_script
+DROP ROW FILTER POLICY first_two
+----
+locked
+
+# SET GLOBAL is refused even before the lock, and leaves the connection unlocked
+statement error con4
+SET GLOBAL lock_access_policies = true
+----
+lock_access_policies
+
+statement ok con4
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con4
+CREATE TEMP MASKING POLICY m ON COLUMN email IN lake.main.users AS (val) -> 'x'
 
 query I con4
 SELECT email FROM lake.users WHERE id = 1
 ----
-alice@x.io
+x
 
 # A7: policy SQL cannot call functions whose value the user of the connection can change: through the session
 # (variables, settings, the current schema, the query text) or by calling them again (random, sequences)
-statement error con_fn0
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_query()"}]}$$
+statement ok con_fn
+SET active_grammar_extensions = ['access_policies']
+
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> current_query()
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_query.*
+<REGEX>:.*Invalid Input Error: access_policies: masking policy "m" cannot call current_query.*
 
-statement error con_fn1
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_schema()"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> current_schema()
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_schema.*
+<REGEX>:.*masking policy "m" cannot call current_schema.*
 
-statement error con_fn2
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "getenv('HOME')"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> getenv('HOME')
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" (cannot call|calls function) getenv.*
+<REGEX>:.*masking policy "m" (cannot call|calls function) getenv.*
 
-statement error con_fn3
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_setting('TimeZone')"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> current_setting('TimeZone')
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_setting.*
+<REGEX>:.*masking policy "m" cannot call current_setting.*
 
-statement error con_fn4
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "nextval('s')"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val) -> nextval('s')
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call nextval.*
+<REGEX>:.*masking policy "m" cannot call nextval.*
 
-statement error con_fn5
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "random()::VARCHAR"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val VARCHAR) -> random()::VARCHAR
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call random.*
+<REGEX>:.*masking policy "m" cannot call random.*
 
-statement error con_fn6
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "uuid()::VARCHAR"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val VARCHAR) -> uuid()::VARCHAR
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call uuid.*
+<REGEX>:.*masking policy "m" cannot call uuid.*
 
-statement error con_fn7
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "current_database()"}]}$$
+statement error con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email AS (val VARCHAR) -> current_database()
 ----
-<REGEX>:.*Invalid value.*access_policies.*mask "m" cannot call current_database.*
+<REGEX>:.*masking policy "m" cannot call current_database.*
 
-# date and time functions, error() and the policy functions are allowed
-statement ok con_fn_ok
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"],
-  "default": "CASE WHEN now() > TIMESTAMP '2000-01-01' THEN md5(val || coalesce(access_policies_attribute('salt'), '')) ELSE error('clock') END"}]}$$
+statement error con_fn
+CREATE TEMP ROW FILTER POLICY f ON lake.main.users USING (id = getvariable('id'))
+----
+<REGEX>:.*row filter policy "f" cannot call getvariable.*
 
-query I con_fn_ok
+query I con_fn
+SELECT count(*) FROM duckdb_access_policies()
+----
+0
+
+# date and time functions and error() are allowed; the parameter can have any name
+statement ok con_fn
+CREATE TEMP MASKING POLICY m ON COLUMN email IN lake.main.users
+  AS (v VARCHAR) -> CASE WHEN now() > TIMESTAMP '2000-01-01' THEN md5(v) ELSE error('clock') END
+
+query I con_fn
 SELECT email = md5('alice@x.io') FROM lake.users WHERE id = 1
 ----
 true
@@ -202,7 +432,10 @@ true
 # A8: a connection with policies can only change the settings known to leave the policies unchanged, for its own
 # session
 statement ok con_set
-SET access_policies = $${"masks": [{"name": "m", "columns": ["lake.main.users.email"], "default": "'hidden'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_set
+CREATE TEMP MASKING POLICY m ON COLUMN email IN lake.main.users AS (val) -> 'hidden'
 
 statement error con_set
 SET default_collation = 'NOCASE'
@@ -266,6 +499,9 @@ SET VARIABLE anything = 1
 
 statement ok con_set
 RESET SESSION enable_optimizer
+
+statement ok con_set
+SET lock_access_policies = true
 
 query II con_set
 SELECT setting_name, checks_paths FROM access_policies_setting_rules() WHERE setting_name LIKE 'profiling%' ORDER BY ALL

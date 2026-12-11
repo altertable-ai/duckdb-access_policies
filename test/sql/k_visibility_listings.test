@@ -125,7 +125,10 @@ vis	NULL
 
 # a constraint that names a hidden table is hidden: here, the foreign key of a visible table
 statement ok con_fk
-SET access_policies = '{"visible": [{"tables": ["memory.main.fk_child"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_fk
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.fk_child
 
 query II con_fk
 SELECT table_name, constraint_type FROM duckdb_constraints() ORDER BY ALL

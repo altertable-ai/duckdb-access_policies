@@ -86,6 +86,10 @@ CREATE TABLE memory.main.fk_child(pid INTEGER REFERENCES memory.main.fk_parent(i
 # con_v sees memory.main.customers, the view memory.main.v_secret and the whole schema memory.vis. Not memory.main.secret,
 # memory.main.acl (which the row filter of customers reads), the schema memory.hid, nor the catalog hiddendb
 statement ok con_v
-SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.v_secret"]},
-                                     {"schemas": ["memory.vis"]}],
-  "row_filters": [{"name": "acl", "tables": ["memory.main.customers"], "filter": "id IN (SELECT id FROM memory.main.acl)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_v
+CREATE TEMP ROW FILTER POLICY acl ON memory.main.customers USING (id IN (SELECT id FROM memory.main.acl))
+
+statement ok con_v
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.customers, memory.main.v_secret, SCHEMA memory.vis

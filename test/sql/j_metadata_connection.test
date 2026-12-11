@@ -12,8 +12,10 @@ EXECUTE tag_column('users', 'email', 'pii', 'true')
 # J1: macros in the default database, which every connection sees, cannot stand in for the functions of the metadata
 # query (max picks the latest snapshot, where the tag is)
 statement ok con1
-SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con1
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED'
 
 statement ok con1
 CREATE MACRO memory.main.max(x) AS least(system.main.max(x), 1)
@@ -57,8 +59,10 @@ statement ok con2
 SET GLOBAL default_collation = 'nocase'
 
 statement ok con3
-SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con3
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED'
 
 query II con3
 SELECT id, email FROM lake.users ORDER BY id ASC LIMIT 1
@@ -89,6 +93,13 @@ ATTACH 'ducklake:secret_lake' AS secret_lake
 
 statement ok con2
 CREATE TABLE secret_lake.t AS SELECT 'secret' AS a
+
+# attached again read-only, as the session reads it: its metadata, a DuckDB file, can't be attached twice
+statement ok con2
+DETACH secret_lake
+
+statement ok con2
+ATTACH 'ducklake:secret_lake' AS secret_lake (READ_ONLY)
 
 statement error con1
 SELECT count(*) FROM secret_metadata.ducklake_snapshot
@@ -123,6 +134,13 @@ FROM named_metadata.lake_meta.ducklake_table t
 JOIN named_metadata.lake_meta.ducklake_column c ON c.table_id = t.table_id AND c.column_name = 'email',
      (SELECT max(snapshot_id) AS snapshot_id FROM named_metadata.lake_meta.ducklake_snapshot) s
 WHERE t.table_name = 't'
+
+statement ok con2
+DETACH named_lake
+
+statement ok con2
+ATTACH 'ducklake:{DATA_PATH}/{BASE_TEST_NAME}_named.db' AS named_lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_named',
+    METADATA_CATALOG 'Named_Metadata', METADATA_SCHEMA 'lake_meta', READ_ONLY)
 
 query I con1
 SELECT email FROM named_lake.t

@@ -9,3 +9,7 @@
 [submodule "ducklake"]
 	path = ducklake
 	url = https://github.com/duckdb/ducklake
+[submodule "sqlite_scanner"]
+	path = sqlite_scanner
+	url = https://github.com/altertable-ai/duckdb-sqlite
+	branch = altertable-v2.0-cyanoptera

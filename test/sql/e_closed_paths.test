@@ -6,7 +6,7 @@ include test/sql/setup/ducklake_users.test_template
 
 # small inserts are inlined into the metadata: write them out as data files
 statement ok
-CALL ducklake_flush_inlined_data('lake')
+CALL ducklake_flush_inlined_data('lake_rw')
 
 # the data files exist, and a connection without policies can read them
 query I con2
@@ -15,9 +15,10 @@ SELECT count(*) > 0 FROM glob('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
 true
 
 statement ok
-SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
-  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"'
 
 # direct reads of the data files, through globs, relative paths, "./", doubled slashes and case
 statement error
@@ -166,21 +167,36 @@ SELECT * FROM memory.main.read_it('{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet')
 ----
 access_policies
 
-# the metadata database file and its WAL are closed too
+# the metadata database file and SQLite's write-ahead log and shared memory files are closed too
 statement error
-SELECT * FROM read_blob('{DUCKLAKE_CONNECTION}')
+SELECT * FROM read_blob('{METADATA_PATH}')
 ----
 <REGEX>:.*access_policies.*attached database.*
 
 statement error
-SELECT * FROM read_blob('{DUCKLAKE_CONNECTION}.wal')
+SELECT * FROM read_blob('{METADATA_PATH}-wal')
 ----
-access_policies
+<REGEX>:.*access_policies.*attached database.*
 
 statement error
-SELECT * FROM read_duckdb('{DUCKLAKE_CONNECTION}', table_name := 'ducklake_column_tag')
+SELECT * FROM read_blob('{METADATA_PATH}-shm')
 ----
-access_policies
+<REGEX>:.*access_policies.*attached database.*
+
+statement error
+SELECT * FROM sqlite_scan('{METADATA_PATH}', 'ducklake_column_tag')
+----
+<REGEX>:.*access_policies.*sqlite_scan.*attached database.*
+
+statement error
+SELECT * FROM sqlite_query('{METADATA_PATH}', 'SELECT * FROM ducklake_column_tag')
+----
+<REGEX>:.*access_policies.*sqlite_query.*attached database.*
+
+statement error
+CALL sqlite_attach('{METADATA_PATH}')
+----
+<REGEX>:.*access_policies.*sqlite_attach is refused.*
 
 # writing into the data path is refused
 statement error
@@ -405,7 +421,7 @@ USE memory
 
 # ATTACH, DETACH, INSTALL and LOAD
 statement error
-ATTACH '{DUCKLAKE_CONNECTION}' AS raw_metadata
+ATTACH '{METADATA_PATH}' AS raw_metadata (TYPE sqlite)
 ----
 <REGEX>:.*access_policies.*ATTACH.*
 
@@ -521,7 +537,7 @@ SELECT * FROM read_parquet(['{DATA_PATH}/{BASE_TEST_NAME}/**/*.parquet'::VARIANT
 <REGEX>:.*access_policies.*read_parquet is refused.*VARIANT.*
 
 statement error
-SELECT * FROM read_blob('{DUCKLAKE_CONNECTION}'::VARIANT)
+SELECT * FROM read_blob('{METADATA_PATH}'::VARIANT)
 ----
 <REGEX>:.*access_policies.*read_blob is refused.*VARIANT.*
 
@@ -546,7 +562,7 @@ statement ok con2
 COPY (SELECT 42 AS i) TO '{TEST_DIR}/e_closed_paths_external.parquet'
 
 statement ok con2
-CALL ducklake_add_data_files('lake', 'other', '{TEST_DIR}/e_closed_paths_external.parquet')
+CALL ducklake_add_data_files('lake_rw', 'other', '{TEST_DIR}/e_closed_paths_external.parquet')
 
 statement error
 SELECT * FROM read_parquet('{TEST_DIR}/e_closed_paths_external.parquet')

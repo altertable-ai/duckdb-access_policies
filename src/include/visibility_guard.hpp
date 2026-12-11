@@ -47,8 +47,7 @@ struct BindState {
 };
 
 //! Before the statement binds: installs the lookups that hide entries, replaces the hidden names by missing ones
-//! (HiddenNames), binds the definition of a new view or table with the lookups that hide entries, and hides the
-//! policies' own setting from SHOW
+//! (HiddenNames), and binds the definition of a new view or table with the lookups that hide entries
 void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &statement);
 //! Once the statement is bound and its plan checked: refuses a statement that DuckDB bound with lookups of its own
 //! where nothing hides entries, writes the hidden names back into what the statement stores as it is written, then

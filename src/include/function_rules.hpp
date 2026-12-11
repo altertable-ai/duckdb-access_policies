@@ -71,8 +71,6 @@ enum class VisibleRuleKind : uint8_t {
 	UNAFFECTED,
 	//! A catalog listing: it keeps the rows of visible objects
 	LISTING,
-	//! It reads settings: the policies' own setting is hidden, as an unknown one
-	OWN_SETTING,
 	//! Its first argument is the name of a table, which the function looks up outside the binder
 	NAME_ARGUMENT,
 	//! Its first argument is the name of a catalog

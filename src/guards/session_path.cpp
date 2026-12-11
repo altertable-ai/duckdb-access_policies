@@ -153,16 +153,16 @@ void CheckReset(Visibility &visibility, const Identifier &name, SetScope scope) 
 	}
 }
 
-void CheckSession(Visibility &visibility) {
+void CheckSession(Visibility &visibility, const string &what) {
 	if (!visibility.Restricts()) {
 		return;
 	}
 	auto &context = visibility.GetContext();
 	auto &search_path = *ClientData::Get(context).catalog_search_path;
-	auto check = [&](const CatalogSearchEntry &entry, const string &what) {
+	auto check = [&](const CatalogSearchEntry &entry, const string &kind) {
 		if (PathHidden(visibility, entry)) {
-			PolicyError::InvalidSetting(StringUtil::Format(
-			    "%s %s is not visible: list it, or USE a visible schema first", what, entry.ToString()));
+			PolicyError::InvalidPolicy(StringUtil::Format(
+			    "%s: %s %s is not visible: list it, or USE a visible schema first", what, kind, entry.ToString()));
 		}
 	};
 	check(PathEntry(context, {search_path.GetDefault()}, 0), "the current schema");

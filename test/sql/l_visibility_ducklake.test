@@ -5,16 +5,16 @@
 include test/sql/setup/ducklake_users.test_template
 
 statement ok
-CREATE TABLE lake.main.orders(id INTEGER)
+CREATE TABLE lake_rw.main.orders(id INTEGER)
 
 statement ok
-INSERT INTO lake.main.orders VALUES (1), (2)
+INSERT INTO lake_rw.main.orders VALUES (1), (2)
 
 statement ok
-CREATE TABLE lake.main.audit(id INTEGER)
+CREATE TABLE lake_rw.main.audit(id INTEGER)
 
 statement ok
-CREATE SCHEMA lake.scratch
+CREATE SCHEMA lake_rw.scratch
 
 statement ok con2
 EXECUTE tag_table('orders', 'domain', 'sales')
@@ -24,7 +24,10 @@ statement ok con_t
 USE lake
 
 statement ok con_t
-SET access_policies = $${"visible": [{"tag": {"name": "domain", "value": "sales"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_t
+CREATE TEMP VISIBILITY POLICY visible ON TAG domain = 'sales'
 
 query I con_t
 SELECT count(*) FROM lake.orders
@@ -59,13 +62,16 @@ SELECT count(*) FROM lake.orders
 statement ok con2
 EXECUTE tag_table('orders', 'domain', 'sales')
 
-# L2: in a transaction that changed the schema of the catalog, the tags can't be read: the tagged tables are hidden
-# until it commits. lake.main then holds nothing visible: its tables fail as those of a schema that doesn't exist
+# L2: a transaction reads the tags at the snapshot it reads: a table that the host creates and tags meanwhile is
+# missing until the next transaction, and the tagged tables it read stay visible
 statement ok con_tx
 USE lake
 
 statement ok con_tx
-SET access_policies = $${"visible": [{"schemas": ["lake.scratch"]}, {"tag": {"name": "domain", "value": "sales"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tx
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA lake.scratch, TAG domain = 'sales'
 
 query I con_tx
 SELECT count(*) FROM lake.main.orders
@@ -75,26 +81,43 @@ SELECT count(*) FROM lake.main.orders
 statement ok con_tx
 BEGIN
 
-statement ok con_tx
-CREATE TABLE lake.scratch.tmp(x INTEGER)
-
-statement error con_tx
+query I con_tx
 SELECT count(*) FROM lake.main.orders
 ----
-<REGEX>:Catalog Error: Table with name "main\.orders" does not exist because schema "main" does not exist\.\n\nLINE 1: SELECT count\(\*\) FROM lake\.main\.orders\n                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+2
 
-statement error con_tx
-SELECT count(*) FROM lake.main.nosuch
-----
-<REGEX>:Catalog Error: Table with name "main\.nosuch" does not exist because schema "main" does not exist\.\n\nLINE 1: SELECT count\(\*\) FROM lake\.main\.nosuch\n                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+statement ok
+CREATE TABLE lake_rw.main.fresh(x INTEGER)
 
-statement ok con_tx
-COMMIT
+statement ok con2
+EXECUTE tag_table('fresh', 'domain', 'sales')
 
 query I con_tx
 SELECT count(*) FROM lake.main.orders
 ----
 2
+
+statement error con_tx
+SELECT count(*) FROM lake.main.fresh
+----
+<REGEX>:Catalog Error: Table with name fresh does not exist!.*
+
+statement ok con_tx
+ROLLBACK
+
+query I con_tx
+SELECT count(*) FROM lake.main.fresh
+----
+0
+
+# the session's catalog is read-only: it can't change the schema
+statement error con_tx
+CREATE TABLE lake.scratch.tmp(x INTEGER)
+----
+<REGEX>:.*read-only.*
+
+statement ok
+DROP TABLE lake_rw.main.fresh
 
 # L3: DuckLake functions that take a catalog: a hidden catalog fails as a missing one
 query I con_t
@@ -103,7 +126,10 @@ SELECT count(*) > 0 FROM ducklake_settings('lake')
 true
 
 statement ok con_memory
-SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_memory
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG memory
 
 statement error con_memory
 SELECT * FROM ducklake_settings('nosuchdb')
@@ -134,7 +160,7 @@ SELECT count(*) FROM ducklake_snapshots('lake')
 
 # ducklake_options names the schemas and tables that options are set for: it needs the whole catalog too
 statement ok
-CALL lake.set_option('parquet_compression', 'zstd', table_name => 'orders', schema => 'main')
+CALL lake_rw.set_option('parquet_compression', 'zstd', table_name => 'orders', schema => 'main')
 
 statement error con_t
 SELECT count(*) FROM ducklake_options('lake')
@@ -145,7 +171,10 @@ statement ok con_lake
 USE lake
 
 statement ok con_lake
-SET access_policies = '{"visible": [{"catalogs": ["lake"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_lake
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG lake
 
 query I con_lake
 SELECT count(*) > 0 FROM ducklake_snapshots('lake')
@@ -173,7 +202,10 @@ statement ok con_any
 USE lake
 
 statement ok con_any
-SET access_policies = $${"visible": [{"tag": {"name": "domain"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_any
+CREATE TEMP VISIBILITY POLICY visible ON TAG domain
 
 query I con_any
 SELECT table_name FROM duckdb_tables() ORDER BY ALL
@@ -258,13 +290,13 @@ SELECT * FROM __ducklake_metadata_lake.ducklake_table
 # renamed and a visible one took its name, read the hidden table: they fail as for a missing one, by name or by tag,
 # without naming its columns
 statement ok
-CREATE SCHEMA lake.tt
+CREATE SCHEMA lake_rw.tt
 
 statement ok
-CREATE TABLE lake.tt.ledger(id INTEGER, note VARCHAR)
+CREATE TABLE lake_rw.tt.ledger(id INTEGER, note VARCHAR)
 
 statement ok
-INSERT INTO lake.tt.ledger VALUES (1, 'secret')
+INSERT INTO lake_rw.tt.ledger VALUES (1, 'secret')
 
 statement ok con_tt
 USE lake
@@ -273,7 +305,10 @@ statement ok con_tt
 SET schema = 'tt'
 
 statement ok con_tt
-SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tt
+CREATE TEMP VISIBILITY POLICY visible ON TABLE lake.tt.ledger
 
 statement ok con_tt
 SET VARIABLE before = (SELECT id FROM ducklake_current_snapshot('lake'))
@@ -282,7 +317,10 @@ statement ok con_tg
 USE lake
 
 statement ok con_tg
-SET access_policies = $${"visible": [{"tag": {"name": "domain", "value": "sales"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tg
+CREATE TEMP VISIBILITY POLICY visible ON TAG domain = 'sales'
 
 statement ok con_tg
 SET VARIABLE before = (SELECT id FROM ducklake_current_snapshot('lake'))
@@ -291,7 +329,10 @@ statement ok con_tx8
 USE lake.tt
 
 statement ok con_tx8
-SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tx8
+CREATE TEMP VISIBILITY POLICY visible ON TABLE lake.tt.ledger
 
 statement ok con_tx8
 BEGIN
@@ -308,7 +349,10 @@ statement ok con_tx9
 SET schema = 'tt'
 
 statement ok con_tx9
-SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tx9
+CREATE TEMP VISIBILITY POLICY visible ON TABLE lake.tt.ledger
 
 statement ok con_tx9
 BEGIN
@@ -320,13 +364,13 @@ SELECT count(*) FROM lake.tt.ledger
 
 # the host renames the table, and creates a visible one with its name
 statement ok
-ALTER TABLE lake.tt.ledger RENAME TO ledger_secret
+ALTER TABLE lake_rw.tt.ledger RENAME TO ledger_secret
 
 statement ok
-CREATE TABLE lake.tt.ledger(id INTEGER, note VARCHAR)
+CREATE TABLE lake_rw.tt.ledger(id INTEGER, note VARCHAR)
 
 statement ok
-INSERT INTO lake.tt.ledger VALUES (2, 'public')
+INSERT INTO lake_rw.tt.ledger VALUES (2, 'public')
 
 statement ok con2
 EXECUTE tag_table('ledger', 'domain', 'sales')
@@ -434,3 +478,43 @@ statement error con_tt
 CREATE TEMP VIEW pv AS SELECT note FROM ledger AT (VERSION => getvariable('before'))
 ----
 <REGEX>:Catalog Error: Table with name ledger does not exist at version \d+!\n(\nLINE 1: .*)?
+
+# L9: the metadata of a DuckLake catalog attached read-write isn't read: nothing in it is visible by tag, nor by name
+# in a schema that is only partly visible. Listed whole, its schemas are visible
+statement ok con_rw_tag
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_rw_tag
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.main, TAG domain = 'sales'
+
+statement error con_rw_tag
+SELECT count(*) FROM lake_rw.main.orders
+----
+<REGEX>:Catalog Error: .*does not exist.*
+
+query I con_rw_tag
+SELECT count(*) FROM lake.main.orders
+----
+2
+
+statement ok con_rw_name
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_rw_name
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.main, TABLE lake_rw.main.orders
+
+statement error con_rw_name
+SELECT count(*) FROM lake_rw.main.orders
+----
+<REGEX>:Catalog Error: .*does not exist.*
+
+statement ok con_rw_schema
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_rw_schema
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.main, lake_rw.main
+
+query I con_rw_schema
+SELECT count(*) FROM lake_rw.main.orders
+----
+2

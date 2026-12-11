@@ -5,7 +5,7 @@
 include test/sql/setup/ducklake_users.test_template
 
 statement ok
-CALL ducklake_flush_inlined_data('lake')
+CALL ducklake_flush_inlined_data('lake_rw')
 
 # test/links/tempdir is a symbolic link to the directory that holds the test directories
 statement ok
@@ -25,9 +25,10 @@ SELECT count(*) > 0 FROM glob(getvariable('globbed') || '/{BASE_TEST_NAME}/main/
 true
 
 statement ok
-SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
-  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"'
 
 # every form of file URL that DuckDB opens as a local file
 statement error
@@ -36,7 +37,7 @@ SELECT * FROM read_parquet('file://localhost{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}
 <REGEX>:.*access_policies.*data of DuckLake catalog "lake".*
 
 statement error
-SELECT * FROM read_blob('file://localhost{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.db')
+SELECT * FROM read_blob('file://localhost{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.sqlite')
 ----
 <REGEX>:.*access_policies.*attached database.*
 
@@ -62,7 +63,7 @@ SELECT * FROM read_parquet(getvariable('globbed') || '/{BASE_TEST_NAME}/main/use
 <REGEX>:.*access_policies.*data of DuckLake catalog "lake".*
 
 statement error
-SELECT * FROM read_blob(replace(getvariable('linked'), 'tempdir', '[t]empdir') || '/{BASE_TEST_NAME}.db')
+SELECT * FROM read_blob(replace(getvariable('linked'), 'tempdir', '[t]empdir') || '/{BASE_TEST_NAME}.sqlite')
 ----
 <REGEX>:.*access_policies.*attached database.*
 
@@ -82,7 +83,7 @@ statement ok con2
 SET GLOBAL file_search_path = '{TEMP_DIR_ABSOLUTE}'
 
 statement error
-SELECT * FROM read_blob(' /../{BASE_TEST_NAME}.db')
+SELECT * FROM read_blob(' /../{BASE_TEST_NAME}.sqlite')
 ----
 <REGEX>:.*access_policies.*attached database.*
 
@@ -92,7 +93,7 @@ RESET GLOBAL file_search_path
 # macOS gives a file other names that are not symbolic links, such as the firmlink of its volume: closed there, and
 # not found elsewhere. read_blob gives no row for a file that is not found, and read_csv gives an error
 statement error
-SELECT * FROM read_csv('/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.db')
+SELECT * FROM read_csv('/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.sqlite')
 ----
 <REGEX>:.*(access_policies.*attached database|No files found).*
 

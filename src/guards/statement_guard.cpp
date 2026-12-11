@@ -40,6 +40,7 @@
 #include "function_rules.hpp"
 #include "hidden_lookups.hpp"
 #include "policy_errors.hpp"
+#include "policy_statements.hpp"
 #include "session_path.hpp"
 #include "setting_rules.hpp"
 #include "visible_ddl.hpp"
@@ -373,6 +374,10 @@ static void CheckAlterKind(const AlterInfo &info) {
 }
 
 void StatementGuard::CheckStatement(EnforcementContext &enforcement, SQLStatement &statement) {
+	if (PolicyStatements::IsPolicyStatement(statement)) {
+		// refused when it is planned once the policies are locked
+		return;
+	}
 	if (RefusalReason(statement.type)) {
 		RefuseStatement(statement.type);
 	}

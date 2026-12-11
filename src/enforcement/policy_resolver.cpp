@@ -105,15 +105,14 @@ vector<string> PolicyResolver::LatestTablePath(const string &display_name, vecto
 	case DuckLakeTableStatus::SNAPSHOT_MISSING:
 		throw PermissionException(PolicyError::Format(
 		    "cannot find the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
-		    "checked (a transaction that changes the schema of DuckLake catalog \"%s\" can read its tables once it "
-		    "commits)",
-		    catalog, display_name, catalog));
+		    "checked",
+		    catalog, display_name));
 	case DuckLakeTableStatus::SNAPSHOT_AMBIGUOUS:
 		throw PermissionException(PolicyError::Format(
 		    "cannot tell the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
 		    "checked (a read AT (TIMESTAMP => ...) needs snapshot times that increase with snapshot ids, and no "
-		    "schema change after the snapshot the transaction reads, in it or committed since; AT (VERSION => ...) "
-		    "has no such limit)",
+		    "schema change committed after the snapshot the transaction reads; AT (VERSION => ...) has no such "
+		    "limit)",
 		    catalog, display_name));
 	case DuckLakeTableStatus::TABLE_MISSING:
 		throw PermissionException(
@@ -172,23 +171,15 @@ PolicyResolver::LatestColumns(const string &display_name, TableCatalogEntry &tab
 	return result;
 }
 
-optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &column_path,
-                                                         optional_ptr<const vector<MetadataTag>> tags,
-                                                         const string &display_name) const {
-	optional_ptr<const MaskPolicy> mask;
-	for (auto &candidate : policies.masks) {
-		if (!candidate.selector.Matches(column_path, tags)) {
-			continue;
+optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &table_path, const string &column_name,
+                                                         optional_ptr<const vector<MetadataTag>> tags) const {
+	// the masks are in the order they were created: the last one that matches applies
+	for (auto candidate = policies.masks.rbegin(); candidate != policies.masks.rend(); candidate++) {
+		if (candidate->Matches(table_path, column_name, tags)) {
+			return &*candidate;
 		}
-		if (mask) {
-			throw PermissionException(PolicyError::Format("column %s is matched by more than one mask (%s), so the "
-			                                              "query is refused",
-			                                              display_name,
-			                                              PolicyError::Names({mask->name, candidate.name})));
-		}
-		mask = &candidate;
 	}
-	return mask;
+	return nullptr;
 }
 
 ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<const DuckLakeTableTags> tags) const {
@@ -214,7 +205,7 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 			column_tags = latest.tags;
 		}
 		auto display = result.name + "." + column_name;
-		auto mask = MatchMask(column_path, column_tags, display);
+		auto mask = MatchMask(table_path, column_path.back(), column_tags);
 		if (mask && column.Generated()) {
 			throw NotImplementedException(PolicyError::Format("mask \"%s\" matches generated column %s, which "
 			                                                  "cannot be masked",
@@ -224,9 +215,8 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 		result.column_masks.push_back(mask);
 	}
 
-	auto table_tags = tags ? &tags->table_tags : nullptr;
 	for (auto &filter : policies.row_filters) {
-		if (filter.selector.Matches(table_path, table_tags)) {
+		if (filter.Matches(table_path)) {
 			result.row_filters.push_back(filter);
 		}
 	}

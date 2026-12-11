@@ -9,7 +9,10 @@ EXECUTE tag_column('users', 'country', 'pii', 'false')
 
 # B3: a tag selector without a value matches any value
 statement ok con_any
-SET access_policies = $${"masks": [{"name": "any_pii", "tag": {"name": "pii"}, "default": "'X'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_any
+CREATE TEMP MASKING POLICY any_pii ON TAG pii AS (val) -> 'X'
 
 query II con_any
 SELECT email, country FROM lake.users WHERE id = 1
@@ -18,7 +21,11 @@ X	X
 
 # names and values are compared exactly
 statement ok con_case
-SET access_policies = $${"masks": [{"name": "upper", "tag": {"name": "PII"}, "default": "'X'"}, {"name": "value_case", "tag": {"name": "pii", "value": "TRUE"}, "default": "'X'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_case
+CREATE TEMP MASKING POLICY upper ON TAG "PII" AS (val) -> 'X';
+CREATE TEMP MASKING POLICY value_case ON TAG pii = 'TRUE' AS (val) -> 'X'
 
 query I con_case
 SELECT email FROM lake.users WHERE id = 1
@@ -27,7 +34,10 @@ alice@x.io
 
 # B10: masks that use val
 statement ok con_partial
-SET access_policies = $${"masks": [{"name": "partial", "tag": {"name": "pii"}, "by_type": {"VARCHAR": "left(val, 2) || '***'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_partial
+CREATE TEMP MASKING POLICY partial ON TAG pii AS (val VARCHAR) -> left(val, 2) || '***'
 
 query I con_partial
 SELECT email FROM lake.users WHERE id = 1
@@ -40,33 +50,22 @@ SELECT count(*) FROM lake.users WHERE email = 'al***'
 1
 
 statement ok con_hash
-SET access_policies = $${"masks": [{"name": "hash", "tag": {"name": "pii", "value": "true"}, "by_type": {"VARCHAR": "sha256(val)", "INTEGER": "val // 10 * 10"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_hash
+CREATE TEMP MASKING POLICY hash ON TAG pii = 'true' AS (val VARCHAR) -> sha256(val), (val INTEGER) -> val // 10 * 10
 
 query II con_hash
 SELECT email = sha256('alice@x.io'), age FROM lake.users WHERE id = 1
 ----
 true	30
 
-# masks can call the access_policies functions
-statement ok con_fn
-SET access_policies = $${"principal": "admin", "attributes": {"clearance": "high"}, "masks": [{"name": "by_principal", "tag": {"name": "pii", "value": "true"}, "by_type": {"VARCHAR": "CASE WHEN access_policies_attribute('clearance') = 'high' THEN val ELSE 'hidden' END", "INTEGER": "CASE WHEN access_policies_principal() = 'admin' THEN val END"}}]}$$
-
-query II con_fn
-SELECT email, age FROM lake.users WHERE id = 1
-----
-alice@x.io	31
-
-statement ok con_fn
-SET VARIABLE clearance = 'low'
-
-query I con_fn
-SELECT email FROM lake.users WHERE id = 1
-----
-alice@x.io
-
 # B11: a mask that can't be cast to the column type fails the query (age is an INTEGER)
 statement ok con_bad
-SET access_policies = $${"masks": [{"name": "bad", "tag": {"name": "pii"}, "default": "'x'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_bad
+CREATE TEMP MASKING POLICY bad ON TAG pii AS (val) -> 'x'
 
 statement error con_bad
 SELECT age FROM lake.users
@@ -81,7 +80,10 @@ x
 
 # a mask that fails at run time fails the query without the message of the error, which would quote the real value
 statement ok con_mask_error
-SET access_policies = $${"masks": [{"name": "to_int", "columns": ["lake.main.users.email"], "default": "CAST(CAST(val AS INTEGER) AS VARCHAR)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_mask_error
+CREATE TEMP MASKING POLICY to_int ON COLUMN email IN lake.main.users AS (val) -> CAST(CAST(val AS INTEGER) AS VARCHAR)
 
 statement error con_mask_error
 SELECT email FROM lake.users
@@ -95,30 +97,66 @@ SELECT email FROM lake.users WHERE id = 2
 
 # an error raised by error() with a constant message keeps its message
 statement ok con_mask_denied
-SET access_policies = $${"masks": [{"name": "no_us", "columns": ["lake.main.users.email"], "default": "CASE WHEN val LIKE 'bob%' THEN error('denied: masked row') ELSE val END"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_mask_denied
+CREATE TEMP MASKING POLICY no_us ON COLUMN email IN lake.main.users
+  AS (val) -> CASE WHEN val LIKE 'bob%' THEN error('denied: masked row') ELSE val END
 
 statement error con_mask_denied
 SELECT email FROM lake.users
 ----
 <REGEX>:.*denied: masked row.*
 
-# B12: two masks on one column fail the query
+# B12: of the masks that match a column, the one created last applies, and only that one
 statement ok con_two
-SET access_policies = $${"masks": [{"name": "m1", "tag": {"name": "pii"}}, {"name": "m2", "columns": ["lake.main.users.email"]}]}$$
+SET active_grammar_extensions = ['access_policies']
 
-statement error con_two
-SELECT email FROM lake.users
-----
-<REGEX>:.*access_policies.*m1.*m2.*
+statement ok con_two
+CREATE TEMP MASKING POLICY m1 ON TAG pii AS (val VARCHAR) -> 'm1';
+CREATE TEMP MASKING POLICY m2 ON COLUMN email IN lake.main.users AS (val VARCHAR) -> val || ' m2'
 
-statement error con_two
-SELECT id FROM lake.users
+query III con_two
+SELECT id, email, age FROM lake.users WHERE id = 1
 ----
-<REGEX>:.*access_policies.*m1.*m2.*
+1	alice@x.io m2	NULL
+
+query I con_two
+SELECT count(*) FROM lake.users WHERE email = 'm1'
+----
+0
+
+query II con_two
+EXPLAIN SELECT email FROM lake.users
+----
+physical_plan	<REGEX>:.*masks: "m2" on email.*
+
+# a mask created again comes last
+statement ok con_two
+DROP MASKING POLICY m1;
+CREATE TEMP MASKING POLICY m1 ON TAG pii AS (val VARCHAR) -> 'm1'
+
+query II con_two
+SELECT email, age FROM lake.users WHERE id = 1
+----
+m1	NULL
+
+# the order is the order of creation, whatever selects the column
+statement ok con_two
+DROP MASKING POLICY m2;
+CREATE TEMP MASKING POLICY m2 ON COLUMN email IN lake.main.users AS (val VARCHAR) -> val || ' m2'
+
+query I con_two
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io m2
 
 # a column selector on a DuckLake table
 statement ok con_lake_columns
-SET access_policies = $${"masks": [{"name": "lake_country", "columns": ["LAKE.Main.\"users\".country"], "default": "'??'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_lake_columns
+CREATE TEMP MASKING POLICY lake_country ON COLUMN country IN LAKE.Main."users" AS (val) -> '??'
 
 query II con_lake_columns
 SELECT email, country FROM lake.users WHERE id = 1
@@ -133,7 +171,10 @@ statement ok
 INSERT INTO memory.people VALUES (1, 'p1@x.io'), (2, 'p2@x.io')
 
 statement ok con_people
-SET access_policies = $${"masks": [{"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_people
+CREATE TEMP MASKING POLICY people_emails ON COLUMN email IN memory.main.people AS (val) -> 'hidden'
 
 query I con_people
 SELECT DISTINCT email FROM memory.people
@@ -152,7 +193,10 @@ alice@x.io
 
 # a column selector for a column that does not exist matches nothing
 statement ok con_missing
-SET access_policies = $${"masks": [{"name": "nothing", "columns": ["memory.main.people.nope"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_missing
+CREATE TEMP MASKING POLICY nothing ON COLUMN nope IN memory.main.people AS (val) -> NULL
 
 query I con_missing
 SELECT email FROM memory.people WHERE id = 1
@@ -161,17 +205,20 @@ p1@x.io
 
 # B17: DuckLake comments are not tags
 statement ok con2
-COMMENT ON COLUMN lake.users.country IS 'true'
+COMMENT ON COLUMN lake_rw.users.country IS 'true'
 
 statement ok con_comment
-SET access_policies = $${"masks": [{"name": "comments", "tag": {"name": "comment"}, "default": "'X'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_comment
+CREATE TEMP MASKING POLICY comments ON TAG comment AS (val) -> 'X'
 
 query I con_comment
 SELECT country FROM lake.users WHERE id = 1
 ----
 FR
 
-# by_type keys are type ids: parameterized types match by id
+# overload types are type ids: parameterized types match by id
 statement ok
 CREATE TABLE memory.typed(d DECIMAL(18, 2), l INTEGER[], s STRUCT(a INTEGER), m MAP(VARCHAR, INTEGER), b BOOLEAN, ts TIMESTAMP, tstz TIMESTAMPTZ, dt DATE, u UUID, bl BLOB, j JSON, db DOUBLE, bi BIGINT)
 
@@ -179,8 +226,23 @@ statement ok
 INSERT INTO memory.typed VALUES (12.34, [1, 2], {'a': 1}, MAP {'k': 1}, true, TIMESTAMP '2024-01-02 03:04:05', TIMESTAMPTZ '2024-01-02 03:04:05+00', DATE '2024-01-02', '6b3f7a4e-0a77-4c39-9c4a-2f6e3b1a0f00', 'abc'::BLOB, '{"k": 1}', 1.5, 42)
 
 statement ok con_types
-SET access_policies = $${"masks": [{"name": "typed", "columns": ["memory.main.typed.d", "memory.main.typed.l", "memory.main.typed.s", "memory.main.typed.m", "memory.main.typed.b", "memory.main.typed.ts", "memory.main.typed.tstz", "memory.main.typed.dt", "memory.main.typed.u", "memory.main.typed.bl", "memory.main.typed.j", "memory.main.typed.db", "memory.main.typed.bi"],
-  "by_type": {"DECIMAL": "0", "LIST": "[]", "STRUCT": "{'a': 0}", "MAP": "MAP {}", "BOOLEAN": "false", "TIMESTAMP": "TIMESTAMP '2000-01-01'", "TIMESTAMP WITH TIME ZONE": "NULL", "DATE": "DATE '2000-01-01'", "UUID": "'00000000-0000-0000-0000-000000000000'", "BLOB": "''::BLOB", "VARCHAR": "'{}'", "DOUBLE": "-1", "bigint": "-2"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_types
+CREATE TEMP MASKING POLICY typed ON COLUMN d, l, s, m, b, ts, tstz, dt, u, bl, j, db, bi IN memory.main.typed
+  AS (val DECIMAL)                  -> 0,
+     (val LIST)                     -> [],
+     (val STRUCT)                   -> {'a': 0},
+     (val MAP)                      -> MAP {},
+     (val BOOLEAN)                  -> false,
+     (val TIMESTAMP)                -> TIMESTAMP '2000-01-01',
+     (val TIMESTAMP WITH TIME ZONE) -> NULL,
+     (val DATE)                     -> DATE '2000-01-01',
+     (val UUID)                     -> '00000000-0000-0000-0000-000000000000',
+     (val BLOB)                     -> ''::BLOB,
+     (val VARCHAR)                  -> '{}',
+     (val DOUBLE)                   -> -1,
+     (val bigint)                   -> -2
 
 query IIIIIIIIIIIII con_types
 SELECT * FROM memory.typed
@@ -192,9 +254,13 @@ SELECT typeof(COLUMNS(*)) FROM memory.typed
 ----
 DECIMAL(18,2)	INTEGER[]	STRUCT(a INTEGER)	MAP(VARCHAR, INTEGER)	BOOLEAN	TIMESTAMP	TIMESTAMP WITH TIME ZONE	DATE	UUID	BLOB	JSON	DOUBLE	BIGINT
 
-# a JSON column uses the VARCHAR key when there is no JSON key; a type without a key uses default, and NULL without one
+# a JSON column uses the VARCHAR overload when there is no JSON one; a type without an overload uses the untyped
+# overload, and NULL without one
 statement ok con_types2
-SET access_policies = $${"masks": [{"name": "typed2", "columns": ["memory.main.typed.j", "memory.main.typed.bi", "memory.main.typed.d"], "by_type": {"VARCHAR": "'\"v\"'", "BIGINT": "7"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_types2
+CREATE TEMP MASKING POLICY typed2 ON COLUMN j, bi, d IN memory.main.typed AS (val VARCHAR) -> '"v"', (val BIGINT) -> 7
 
 query III con_types2
 SELECT j, bi, d FROM memory.typed
@@ -203,44 +269,66 @@ SELECT j, bi, d FROM memory.typed
 
 # what a mask may reference
 statement ok con_other_column
-SET access_policies = $${"masks": [{"name": "other_column", "columns": ["memory.main.people.email"], "default": "id::VARCHAR"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_other_column
+CREATE TEMP MASKING POLICY other_column ON COLUMN email IN memory.main.people AS (val) -> id::VARCHAR
 
 statement error con_other_column
 SELECT email FROM memory.people
 ----
 <REGEX>:.*access_policies.*other_column.*
 
+statement ok con_subquery
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_subquery
-SET access_policies = $${"masks": [{"name": "with_subquery", "columns": ["memory.main.people.email"], "default": "(SELECT max(email) FROM memory.people)"}]}$$
+CREATE TEMP MASKING POLICY with_subquery ON COLUMN email IN memory.main.people AS (val) -> (SELECT max(email) FROM memory.people)
 ----
-<REGEX>:.*Invalid value.*access_policies.*with_subquery.*subquery.*
+<REGEX>:.*Invalid Input Error: access_policies: masking policy "with_subquery".*subquery.*
+
+statement ok con_variable
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_variable
-SET access_policies = $${"masks": [{"name": "with_variable", "columns": ["memory.main.people.email"], "default": "CASE WHEN getvariable('role') = 'admin' THEN val ELSE 'hidden' END"}]}$$
+CREATE TEMP MASKING POLICY with_variable ON COLUMN email IN memory.main.people
+  AS (val) -> CASE WHEN getvariable('role') = 'admin' THEN val ELSE 'hidden' END
 ----
-<REGEX>:.*Invalid value.*access_policies.*with_variable.*getvariable.*
+<REGEX>:.*Invalid Input Error: access_policies: masking policy "with_variable".*getvariable.*
 
 statement ok con_aggregate
-SET access_policies = $${"masks": [{"name": "with_aggregate", "columns": ["memory.main.people.email"], "default": "max(val)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_aggregate
+CREATE TEMP MASKING POLICY with_aggregate ON COLUMN email IN memory.main.people AS (val) -> max(val)
 
 statement error con_aggregate
 SELECT email FROM memory.people
 ----
 <REGEX>:.*access_policies.*with_aggregate.*
 
+statement ok con_invalid
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_invalid
-SET access_policies = $${"masks": [{"name": "invalid_sql", "columns": ["memory.main.people.email"], "default": "val +"}]}$$
+CREATE TEMP MASKING POLICY invalid_sql ON COLUMN email IN memory.main.people AS (val) -> val +
 ----
-<REGEX>:.*Invalid value.*access_policies.*invalid_sql.*
+<REGEX>:.*Parser Error: syntax error at or near "\+".*
+
+statement ok con_user_function
+SET active_grammar_extensions = ['access_policies']
 
 statement error con_user_function
-SET access_policies = $${"masks": [{"name": "user_function", "columns": ["memory.main.people.email"], "default": "memory.main.my_mask(val)"}]}$$
+CREATE TEMP MASKING POLICY user_function ON COLUMN email IN memory.main.people AS (val) -> memory.main.my_mask(val)
 ----
-<REGEX>:.*Invalid value.*access_policies.*user_function.*
+<REGEX>:.*Invalid Input Error: access_policies: masking policy "user_function".*
 
 # a macro the user creates cannot stand in for a function the mask calls
 statement ok con_shadow
-SET access_policies = $${"masks": [{"name": "shadowed", "columns": ["memory.main.people.email"], "default": "lower('HIDDEN')"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_shadow
+CREATE TEMP MASKING POLICY shadowed ON COLUMN email IN memory.main.people AS (val) -> lower('HIDDEN')
 
 statement ok con_shadow
 CREATE MACRO memory.main.lower(x) AS 'leak'
@@ -261,7 +349,10 @@ statement ok
 INSERT INTO memory.generated VALUES (1, 'g@x.io')
 
 statement ok con_generated
-SET access_policies = $${"masks": [{"name": "domain_mask", "columns": ["memory.main.generated.domain"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_generated
+CREATE TEMP MASKING POLICY domain_mask ON COLUMN domain IN memory.main.generated AS (val) -> NULL
 
 statement error con_generated
 SELECT * FROM memory.generated
@@ -270,7 +361,10 @@ SELECT * FROM memory.generated
 
 # a generated column computed from a masked column sees the masked value
 statement ok con_generated_source
-SET access_policies = $${"masks": [{"name": "email_mask", "columns": ["memory.main.generated.email"], "default": "'a@masked'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_generated_source
+CREATE TEMP MASKING POLICY email_mask ON COLUMN email IN memory.main.generated AS (val) -> 'a@masked'
 
 query II con_generated_source
 SELECT email, domain FROM memory.generated
@@ -279,7 +373,10 @@ a@masked	masked
 
 # a mask that fails to bind fails the query, after the column type changed
 statement ok con_type_change
-SET access_policies = $${"masks": [{"name": "string_mask", "columns": ["memory.main.people.id"], "default": "left(val, 1)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_type_change
+CREATE TEMP MASKING POLICY string_mask ON COLUMN id IN memory.main.people AS (val) -> left(val, 1)
 
 statement error con_type_change
 SELECT id FROM memory.people
@@ -288,7 +385,10 @@ SELECT id FROM memory.people
 
 # a macro the user creates cannot stand in for a function that a built-in macro calls (split_part calls string_split)
 statement ok con_macro_shadow
-SET access_policies = $${"masks": [{"name": "domain_only", "columns": ["lake.main.users.email"], "default": "split_part(val, '@', 2)"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_macro_shadow
+CREATE TEMP MASKING POLICY domain_only ON COLUMN email IN lake.main.users AS (val) -> split_part(val, '@', 2)
 
 query I con_macro_shadow
 SELECT email FROM lake.users WHERE id = 1

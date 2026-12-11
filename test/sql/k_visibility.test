@@ -1,70 +1,119 @@
 # name: test/sql/k_visibility.test
-# description: K. The `visible` allow-list: validation, and visible objects working
+# description: K. Visibility policies: validation, and visible objects working
 # group: [sql]
 
 require access_policies
 
 include test/sql/setup/visibility.test_template
 
-# K0: `visible` is validated when it is set
-statement error con_k0_empty
-SET access_policies = '{"visible": []}'
-----
-Invalid Input Error: Invalid value for "access_policies": "visible" cannot be empty
+# K0: a visibility policy is validated when it is created
+statement ok con_k0
+SET active_grammar_extensions = ['access_policies']
 
-statement error con_k0_object
-SET access_policies = '{"visible": {}}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON
 ----
-Invalid Input Error: Invalid value for "access_policies": "visible" must be an array, not an object
+<REGEX>:.*syntax error at or near.*
 
-statement error con_k0_no_selector
-SET access_policies = '{"visible": [{}]}'
+statement error con_k0
+CREATE VISIBILITY POLICY v ON CATALOG memory
 ----
-Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible" has no selector: give one of "catalogs", "schemas", "tables" or "tag"
+<REGEX>:.*CREATE VISIBILITY POLICY: policies only live for the connection: write CREATE TEMP.*
 
-statement error con_k0_two_selectors
-SET access_policies = '{"visible": [{"catalogs": ["a"], "schemas": ["a.b"]}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON memory
 ----
-Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible" has more than one selector
+<REGEX>:.*CREATE VISIBILITY POLICY: say what the first name is: CATALOG, SCHEMA, TABLE or TAG.*
 
-statement error con_k0_empty_list
-SET access_policies = '{"visible": [{"tables": []}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON SCHEMA a
 ----
-Invalid Input Error: Invalid value for "access_policies": "tables" of entry 1 of "visible" cannot be empty
+<REGEX>:.*CREATE VISIBILITY POLICY: a schema must be named with its catalog: catalog\.schema.*
 
-statement error con_k0_schema_form
-SET access_policies = '{"visible": [{"schemas": ["a"]}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON TABLE a.b
 ----
-Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a" must have the form catalog.schema
+<REGEX>:.*CREATE VISIBILITY POLICY: a table must be named with its catalog and schema: catalog\.schema\.table.*
 
-statement error con_k0_table_form
-SET access_policies = '{"visible": [{"tables": ["a.b"]}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON CATALOG a.b
 ----
-Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a.b" must have the form catalog.schema.table
+<REGEX>:.*CREATE VISIBILITY POLICY: a catalog name has a single part.*
 
-statement error con_k0_catalog_form
-SET access_policies = '{"visible": [{"catalogs": ["a.b"]}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON TAG a.b
 ----
-Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a.b" must have the form catalog
+<REGEX>:.*CREATE VISIBILITY POLICY: a tag name has a single part.*
 
-statement error con_k0_extra
-SET access_policies = '{"visible": [{"catalogs": ["a"], "extra": 1}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON CATALOG memory = 'x'
 ----
-Invalid Input Error: Invalid value for "access_policies": unknown field "extra" in entry 1 of "visible"
+<REGEX>:.*CREATE VISIBILITY POLICY: only a TAG has a value.*
 
-statement error con_k0_tag
-SET access_policies = '{"visible": [{"catalogs": ["a"]}, {"tag": {"name": ""}}]}'
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON TAG domain = sales
 ----
-Invalid Input Error: Invalid value for "access_policies": the tag name of entry 2 of "visible" cannot be empty
+<REGEX>:.*syntax error at or near.*
 
-# masks and row filters keep their messages
-statement error con_k0_mask_form
-SET access_policies = '{"masks": [{"name": "m", "columns": ["a.b"], "default": "NULL"}]}'
+statement error con_k0
+DROP VISIBILITY POLICY nosuch
 ----
-Invalid Input Error: Invalid value for "access_policies": policy "m": "a.b" must have the form catalog.schema.table.column
+<REGEX>:Invalid Input Error: access_policies: there is no visibility policy named "nosuch"\n?
+
+statement ok con_k0
+DROP VISIBILITY POLICY IF EXISTS nosuch
+
+# a name names one policy, of any kind
+statement ok con_k0
+CREATE TEMP MASKING POLICY v ON COLUMN email AS (val) -> NULL
+
+statement error con_k0
+CREATE TEMP VISIBILITY POLICY v ON CATALOG memory
+----
+<REGEX>:Invalid Input Error: access_policies: a policy named "v" already exists\n?
+
+# a kind applies to the names after it, until the next kind; the union of the policies is visible
+statement ok con_k0_union
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k0_union
+CREATE TEMP VISIBILITY POLICY v1 ON SCHEMA memory.main, memory.vis
+
+statement ok con_k0_union
+CREATE TEMP VISIBILITY POLICY v2 ON TAG domain = 'sales', other, CATALOG hiddendb
+
+query I con_k0_union
+SELECT count(*) FROM hiddendb.main.t
+----
+0
+
+query I con_k0_union
+SELECT count(*) FROM memory.vis.ok
+----
+1
+
+statement error con_k0_union
+SELECT count(*) FROM memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\..*
+
+# dropping the last visibility policy makes everything visible again
+statement ok con_k0_union
+DROP VISIBILITY POLICY v2
+
+statement ok con_k0_union
+DROP TEMP VISIBILITY POLICY v1
+
+query I con_k0_union
+SELECT count(*) FROM memory.hid.inside
+----
+0
 
 statement ok con_k0_catalog
-SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k0_catalog
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG memory
 
 query I con_k0_catalog
 SELECT count(*) FROM memory.main.customers

@@ -4,6 +4,7 @@
 #include "duckdb/common/error_data.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/expression/cast_expression.hpp"
+#include "duckdb/parser/expression/constant_expression.hpp"
 #include "duckdb/parser/expression/function_expression.hpp"
 #include "duckdb/parser/expression/subquery_expression.hpp"
 #include "duckdb/parser/expression/type_expression.hpp"
@@ -27,11 +28,12 @@ namespace {
 enum class PolicySQLKind { MASK, FILTER };
 
 string Describe(PolicySQLKind kind, const string &policy) {
-	return StringUtil::Format("%s \"%s\"", kind == PolicySQLKind::MASK ? "mask" : "row filter", policy);
+	return StringUtil::Format("%s \"%s\"", kind == PolicySQLKind::MASK ? "masking policy" : "row filter policy",
+	                          policy);
 }
 
 [[noreturn]] void ThrowInvalid(PolicySQLKind kind, const string &policy, const string &reason) {
-	PolicyError::InvalidSetting(Describe(kind, policy) + " " + reason);
+	PolicyError::InvalidPolicy(Describe(kind, policy) + " " + reason);
 }
 
 class PolicySQLChecker {
@@ -115,7 +117,7 @@ private:
 	}
 
 	//! Functions always resolve to built-in functions, so that a macro the user creates cannot stand in for one. A
-	//! function the policy may not call (see policy_catalog.hpp) is refused here, when the policies are set; the
+	//! function the policy may not call (see policy_catalog.hpp) is refused here, when the policy is created; the
 	//! functions that built-in macros call are checked as the policy is bound
 	template <class T>
 	void QualifyFunction(T &function) {
@@ -272,11 +274,12 @@ PolicyExpression Prepare(ClientContext &context, PolicySQLKind kind, const strin
 		ErrorData error(ex);
 		ThrowInvalid(kind, policy, "is not a valid SQL expression: " + error.RawMessage());
 	}
-	if (expressions.size() != 1) {
-		ThrowInvalid(kind, policy, "must be a single SQL expression");
+	if (expressions.size() != 1 || expressions[0]->HasAlias()) {
+		ThrowInvalid(kind, policy, "must be a single SQL expression, without an alias");
 	}
+	auto written = expressions[0]->ToString();
 	PolicySQLChecker(context, kind, policy).CheckExpression(*expressions[0]);
-	return PolicyExpression {shared_ptr<const ParsedExpression>(std::move(expressions[0]))};
+	return PolicyExpression {shared_ptr<const ParsedExpression>(std::move(expressions[0])), std::move(written)};
 }
 
 } // namespace
@@ -287,6 +290,10 @@ PolicyExpression PolicySQL::PrepareMask(ClientContext &context, const string &sq
 
 PolicyExpression PolicySQL::PrepareFilter(ClientContext &context, const string &sql, const string &policy) {
 	return Prepare(context, PolicySQLKind::FILTER, sql, policy);
+}
+
+PolicyExpression PolicySQL::NullExpression() {
+	return PolicyExpression {shared_ptr<const ParsedExpression>(ConstantExpression::Null()), "NULL"};
 }
 
 } // namespace duckdb

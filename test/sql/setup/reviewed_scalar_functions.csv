@@ -62,8 +62,6 @@
 "__internal_tablefilter_prefix_range"
 "__internal_tablefilter_selectivity_optional"
 "abs"
-"access_policies_attribute"
-"access_policies_principal"
 "acos"
 "acosh"
 "add"

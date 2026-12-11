@@ -55,12 +55,16 @@ CREATE MACRO memory.main.other_macro(x) AS x + 1
 statement ok
 CREATE MACRO memory.main.listed_table_macro() AS TABLE SELECT 42 AS v
 
-# K17: `tables` lists any entry of a schema by name, compared like DuckDB names (case-insensitively); a quoted name
+# K17: `TABLE` lists any entry of a schema by name, compared like DuckDB names (case-insensitively); a quoted name
 # with a dot is one name, not a schema and a table
 statement ok con_s
-SET access_policies = $${"visible": [{"tables": ["MEMORY.Main.Customers", "memory.main.\"hid.t\"",
-  "memory.main.listed_seq", "memory.main.LISTED_TYPE", "memory.main.listed_macro", "memory.main.listed_table_macro"]},
-  {"schemas": ["memory.vis"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_s
+CREATE TEMP VISIBILITY POLICY visible
+  ON TABLE MEMORY.Main.Customers, memory.main."hid.t", memory.main.listed_seq, memory.main.LISTED_TYPE,
+     memory.main.listed_macro, memory.main.listed_table_macro,
+     SCHEMA memory.vis
 
 query I con_s
 SELECT count(*) FROM memory.main.customers
@@ -233,7 +237,10 @@ SELECT id FROM memory.main.customers
 
 # K19: a catalog listed before it is attached is visible once attached
 statement ok con_late
-SET access_policies = '{"visible": [{"catalogs": ["later_db"]}, {"schemas": ["memory.main"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_late
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG later_db, SCHEMA memory.main
 
 statement ok
 ATTACH ':memory:' AS later_db
@@ -248,7 +255,10 @@ SELECT count(*) FROM later_db.main.t
 
 # K20: `system` and `temp` are always visible, even when not listed
 statement ok con_sys
-SET access_policies = '{"visible": [{"schemas": ["memory.main"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_sys
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.main
 
 query I con_sys
 SELECT count(*) > 0 FROM system.main.duckdb_functions()

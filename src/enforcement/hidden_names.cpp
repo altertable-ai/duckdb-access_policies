@@ -5,7 +5,6 @@
 #include "duckdb/common/exception/catalog_exception.hpp"
 #include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/planner/binder.hpp"
-#include "own_setting.hpp"
 #include "policy_errors.hpp"
 #include "upstream_compat.hpp"
 #include "visibility.hpp"
@@ -36,7 +35,7 @@ void HiddenNames::RenameIn(NameScope scope, CatalogEntryRetriever &retriever, bo
 		}
 		return name_result.changed;
 	};
-	visit(rename, [&](ShowRef &show) { return OwnSetting::HideInShow(visibility.GetContext(), show); });
+	visit(rename);
 }
 
 RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
@@ -44,18 +43,14 @@ RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
 	unrenamed.clear();
 	CatalogEntryRetriever session(visibility.GetContext());
 	RenameIn(NameScope::SESSION, session, false, result,
-	         [&](const StatementNameVisitor &rename, const ShowVisitor &hide_setting) {
-		         StatementNames::Visit(statement, rename, hide_setting);
-	         });
+	         [&](const StatementNameVisitor &rename) { StatementNames::Visit(statement, rename); });
 	return result;
 }
 
 void HiddenNames::RenameDefinition(SQLStatement &statement, CatalogEntryRetriever &definition,
                                    RenamedStatement &result) {
-	// Rename hid the setting from the SHOW references
-	RenameIn(
-	    NameScope::DEFINITION, definition, false, result,
-	    [&](const StatementNameVisitor &rename, const ShowVisitor &) { StatementNames::Visit(statement, rename); });
+	RenameIn(NameScope::DEFINITION, definition, false, result,
+	         [&](const StatementNameVisitor &rename) { StatementNames::Visit(statement, rename); });
 }
 
 void HiddenNames::RenameReplacement(TableRef &replacement) {
@@ -65,9 +60,7 @@ void HiddenNames::RenameReplacement(TableRef &replacement) {
 	RenamedStatement result;
 	CatalogEntryRetriever session(visibility.GetContext());
 	RenameIn(NameScope::SESSION, session, true, result,
-	         [&](const StatementNameVisitor &rename, const ShowVisitor &hide_setting) {
-		         StatementNames::Visit(replacement, rename, hide_setting);
-	         });
+	         [&](const StatementNameVisitor &rename) { StatementNames::Visit(replacement, rename); });
 }
 
 void HiddenNames::RestoreStored(CreateInfo &info) const {

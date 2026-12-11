@@ -13,9 +13,9 @@ namespace {
 
 //! How a built-in function departs from the rule that a policy can only call consistent functions
 enum class Departure : uint8_t {
-	//! Its value depends on the session, in a way the user of the connection cannot change: the policy functions, and
-	//! date and time functions, which depend on the time of the query and on TimeZone and Calendar (settings that a
-	//! connection with policies cannot change)
+	//! Its value depends on the session, in a way the user of the connection cannot change: date and time functions,
+	//! which depend on the time of the query and on TimeZone and Calendar (settings that a connection with policies
+	//! cannot change)
 	SESSION_OK,
 	//! It is volatile because it throws, not because its value changes
 	VOLATILE_OK,
@@ -35,8 +35,6 @@ const case_insensitive_map_t<FunctionException> &Exceptions() {
 	    {"getenv", {Departure::REFUSED, "it reads the environment of the process"}},
 	    {"+", SESSION_OK},
 	    {"-", SESSION_OK},
-	    {"access_policies_attribute", SESSION_OK},
-	    {"access_policies_principal", SESSION_OK},
 	    {"age", SESSION_OK},
 	    {"century", SESSION_OK},
 	    {"current_date", SESSION_OK},

@@ -5,7 +5,7 @@
 //
 // What the SQL of a policy may use from the catalog: tables, and built-in functions, macros, types and collations, and
 // only functions whose value the user of the connection cannot change, through the session or by calling them again.
-// Views are refused. The rules are checked on the names a policy writes when the policies are set, and on every entry
+// Views are refused. The rules are checked on the names a policy writes when the policy is created, and on every entry
 // that binding a policy resolves: built-in macros resolve the names in their bodies through the session, where a macro
 // the user creates could stand in for a built-in function, and so would views, for tables too.
 //===----------------------------------------------------------------------===//
