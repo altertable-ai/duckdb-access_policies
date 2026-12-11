@@ -90,9 +90,9 @@ statement ok con2
 RESET GLOBAL file_search_path
 
 # macOS gives a file other names that are not symbolic links, such as the firmlink of its volume: closed there, and
-# not found elsewhere
+# not found elsewhere. read_blob gives no row for a file that is not found, and read_csv gives an error
 statement error
-SELECT * FROM read_blob('/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.db')
+SELECT * FROM read_csv('/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.db')
 ----
 <REGEX>:.*(access_policies.*attached database|No files found).*
 
