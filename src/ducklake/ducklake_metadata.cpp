@@ -1,7 +1,10 @@
 #include "ducklake_metadata.hpp"
 
 #include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_function_catalog_entry.hpp"
 #include "duckdb/common/sql_identifier.hpp"
+#include "duckdb/function/table_function.hpp"
+#include "duckdb/parser/tableref/table_function_ref.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/client_context_state.hpp"
@@ -288,13 +291,6 @@ static string MetadataCTEs(ClientContext &context, AttachedDatabase &ducklake, c
 	return result;
 }
 
-//! The schema version of the transaction ($1): one it made itself is not in the metadata, so nothing is found at it
-static Value SchemaVersionParameter(ClientContext &context, AttachedDatabase &ducklake) {
-	auto schema_version = ducklake.GetCatalog().GetCatalogVersion(context);
-	return schema_version.IsValid() ? Value::BIGINT(NumericCast<int64_t>(schema_version.GetIndex()))
-	                                : Value(LogicalType::BIGINT);
-}
-
 //! The common table expressions that READ_TAGS_SQL reads: the metadata tables of the catalog, and the requests ($2)
 static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake) {
 	return MetadataCTEs(context, ducklake,
@@ -307,15 +303,15 @@ static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake)
 	       StringUtil::Format("requests AS (SELECT unnest($2::%s[], recursive := true)),\n", RequestType().ToString());
 }
 
-// One row per request. $1 is the schema version of the transaction: a table read without an AT clause is found by its
-// name at the last snapshot with that schema version.
+// One row per request. $1 is the snapshot the transaction reads, as DuckLake reports it, or NULL when the transaction
+// changed the schema: a table read without an AT clause is found by its name at that snapshot.
 //
 // DuckLake reads AT a timestamp the latest snapshot by time at or before it, among the snapshots committed when the
 // transaction started; which those are is not in the metadata. The read is resolved at the last snapshot at or before
 // the timestamp, and only when every snapshot DuckLake could pick has the same tables and columns: snapshot times
-// increase with snapshot ids, $1 is a committed schema version (the transaction changed no schema), and the snapshot
-// has no later schema version than $1. Otherwise the read is refused. AT a version needs none of this: DuckLake reads
-// that snapshot, or fails.
+// increase with snapshot ids, the transaction changed no schema, and the snapshot has no later schema version than the
+// one the transaction reads. Otherwise the read is refused. AT a version needs none of this: DuckLake reads that
+// snapshot, or fails.
 //
 // A version of an entry is visible at snapshot s when begin_snapshot <= s < end_snapshot (end_snapshot NULL: still
 // current).
@@ -324,6 +320,8 @@ static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake)
 // default_order, default_null_order) can't change which table or columns are found.
 static constexpr const char *READ_TAGS_SQL = R"(
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
+-- the snapshot the transaction reads; none when it changed the schema
+transaction_snapshot AS (SELECT snapshot_id, schema_version FROM snapshots WHERE snapshot_id = $1),
 -- whether snapshot times strictly increase with snapshot ids
 ordered AS (
 	SELECT coalesce(bool_and(snapshot_time > previous), true) AS increasing
@@ -337,15 +335,16 @@ picks AS (
 		CASE WHEN at_version IS NOT NULL THEN at_version
 		     WHEN at_time IS NOT NULL THEN (SELECT max(snapshot_id) FROM snapshots
 		                                    WHERE snapshot_time::TIMESTAMPTZ <= at_time)
-		     ELSE (SELECT max(snapshot_id) FROM snapshots WHERE schema_version = $1) END AS snapshot_id
+		     ELSE (SELECT snapshot_id FROM transaction_snapshot) END AS snapshot_id
 	FROM requests
 ),
 reads AS (
 	SELECT p.request_id, p.schema_name, p.table_name, p.snapshot_id,
 		p.by_time AND p.snapshot_id IS NOT NULL AND NOT (
 			(SELECT increasing FROM ordered)
-			AND EXISTS (SELECT 1 FROM snapshots WHERE schema_version = $1)
-			AND (SELECT schema_version FROM snapshots WHERE snapshot_id = p.snapshot_id) <= $1
+			AND EXISTS (SELECT 1 FROM transaction_snapshot)
+			AND (SELECT schema_version FROM snapshots WHERE snapshot_id = p.snapshot_id)
+			    <= (SELECT schema_version FROM transaction_snapshot)
 		) AS ambiguous
 	FROM picks p
 ),
@@ -459,6 +458,71 @@ static DuckLakeTableTags DecodeTable(const ResultRow &row) {
 	return table;
 }
 
+//! The snapshot that the session's transaction reads in a DuckLake catalog, as DuckLake's own
+//! ducklake_current_snapshot(catalog) returns it. Its callbacks are called directly, as the session is binding a
+//! statement and can't run a query of its own.
+static idx_t CurrentSnapshot(ClientContext &context, AttachedDatabase &ducklake) {
+	auto refuse = [&](const string &reason) -> InvalidInputException {
+		return InvalidInputException(PolicyError::Format("cannot find the snapshot that the transaction reads in "
+		                                                 "DuckLake catalog \"%s\", so the query is refused: %s",
+		                                                 ducklake.GetName().GetIdentifierName(), reason));
+	};
+	QualifiedName function_name(Identifier(SYSTEM_CATALOG), Identifier(DEFAULT_SCHEMA),
+	                            Identifier("ducklake_current_snapshot"));
+	auto entry = Catalog::GetEntry(context, EntryLookupInfo(CatalogType::TABLE_FUNCTION_ENTRY, function_name),
+	                               OnEntryNotFound::RETURN_NULL);
+	if (!entry) {
+		throw refuse("ducklake_current_snapshot is not loaded");
+	}
+	auto &overloads = entry->Cast<TableFunctionCatalogEntry>().functions.functions;
+	if (overloads.size() != 1) {
+		throw refuse("ducklake_current_snapshot is not the function it is expected to be");
+	}
+	auto &function = *overloads[0];
+
+	vector<Value> inputs {Value(ducklake.GetName().GetIdentifierName())};
+	named_argument_map_t named_parameters;
+	vector<LogicalType> input_table_types;
+	vector<Identifier> input_table_names;
+	TableFunctionRef empty_ref;
+	BoundTableFunction bound_function(function);
+	TableFunctionBindInput bind_input(inputs, named_parameters, input_table_types, input_table_names,
+	                                  function.function_info.get(), nullptr, bound_function, empty_ref);
+	vector<LogicalType> types;
+	vector<Identifier> names;
+	auto bind_data = function.bind(context, bind_input, types, names);
+	if (types.size() != 1 || types[0].id() != LogicalTypeId::UBIGINT || function.init_local) {
+		throw refuse("ducklake_current_snapshot is not the function it is expected to be");
+	}
+
+	vector<column_t> column_ids {0};
+	vector<idx_t> projection_ids;
+	TableFunctionInitInput init_input(bind_data.get(), column_ids, projection_ids, nullptr);
+	auto global_state = function.init_global ? function.init_global(context, init_input) : nullptr;
+	DataChunk chunk;
+	chunk.Initialize(Allocator::Get(context), types);
+	TableFunctionInput function_input(bind_data.get(), nullptr, global_state.get());
+	function.function(context, function_input, chunk);
+	if (chunk.size() != 1 || chunk.GetValue(0, 0).IsNull()) {
+		throw refuse("ducklake_current_snapshot did not return one snapshot");
+	}
+	return chunk.GetValue(0, 0).GetValue<uint64_t>();
+}
+
+//! $1 of READ_TAGS_SQL: the snapshot that the transaction reads. A catalog whose tags are read (one a policy can match)
+//! must be attached read-only: a transaction that changed its schema reads tables the metadata doesn't describe, which
+//! only read-only excludes.
+static Value TransactionSnapshotParameter(ClientContext &context, AttachedDatabase &ducklake) {
+	if (!ducklake.IsReadOnly()) {
+		throw PermissionException(PolicyError::Format(
+		    "the tables of DuckLake catalog \"%s\" cannot be read while policies are set: a policy can match the "
+		    "catalog, which is attached read-write, and its tags can only be checked when it is attached read-only "
+		    "(ATTACH ... (READ_ONLY))",
+		    ducklake.GetName().GetIdentifierName()));
+	}
+	return Value::BIGINT(NumericCast<int64_t>(CurrentSnapshot(context, ducklake)));
+}
+
 vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, AttachedDatabase &ducklake,
                                                      const vector<DuckLakeTableRequest> &tables) {
 	vector<DuckLakeTableTags> result(tables.size());
@@ -469,7 +533,7 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	for (idx_t i = 0; i < tables.size(); i++) {
 		requests.push_back(RequestValue(i, tables[i]));
 	}
-	vector<Value> parameters {SchemaVersionParameter(context, ducklake),
+	vector<Value> parameters {TransactionSnapshotParameter(context, ducklake),
 	                          Value::LIST(RequestType(), std::move(requests))};
 
 	auto sql = "WITH RECURSIVE\n" + ReadTagsInputs(context, ducklake) + READ_TAGS_SQL;
@@ -487,12 +551,12 @@ vector<DuckLakeTableTags> DuckLakeMetadata::ReadTags(ClientContext &context, Att
 	return result;
 }
 
-// One row per table and view that the transaction sees ($1 is its schema version), with its names and the tags on it at
-// the latest snapshot (no names when it was dropped since). When no snapshot has that schema version (the transaction
-// changed the schema), a single row says so. Table and view ids are drawn from the same sequence
+// One row per table and view that the transaction sees ($1 is the snapshot it reads, as DuckLake reports it), with its
+// names and the tags on it at the latest snapshot (no names when it was dropped since). When the metadata has no such
+// snapshot, a single row says so. Table and view ids are drawn from the same sequence
 static constexpr const char *READ_ENTRY_TAGS_SQL = R"(
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
-current_snapshot AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots WHERE schema_version = $1),
+current_snapshot AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots WHERE snapshot_id = $1),
 entries AS (
 	SELECT table_id AS object_id, schema_id, table_name AS entry_name, begin_snapshot, end_snapshot FROM tables
 	UNION ALL
@@ -529,14 +593,14 @@ vector<DuckLakeEntryTags> DuckLakeMetadata::ReadEntryTags(ClientContext &context
 	                         {"views", "ducklake_view", false},
 	                         {"entry_tags", "ducklake_tag", true}}) +
 	           READ_ENTRY_TAGS_SQL;
-	vector<Value> parameters {SchemaVersionParameter(context, ducklake)};
+	vector<Value> parameters {TransactionSnapshotParameter(context, ducklake)};
 	auto catalog_name = ducklake.GetName().GetIdentifierName();
 	auto what = StringUtil::Format("the tags of DuckLake catalog \"%s\"", catalog_name);
 	vector<DuckLakeEntryTags> result;
 	InternalQuery(context, sql, std::move(parameters), what, [&](const ResultRow &row) {
 		if (!row.Get("snapshot_found").GetValue<bool>()) {
-			throw InvalidInputException(
-			    PolicyError::Format("cannot read %s: the transaction changed the schema of the catalog", what));
+			throw InvalidInputException(PolicyError::Format(
+			    "cannot read %s: the snapshot that the transaction reads is not in its metadata", what));
 		}
 		DuckLakeEntryTags entry;
 		entry.schema = row.Get("schema_name").ToString();

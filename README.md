@@ -18,6 +18,9 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
 - **Tag-driven or by name.** Mask columns by the tags stored in
   [DuckLake](https://github.com/duckdb/ducklake)'s metadata (`pii`), or by name, in any catalog. Tag a new
   column and it is masked on the next query, on every connection.
+- **Read-only DuckLake.** A DuckLake catalog that a policy of the connection can match must be attached `READ_ONLY`;
+  attached read-write, its tables are refused. Other catalogs stay as attached. Whatever manages the lake writes its
+  data and tags through an attach of its own.
 - **Masks that keep the schema.** A masked column keeps its name and type; the mask is any SQL expression over its
   value (`'***'`, `left(val, 2) || '***'`, `sha256(val)`, `round(val, -4)`), with one overload per type.
 - **Row filters with real logic.** A filter is a SQL condition over the table's columns, with subqueries over other
@@ -61,11 +64,11 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
 
 ## Quick start
 
-Start the shell built from this repository (see [installation](#installation)) and load DuckLake and the extension:
+First, prepare a lake as whatever manages it would. Start the shell built from this repository (see
+[installation](#installation)), load DuckLake and attach a lake read-write:
 
 ```sql
 LOAD './build/release/extension/ducklake/ducklake.duckdb_extension';
-LOAD './build/release/extension/access_policies/access_policies.duckdb_extension';
 
 ATTACH 'ducklake:lake.ducklake' AS lake (DATA_PATH 'lake_data/');
 
@@ -99,11 +102,17 @@ WHERE t.table_name = 'customers'
   AND c.end_snapshot IS NULL;
 ```
 
-Now create the policies of a French support agent on the connection, and lock them. The policy statements come from
-the extension's grammar, which the connection activates first. Every column tagged `pii` is masked, and the customers
-table only shows French customers:
+Quit that shell, and start another one for the connection you hand over: it loads the extension and attaches the
+lake read-only. Then create the policies of a French support agent on it, and lock them. The policy statements come
+from the extension's grammar, which the connection activates first. Every column tagged `pii` is masked, and the
+customers table only shows French customers:
 
 ```sql
+LOAD './build/release/extension/ducklake/ducklake.duckdb_extension';
+LOAD './build/release/extension/access_policies/access_policies.duckdb_extension';
+
+ATTACH 'ducklake:lake.ducklake' AS lake (DATA_PATH 'lake_data/', READ_ONLY);
+
 SET active_grammar_extensions = ['access_policies'];
 
 CREATE TEMP MASKING POLICY pii
@@ -259,7 +268,11 @@ The extension is meant for a host (an API server, an MCP server, a notebook back
 with **one connection per principal**:
 
 1. Open a connection, `LOAD` the extensions and `ATTACH` the catalogs the principal may use. `ATTACH`, `LOAD` and
-   `CREATE SECRET` are refused once the connection has a policy.
+   `CREATE SECRET` are refused once the connection has a policy. Attach `READ_ONLY` the DuckLake catalogs that its
+   policies can match (see [metadata queries](#metadata-queries)): while policies are set, the tables of such a
+   catalog attached read-write are refused, since the extension can only tell which table a statement reads when the
+   transaction can't have changed the catalog's schema. Other catalogs stay as attached. Tags are written by other
+   connections (or processes) that attach the catalog read-write, on the same metadata.
 2. Decide which policies apply to the principal (from your users, roles, groups, whatever), and run a script on the
    connection: `SET active_grammar_extensions = ['access_policies']`, their `CREATE TEMP ... POLICY` statements, then
    `SET lock_access_policies = true`. The script can be one query, statements separated by `;`.
@@ -725,8 +738,9 @@ In a session with at least one policy, locked or not (a session without policies
   replacement scans such as `FROM 'file.parquet'`, and any other table function given a path) and `COPY ... TO/FROM`
   are refused on a path that holds the data of an attached DuckLake catalog: under its data path, and the schemas,
   tables, data files and delete files that its metadata records at absolute paths elsewhere (such as files registered
-  with `ducklake_add_data_files`). They are refused on the file (and WAL) of any attached database too. So is a
-  directory above a closed path, since directories are read and written recursively.
+  with `ducklake_add_data_files`). They are refused on the file of any attached database too, and on its write-ahead
+  log files (DuckDB's `.wal`, SQLite's `-wal`, `-shm` and `-journal`). So is a directory above a closed path, since
+  directories are read and written recursively.
   - Paths are normalized before the check: file URLs (`file:/`, `file://`, `file://localhost/`), relative paths (also
     against `file_search_path`), `./`, `..`, doubled slashes, case and symbolic links. A path is checked as DuckDB
     opens it, and as read more loosely (surrounding whitespace, backslashes, a scheme that no file system is loaded
@@ -888,7 +902,8 @@ With `visible`, the boundary names the table and the kinds of policies that appl
 ### Metadata queries
 
 The extension reads DuckLake's metadata through a connection of its own, one per connection with policies. That
-connection is opened the first time it is needed, and pins its settings then (6 `SET SESSION` statements, once). Nothing
+connection is opened the first time it is needed, and pins its search path then (one `SET SESSION`, which
+`lock_configuration` allows); its SQL spells out collations and sort orders, so global settings don't change it. Nothing
 read from the metadata is kept from one statement to the next, so that a tag changed by another connection applies to
 the next statement.
 
@@ -949,11 +964,15 @@ The query fails rather than returning unprotected data when:
   session (protected tables are read-only) or keep them in a catalog the session can't write.
 - **Row filters can't use generated columns** (the scan doesn't read them), views, `WITH`, table functions or
   sampling; tables in their subqueries must be fully qualified.
-- **A DuckLake table is found by its name at the snapshot the transaction reads**, and its tags and names at the
-  latest snapshot: a table renamed or replaced by another connection during the transaction keeps the policies of the
-  table the transaction reads. A transaction that changes the schema of a DuckLake catalog (creates, alters or drops
-  anything in it) can't read the catalog's tables until it commits, since its changes are not in the metadata yet.
-  Time travel to a table or column that no longer exists at the latest snapshot is refused.
+- **DuckLake catalogs that a policy can match must be attached read-only**: while policies are set, the tables of
+  such a catalog attached read-write are refused, writes to them included. A mask without `IN` can match every DuckLake
+  catalog.
+  With visibility policies, the tables and views of a DuckLake catalog attached read-write are never visible by tag,
+  nor by name in a schema that is only partly visible: their metadata isn't read, so they are hidden, as missing ones.
+- **A DuckLake table is found by its name at the snapshot the transaction reads**, as DuckLake's
+  `ducklake_current_snapshot()` reports it, and its tags and names at the latest snapshot: a table renamed or replaced
+  by another connection during the transaction keeps the policies of the table the transaction reads. Time travel to
+  a table or column that no longer exists at the latest snapshot is refused.
 - **Rows inlined by DuckLake** live in the metadata catalog, which is refused; DuckLake still reads them for queries
   on the table.
 - **Table function guard capacity**: the extension guards up to 1024 distinct bind callbacks of each kind. If loading
@@ -1009,7 +1028,7 @@ columns by writing to its metadata tables.
 | `a_configuration.test` | the policy statements: syntax, validation, `DROP`, the lock, `duckdb_access_policies()` |
 | `b_masking.test`, `b_masking_policies.test` | masks: tags, column names, overloads, query shapes, time travel, renames, refusals |
 | `c_row_filters.test`, `c_row_filters_policies.test` | row filters: tables, AND, filter before mask, hidden rows, subqueries, refusals |
-| `d_writes.test` | writes and DDL on protected and unprotected tables |
+| `d_writes.test` | writes and DDL on protected and unprotected tables; DuckLake catalogs a policy can match, attached read-write, refused |
 | `e_closed_paths.test` | DuckLake functions, metadata catalogs, data files, statements, optimizer settings |
 | `e_closed_path_aliases.test` | other names of a closed path: file URLs, symbolic links under a glob (through `test/links/tempdir`), paths as DuckDB reads them, firmlinks on macOS |
 | `f_performance.test` | plain plans when nothing matches, EXPLAIN, pushdown |
@@ -1029,6 +1048,11 @@ columns by writing to its metadata tables.
 | `k_visibility_other_lookups.test` | `visible`: the lookups that the binder of the statement doesn't make: sequences in the parameters of `EXECUTE`, the arguments of `PRAGMA` and index expressions, `index_key`, the owner of `ALTER SEQUENCE ... OWNED BY`; every scalar function of the build is on the reviewed list |
 | `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |
 | `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files, time travel and transactions to a table renamed since |
+| `k_locked_configuration.test` | a host that locks the configuration: policies set, locked and enforced under `lock_configuration` |
+
+The tests keep DuckLake's metadata in SQLite (vendored as the `sqlite_scanner` submodule), attached twice on the same
+metadata: `lake_rw` read-write, where the setup and connections without policies write data and tags, and `lake`
+read-only, which sessions with policies read. A DuckDB metadata file can't be attached twice in one database.
 
 ### Layout
 

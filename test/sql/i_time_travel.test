@@ -20,22 +20,37 @@ SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
 ----
 PII_MASKED
 
-# I1: a transaction that changes the schema of the catalog, while another connection replaces the table with an untagged
-# one under its name: the snapshots that DuckLake could read are not known, so the read is refused
+# I1: a transaction that reads, while another connection replaces the table with an untagged one under its name. DuckLake
+# reads AT a timestamp among the snapshots committed when the transaction started
 statement ok con1
 BEGIN
 
-statement ok con1
-CREATE TABLE lake.scratch(i INTEGER)
+query I con1
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+PII_MASKED
 
 statement ok con2
-ALTER TABLE lake.users RENAME TO users_old
+ALTER TABLE lake_rw.users RENAME TO users_old
 
 statement ok con2
-CREATE TABLE lake.users AS SELECT * REPLACE ('public' AS email) FROM lake.users_old
+CREATE TABLE lake_rw.users AS SELECT * REPLACE ('public' AS email) FROM lake_rw.users_old
+
+# now() is the start of the transaction, before the replacement: the read is resolved at the snapshot the transaction
+# reads, the old table, still masked
+query I con1
+SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+# a timestamp after the replacement (one second after the transaction started, in the past once con2 waited): which of
+# the snapshots committed since DuckLake could pick is not in the metadata, and the schema changed since, so the read is
+# refused
+statement ok con2
+SELECT sleep_ms(1500)
 
 statement error con1
-SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
+SELECT email FROM lake.users AT (TIMESTAMP => now() + INTERVAL 1 SECOND) ORDER BY id LIMIT 1
 ----
 <REGEX>:.*access_policies.*cannot tell the snapshot of DuckLake catalog "lake" that table lake.main.users is read at.*
 
@@ -45,22 +60,22 @@ ROLLBACK
 # I2: a catalog attached at a snapshot, whose schema changed since: DuckLake reads AT a timestamp after that snapshot,
 # so the read is refused
 statement ok con2
-CREATE TABLE lake.t AS SELECT * REPLACE ('public' AS email) FROM lake.users
+CREATE TABLE lake_rw.t AS SELECT * REPLACE ('public' AS email) FROM lake_rw.users
 
 statement ok con2
 SET VARIABLE pinned = (SELECT max(snapshot_id) FROM ducklake_snapshots('lake'))
 
 statement ok con2
-ALTER TABLE lake.t RENAME TO t_public
+ALTER TABLE lake_rw.t RENAME TO t_public
 
 statement ok con2
-ALTER TABLE lake.users_old RENAME TO t
+ALTER TABLE lake_rw.users_old RENAME TO t
 
 statement ok con2
 DETACH lake
 
 statement ok con2
-ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', SNAPSHOT_VERSION getvariable('pinned'))
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', READ_ONLY, SNAPSHOT_VERSION getvariable('pinned'))
 
 statement ok con3
 SET active_grammar_extensions = ['access_policies']

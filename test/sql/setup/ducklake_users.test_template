@@ -1,5 +1,11 @@
-# Shared setup: a DuckLake catalog "lake" with a users table, and statements on con2 (a connection without policies)
-# that tag and untag columns and tables by writing to the metadata tables:
+# Shared setup: a DuckLake catalog with a users table, attached twice on the same metadata, as a host has it:
+#   lake_rw  read-write, where the setup and connections without policies (con2) write data and tags
+#   lake     read-only, which sessions with policies read: the extension only checks the tags of a DuckLake catalog
+#            attached read-only
+# The metadata is kept in SQLite (WAL), which, unlike a DuckDB file, can be attached twice in one database and lets a
+# commit through while other transactions are open.
+#
+# Statements on con2 tag and untag columns and tables by writing to the metadata tables:
 #   EXECUTE tag_column('users', 'email', 'pii', 'true')
 #   EXECUTE untag_column('users', 'email', 'pii')
 #   EXECUTE tag_table('users', 'pii', 'true')
@@ -7,60 +13,67 @@
 
 require ducklake
 
+require sqlite_scanner
+
 require parquet
 
 require json
 
 require access_policies
 
-test-env DUCKLAKE_CONNECTION {TEST_DIR}/{BASE_TEST_NAME}.db
+test-env METADATA_PATH {TEST_DIR}/{BASE_TEST_NAME}.sqlite
+
+test-env DUCKLAKE_CONNECTION sqlite:{TEST_DIR}/{BASE_TEST_NAME}.sqlite
 
 test-env DATA_PATH {TEST_DIR}
 
 statement ok
-ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}')
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake_rw (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', META_JOURNAL_MODE 'WAL')
 
 statement ok
-CREATE TABLE lake.users(id INTEGER, email VARCHAR, age INTEGER, country VARCHAR, profile JSON, address STRUCT(city VARCHAR))
+CREATE TABLE lake_rw.users(id INTEGER, email VARCHAR, age INTEGER, country VARCHAR, profile JSON, address STRUCT(city VARCHAR))
 
 statement ok
-INSERT INTO lake.users VALUES
+INSERT INTO lake_rw.users VALUES
   (1, 'alice@x.io', 31, 'FR', '{"a":1}', {'city': 'Paris'}),
   (2, 'bob@x.io',   45, 'US', '{"b":2}', {'city': 'NYC'}),
   (3, 'chloe@x.io', 27, 'FR', NULL,      {'city': 'Lyon'})
 
 statement ok
-CREATE TABLE lake.other(i INTEGER)
+CREATE TABLE lake_rw.other(i INTEGER)
+
+statement ok
+ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', READ_ONLY)
 
 statement ok con2
 PREPARE tag_column AS
-INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
+INSERT INTO __ducklake_metadata_lake_rw.ducklake_column_tag
 SELECT c.table_id, c.column_id,
-       (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, $3, $4
-FROM __ducklake_metadata_lake.ducklake_column c
-JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
+       (SELECT max(snapshot_id) FROM __ducklake_metadata_lake_rw.ducklake_snapshot), NULL, $3, $4
+FROM __ducklake_metadata_lake_rw.ducklake_column c
+JOIN __ducklake_metadata_lake_rw.ducklake_table t USING (table_id)
 WHERE t.table_name = $1 AND c.column_name = $2
   AND c.end_snapshot IS NULL AND t.end_snapshot IS NULL
 
 statement ok con2
 PREPARE untag_column AS
-DELETE FROM __ducklake_metadata_lake.ducklake_column_tag g
-USING __ducklake_metadata_lake.ducklake_column c, __ducklake_metadata_lake.ducklake_table t
+DELETE FROM __ducklake_metadata_lake_rw.ducklake_column_tag g
+USING __ducklake_metadata_lake_rw.ducklake_column c, __ducklake_metadata_lake_rw.ducklake_table t
 WHERE g.table_id = c.table_id AND g.column_id = c.column_id AND c.table_id = t.table_id
   AND t.table_name = $1 AND c.column_name = $2 AND g.key = $3
   AND c.end_snapshot IS NULL AND t.end_snapshot IS NULL
 
 statement ok con2
 PREPARE tag_table AS
-INSERT INTO __ducklake_metadata_lake.ducklake_tag
-SELECT t.table_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, $2, $3
-FROM __ducklake_metadata_lake.ducklake_table t
+INSERT INTO __ducklake_metadata_lake_rw.ducklake_tag
+SELECT t.table_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake_rw.ducklake_snapshot), NULL, $2, $3
+FROM __ducklake_metadata_lake_rw.ducklake_table t
 WHERE t.table_name = $1 AND t.end_snapshot IS NULL
 
 statement ok con2
 PREPARE untag_table AS
-DELETE FROM __ducklake_metadata_lake.ducklake_tag g
-USING __ducklake_metadata_lake.ducklake_table t
+DELETE FROM __ducklake_metadata_lake_rw.ducklake_tag g
+USING __ducklake_metadata_lake_rw.ducklake_table t
 WHERE g.object_id = t.table_id AND t.table_name = $1 AND g.key = $2 AND t.end_snapshot IS NULL
 
 statement ok con2

@@ -151,18 +151,27 @@ DROP TABLE people
 ----
 access_policies
 
-# a write that only reads a protected table into another table is fine; the copy holds masked values
-statement ok
+# a mask without IN can match every DuckLake catalog, which must then be attached read-only: the session writes none of
+# their tables, protected or not. The read-only catalog refuses the write, and a read-write one can't be used at all
+statement error
 INSERT INTO lake.other VALUES (1)
+----
+<REGEX>:.*read-only mode.*
 
+statement error
+INSERT INTO lake_rw.other VALUES (1)
+----
+<REGEX>:.*access_policies.*DuckLake catalog "lake_rw" cannot be read while policies are set.*attached read-write.*
+
+# a write that only reads a protected table into another table is fine; the copy holds masked values
 statement ok
 INSERT INTO memory.open SELECT id FROM lake.users
 
 statement ok
-CREATE TABLE lake.copy AS SELECT * FROM lake.users
+CREATE TABLE memory.copy AS SELECT * FROM lake.users
 
 query I
-SELECT DISTINCT email FROM lake.copy
+SELECT DISTINCT email FROM memory.copy
 ----
 PII_MASKED
 
@@ -173,13 +182,16 @@ statement ok
 DELETE FROM memory.open WHERE id = 4
 
 statement ok
-ALTER TABLE lake.other ADD COLUMN j INTEGER
+CREATE TABLE memory.scratch(i INTEGER)
 
 statement ok
-CREATE OR REPLACE TABLE lake.other AS SELECT 2 AS i
+ALTER TABLE memory.scratch ADD COLUMN j INTEGER
 
 statement ok
-DROP TABLE lake.other
+CREATE OR REPLACE TABLE memory.scratch AS SELECT 2 AS i
+
+statement ok
+DROP TABLE memory.scratch
 
 statement ok
 CREATE TABLE memory.created AS SELECT 1 AS i
@@ -275,10 +287,10 @@ access_policies
 
 # the connection without policies can still write
 statement ok con2
-INSERT INTO lake.users (id) VALUES (4)
+INSERT INTO lake_rw.users (id) VALUES (4)
 
 statement ok con2
-DELETE FROM lake.users WHERE id = 4
+DELETE FROM lake_rw.users WHERE id = 4
 
 # DROP ... CASCADE drops what depends on the entry, in any schema of its catalog: it is refused when the catalog holds
 # a protected table. An index belongs to its table
@@ -352,3 +364,29 @@ query I con_deps
 SELECT count(*) FROM memory.deps
 ----
 0
+
+# D9: only the DuckLake catalogs that a policy can match must be attached read-only. With a mask scoped to "lake"
+# (read-only), the session reads it masked, and reads and writes "lake_rw" (read-write) as usual
+statement ok con_scoped
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_scoped
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' IN ALL TABLES IN CATALOG lake AS (val VARCHAR) -> 'PII_MASKED'
+
+query I con_scoped
+SELECT email FROM lake.users ORDER BY id LIMIT 1
+----
+PII_MASKED
+
+query I con_scoped
+SELECT email FROM lake_rw.users ORDER BY id LIMIT 1
+----
+alice@x.io
+
+statement ok con_scoped
+INSERT INTO lake_rw.other VALUES (42)
+
+query I con_scoped
+SELECT count(*) FROM lake_rw.other WHERE i = 42
+----
+1

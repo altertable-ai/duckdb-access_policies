@@ -274,7 +274,8 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context, Visibility &vis
 	vector<string> database_directories;
 	for (auto &path : db_manager.GetAttachedDatabasePaths()) {
 		for (auto &normalized : Normalize(context, path)) {
-			for (auto suffix : {"", ".wal", ".wal.checkpoint", ".wal.recovery"}) {
+			// DuckDB's write-ahead log files, then SQLite's, which can hold the metadata of a DuckLake catalog
+			for (auto suffix : {"", ".wal", ".wal.checkpoint", ".wal.recovery", "-wal", "-shm", "-journal"}) {
 				result.push_back({normalized + suffix, "the file of an attached database"});
 			}
 		}

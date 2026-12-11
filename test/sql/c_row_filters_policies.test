@@ -90,10 +90,10 @@ SELECT id, email FROM lake.users
 
 # C7: a filter with a subquery; the table it reads gets its own policies
 statement ok
-CREATE TABLE lake.acl(user_id INTEGER, principal VARCHAR)
+CREATE TABLE lake_rw.acl(user_id INTEGER, principal VARCHAR)
 
 statement ok
-INSERT INTO lake.acl VALUES (1, 'svc_mcp'), (2, 'svc_mcp'), (3, 'someone_else')
+INSERT INTO lake_rw.acl VALUES (1, 'svc_mcp'), (2, 'svc_mcp'), (3, 'someone_else')
 
 statement ok con_acl
 SET active_grammar_extensions = ['access_policies']

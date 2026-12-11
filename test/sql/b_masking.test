@@ -6,7 +6,7 @@ include test/sql/setup/ducklake_users.test_template
 
 # create later snapshots before tagging, so that version 2 holds the rows and predates the tags (B8)
 statement ok
-INSERT INTO lake.other VALUES (1)
+INSERT INTO lake_rw.other VALUES (1)
 
 statement ok
 SET active_grammar_extensions = ['access_policies']
@@ -360,10 +360,10 @@ statement ok con2
 EXECUTE untag_column('users', 'address', 'pii')
 
 statement ok con2
-INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
-SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, 'pii', 'true'
-FROM __ducklake_metadata_lake.ducklake_column c
-JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
+INSERT INTO __ducklake_metadata_lake_rw.ducklake_column_tag
+SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake_rw.ducklake_snapshot), NULL, 'pii', 'true'
+FROM __ducklake_metadata_lake_rw.ducklake_column c
+JOIN __ducklake_metadata_lake_rw.ducklake_table t USING (table_id)
 WHERE t.table_name = 'users' AND c.column_name = 'city' AND c.parent_column IS NOT NULL
   AND c.end_snapshot IS NULL AND t.end_snapshot IS NULL
 
@@ -383,7 +383,7 @@ FR
 
 # B16: a tag follows a renamed column (rename on con2)
 statement ok con2
-ALTER TABLE lake.users RENAME COLUMN email TO mail
+ALTER TABLE lake_rw.users RENAME COLUMN email TO mail
 
 query I
 SELECT DISTINCT mail FROM lake.users
@@ -398,7 +398,7 @@ PII_MASKED
 
 # a renamed table keeps its tags
 statement ok con2
-ALTER TABLE lake.users RENAME TO people
+ALTER TABLE lake_rw.users RENAME TO people
 
 query I
 SELECT DISTINCT mail FROM lake.people
@@ -412,7 +412,7 @@ PII_MASKED
 
 # B17: DuckLake comments are not tags
 statement ok con2
-COMMENT ON COLUMN lake.people.country IS 'true'
+COMMENT ON COLUMN lake_rw.people.country IS 'true'
 
 query I
 SELECT country FROM lake.people WHERE id = 1

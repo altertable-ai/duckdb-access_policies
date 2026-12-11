@@ -6,7 +6,7 @@ include test/sql/setup/ducklake_users.test_template
 
 # create a later snapshot, so that version 2 is an older one that still holds the rows (time travel below)
 statement ok
-INSERT INTO lake.other VALUES (1)
+INSERT INTO lake_rw.other VALUES (1)
 
 statement ok
 SET active_grammar_extensions = ['access_policies']
@@ -277,7 +277,7 @@ SELECT id FROM lake.users WHERE id = 3
 
 # C8: a filter that no longer binds fails the query
 statement ok con2
-ALTER TABLE lake.users DROP COLUMN country
+ALTER TABLE lake_rw.users DROP COLUMN country
 
 statement error
 SELECT id FROM lake.users

@@ -205,7 +205,7 @@ p1@x.io
 
 # B17: DuckLake comments are not tags
 statement ok con2
-COMMENT ON COLUMN lake.users.country IS 'true'
+COMMENT ON COLUMN lake_rw.users.country IS 'true'
 
 statement ok con_comment
 SET active_grammar_extensions = ['access_policies']

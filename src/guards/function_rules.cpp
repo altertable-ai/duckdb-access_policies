@@ -196,6 +196,11 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"parquet_page_index", CheckPaths()},
 	    {"parquet_schema", CheckPaths()},
 	    {"read_duckdb", CheckPaths()},
+	    // SQLite, which can hold the metadata of a DuckLake catalog: its file is closed like that of any attached
+	    // database
+	    {"sqlite_scan", CheckPaths()},
+	    {"sqlite_query", CheckPaths()},
+	    {"sqlite_attach", Refused("it attaches a database, as ATTACH does")},
 	    {"which_secret", CheckPaths()},
 	    {"enable_profiling", CheckPaths()},
 	    // DuckLake functions that return neither rows, files nor statistics of tables, and change no data

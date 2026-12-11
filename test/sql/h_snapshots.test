@@ -26,10 +26,10 @@ SELECT email FROM lake.users ORDER BY id LIMIT 1
 PII_MASKED
 
 statement ok con2
-ALTER TABLE lake.users RENAME TO users_old
+ALTER TABLE lake_rw.users RENAME TO users_old
 
 statement ok con2
-CREATE TABLE lake.users AS SELECT * REPLACE ('public' AS email) FROM lake.users_old
+CREATE TABLE lake_rw.users AS SELECT * REPLACE ('public' AS email) FROM lake_rw.users_old
 
 query I con1
 SELECT email FROM lake.users ORDER BY id LIMIT 1
@@ -50,20 +50,17 @@ SELECT email FROM lake.users_old ORDER BY id LIMIT 1
 ----
 PII_MASKED
 
-# H2: a transaction that changes the schema of the catalog cannot read its protected tables until it commits
-statement ok con1
-BEGIN
-
-statement ok con1
+# H2: a session with policies cannot change the schema of a catalog its policies can match, so the metadata always
+# describes the tables it reads: the read-only catalog refuses the change, and one attached read-write is not read
+statement error con1
 CREATE TABLE lake.scratch(i INTEGER)
+----
+<REGEX>:.*read-only mode.*
 
 statement error con1
-SELECT email FROM lake.users_old
+SELECT email FROM lake_rw.users_old
 ----
-<REGEX>:.*access_policies.*changes the schema of DuckLake catalog "lake".*
-
-statement ok con1
-ROLLBACK
+<REGEX>:.*access_policies.*DuckLake catalog "lake_rw" cannot be read while policies are set.*attached read-write.*
 
 query I con1
 SELECT email FROM lake.users_old ORDER BY id LIMIT 1
@@ -73,7 +70,7 @@ PII_MASKED
 # H3: a read AT a timestamp without a time zone is resolved in the session's time zone, as DuckLake does. Columns a
 # and b swap names after the timestamp: the mask on b (the column that held 'secret' at the timestamp) still applies
 statement ok con2
-CREATE TABLE lake.swapped AS SELECT 'secret' AS a, 'public' AS b
+CREATE TABLE lake_rw.swapped AS SELECT 'secret' AS a, 'public' AS b
 
 statement ok con_tz
 SET TimeZone = 'Pacific/Kiritimati'
@@ -82,13 +79,13 @@ statement ok con_tz
 SET VARIABLE before_swap = current_localtimestamp()
 
 statement ok con2
-ALTER TABLE lake.swapped RENAME a TO tmp
+ALTER TABLE lake_rw.swapped RENAME a TO tmp
 
 statement ok con2
-ALTER TABLE lake.swapped RENAME b TO a
+ALTER TABLE lake_rw.swapped RENAME b TO a
 
 statement ok con2
-ALTER TABLE lake.swapped RENAME tmp TO b
+ALTER TABLE lake_rw.swapped RENAME tmp TO b
 
 statement ok con_tz
 SET active_grammar_extensions = ['access_policies']
@@ -109,8 +106,9 @@ NULL	public
 # H4: when the times of the snapshots do not increase with their ids (clock skew between writers), the snapshot that
 # DuckLake reads AT a timestamp cannot be derived: such reads are refused, other reads are not
 statement ok con2
-UPDATE __ducklake_metadata_lake.ducklake_snapshot SET snapshot_time = snapshot_time - INTERVAL 1 DAY
-WHERE snapshot_id = (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot)
+UPDATE __ducklake_metadata_lake_rw.ducklake_snapshot
+SET snapshot_time = (snapshot_time::TIMESTAMPTZ - INTERVAL 1 DAY)::VARCHAR
+WHERE snapshot_id = (SELECT max(snapshot_id) FROM __ducklake_metadata_lake_rw.ducklake_snapshot)
 
 statement error con_tz
 SELECT a, b FROM lake.swapped AT (TIMESTAMP => getvariable('before_swap'))

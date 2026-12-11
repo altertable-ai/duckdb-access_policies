@@ -105,15 +105,14 @@ vector<string> PolicyResolver::LatestTablePath(const string &display_name, vecto
 	case DuckLakeTableStatus::SNAPSHOT_MISSING:
 		throw PermissionException(PolicyError::Format(
 		    "cannot find the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
-		    "checked (a transaction that changes the schema of DuckLake catalog \"%s\" can read its tables once it "
-		    "commits)",
-		    catalog, display_name, catalog));
+		    "checked",
+		    catalog, display_name));
 	case DuckLakeTableStatus::SNAPSHOT_AMBIGUOUS:
 		throw PermissionException(PolicyError::Format(
 		    "cannot tell the snapshot of DuckLake catalog \"%s\" that table %s is read at, so its policies cannot be "
 		    "checked (a read AT (TIMESTAMP => ...) needs snapshot times that increase with snapshot ids, and no "
-		    "schema change after the snapshot the transaction reads, in it or committed since; AT (VERSION => ...) "
-		    "has no such limit)",
+		    "schema change committed after the snapshot the transaction reads; AT (VERSION => ...) has no such "
+		    "limit)",
 		    catalog, display_name));
 	case DuckLakeTableStatus::TABLE_MISSING:
 		throw PermissionException(

@@ -58,16 +58,16 @@ loop i 0 100
 
 onlyif thread=tagger
 statement ok
-INSERT INTO __ducklake_metadata_lake.ducklake_column_tag
-SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake.ducklake_snapshot), NULL, 'pii', 'true'
-FROM __ducklake_metadata_lake.ducklake_column c
-JOIN __ducklake_metadata_lake.ducklake_table t USING (table_id)
+INSERT INTO __ducklake_metadata_lake_rw.ducklake_column_tag
+SELECT c.table_id, c.column_id, (SELECT max(snapshot_id) FROM __ducklake_metadata_lake_rw.ducklake_snapshot), NULL, 'pii', 'true'
+FROM __ducklake_metadata_lake_rw.ducklake_column c
+JOIN __ducklake_metadata_lake_rw.ducklake_table t USING (table_id)
 WHERE t.table_name = 'users' AND c.column_name = 'country' AND c.end_snapshot IS NULL AND t.end_snapshot IS NULL
 
 onlyif thread=tagger
 statement ok
-DELETE FROM __ducklake_metadata_lake.ducklake_column_tag g
-USING __ducklake_metadata_lake.ducklake_column c
+DELETE FROM __ducklake_metadata_lake_rw.ducklake_column_tag g
+USING __ducklake_metadata_lake_rw.ducklake_column c
 WHERE g.table_id = c.table_id AND g.column_id = c.column_id AND c.column_name = 'country' AND g.key = 'pii'
 
 onlyif thread=reader

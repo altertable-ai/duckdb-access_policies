@@ -94,6 +94,13 @@ ATTACH 'ducklake:secret_lake' AS secret_lake
 statement ok con2
 CREATE TABLE secret_lake.t AS SELECT 'secret' AS a
 
+# attached again read-only, as the session reads it: its metadata, a DuckDB file, can't be attached twice
+statement ok con2
+DETACH secret_lake
+
+statement ok con2
+ATTACH 'ducklake:secret_lake' AS secret_lake (READ_ONLY)
+
 statement error con1
 SELECT count(*) FROM secret_metadata.ducklake_snapshot
 ----
@@ -127,6 +134,13 @@ FROM named_metadata.lake_meta.ducklake_table t
 JOIN named_metadata.lake_meta.ducklake_column c ON c.table_id = t.table_id AND c.column_name = 'email',
      (SELECT max(snapshot_id) AS snapshot_id FROM named_metadata.lake_meta.ducklake_snapshot) s
 WHERE t.table_name = 't'
+
+statement ok con2
+DETACH named_lake
+
+statement ok con2
+ATTACH 'ducklake:{DATA_PATH}/{BASE_TEST_NAME}_named.db' AS named_lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}_named',
+    METADATA_CATALOG 'Named_Metadata', METADATA_SCHEMA 'lake_meta', READ_ONLY)
 
 query I con1
 SELECT email FROM named_lake.t
