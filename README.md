@@ -791,6 +791,7 @@ Every function that DuckLake registers, and how the extension handles it:
 | `ducklake_settings` | table | allowed: catalog type and data path (the data path itself stays closed) |
 | `ducklake_options` | table | allowed: the catalog's options; with `visible`, only when the whole catalog is visible, as it names the schemas and tables that options are set for |
 | `ducklake_set_commit_message` | table | allowed: sets the message of the transaction's next commit |
+| `ducklake_tags` | table | allowed: the names of snapshot tags and the snapshot ids they name (Altertable's DuckLake fork) |
 | `ducklake_scan` | table | refused: reads table rows without the policies |
 | `ducklake_table_insertions`, `ducklake_table_deletions` | table | refused: rows of the table's change history |
 | `ducklake_table_changes` | table macro | refused through the two functions above, which it expands to |
@@ -799,6 +800,7 @@ Every function that DuckLake registers, and how the extension handles it:
 | `ducklake_merge_adjacent_files`, `ducklake_rewrite_data_files`, `ducklake_cleanup_old_files`, `ducklake_delete_orphaned_files`, `ducklake_expire_snapshots`, `ducklake_flush_inlined_data` | table | refused: rewrite or remove data |
 | `ducklake_set_option` | table | refused: can change the data path |
 | `ducklake_commit` | table | refused: commits to the metadata directly |
+| `ducklake_create_tag`, `ducklake_replace_tag`, `ducklake_drop_tag` | table | refused: change the snapshot tags (Altertable's DuckLake fork) |
 | any other `ducklake_*` table function | table | refused: not known to be safe (forks and later versions) |
 | `murmur3_32` | scalar | allowed: a hash of its argument, which goes through the masks |
 | `ducklake_unreadable_macro_default` | scalar | allowed: raises an error about a macro default |
