@@ -589,8 +589,10 @@ statement ok con_prep
 PREPARE p AS SELECT * FROM memory.main.secret
 
 statement ok con_prep
-SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.v_secret"]},
-                                     {"schemas": ["memory.vis"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_prep
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.customers, memory.main.v_secret, SCHEMA memory.vis
 
 statement error con_prep
 EXECUTE p

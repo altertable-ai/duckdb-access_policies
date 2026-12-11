@@ -16,7 +16,6 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "hidden_lookups.hpp"
 #include "hidden_names.hpp"
-#include "own_setting.hpp"
 #include "policy_errors.hpp"
 #include "statement_names.hpp"
 #include "type_oids.hpp"
@@ -260,16 +259,6 @@ void VisibleRows(DataChunk &args, ExpressionState &state, Vector &result) {
 	}
 }
 
-//! (name) -> whether the setting of the row is not the policies' own
-void VisibleSettings(DataChunk &args, ExpressionState &state, Vector &result) {
-	NameIterator names(args.data[0]);
-	auto writer = FlatVector::Writer<bool>(result, args.size());
-	for (idx_t row = 0; row < args.size(); row++) {
-		auto name = names[row];
-		writer.WriteValue(!name.IsValid() || !OwnSetting::IsOwnSetting(name.GetValue().GetString()));
-	}
-}
-
 //! The position of a column of the scan among its projected columns, projecting it if it is not
 idx_t ProjectColumn(LogicalGet &get, const string &function, const char *column_name) {
 	optional_idx index;
@@ -437,7 +426,6 @@ void CheckArguments(Visibility &visibility, const VisibleRule &rule, const strin
 	switch (rule.kind) {
 	case VisibleRuleKind::UNAFFECTED:
 	case VisibleRuleKind::LISTING:
-	case VisibleRuleKind::OWN_SETTING:
 	case VisibleRuleKind::TYPE_ARGUMENT:
 	case VisibleRuleKind::SEQUENCE_ARGUMENT:
 	case VisibleRuleKind::REFUSED:
@@ -538,9 +526,6 @@ void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunc
 		return;
 	}
 	switch (rule.kind) {
-	case VisibleRuleKind::OWN_SETTING:
-		OwnSetting::CheckCurrentSetting(input);
-		return;
 	case VisibleRuleKind::TYPE_ARGUMENT: {
 		// as make_type() binds: the name of the type is its first argument, a constant string
 		auto name = ResolvedNameArgument(visibility, input, CatalogType::TYPE_ENTRY);
@@ -578,13 +563,6 @@ void ProtectListing(Binder &binder, Visibility &visibility, const VisibleRule &r
 	case VisibleRuleKind::LISTING:
 		ProtectObjectListing(binder, visibility, get, rule.listing, slot);
 		return;
-	case VisibleRuleKind::OWN_SETTING: {
-		auto name = ProjectColumn(get, function, "name");
-		auto visible =
-		    FilterScan(get, std::move(slot), {name}, "access_policies_visible_settings", VisibleSettings, nullptr);
-		SecureView(slot, function, std::move(visible));
-		return;
-	}
 	case VisibleRuleKind::UNAFFECTED:
 	case VisibleRuleKind::NAME_ARGUMENT:
 	case VisibleRuleKind::CATALOG_ARGUMENT:

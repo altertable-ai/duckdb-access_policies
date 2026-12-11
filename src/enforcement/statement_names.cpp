@@ -58,8 +58,7 @@ namespace {
 
 class NameWalker {
 public:
-	NameWalker(StatementNameVisitor visit_p, ShowVisitor visit_show_p)
-	    : visit(std::move(visit_p)), visit_show(std::move(visit_show_p)) {
+	explicit NameWalker(StatementNameVisitor visit_p) : visit(std::move(visit_p)) {
 	}
 
 	void Statement(SQLStatement &statement, NameScope scope) {
@@ -225,8 +224,6 @@ public:
 
 private:
 	StatementNameVisitor visit;
-	//! May be empty
-	ShowVisitor visit_show;
 	//! The names (lowercased) of the CTEs of the nodes being walked, which are in scope
 	vector<string> ctes;
 	//! How many parts being walked DuckDB binds within CTEs that the statement doesn't show
@@ -311,21 +308,11 @@ private:
 	void Copied(const ParsedExpression &expression, NameScope scope, STORE store) {
 		auto copy = expression.Copy();
 		bool changed = false;
-		ShowVisitor copied_show;
-		if (visit_show) {
-			copied_show = [&](ShowRef &show) {
-				auto show_changed = visit_show(show);
-				changed = changed || show_changed;
-				return show_changed;
-			};
-		}
-		NameWalker walker(
-		    [&](StatementName &name) {
-			    auto name_changed = visit(name);
-			    changed = changed || name_changed;
-			    return name_changed;
-		    },
-		    std::move(copied_show));
+		NameWalker walker([&](StatementName &name) {
+			auto name_changed = visit(name);
+			changed = changed || name_changed;
+			return name_changed;
+		});
 		walker.Expression(*copy, scope);
 		if (changed) {
 			store(std::move(copy));
@@ -888,9 +875,6 @@ private:
 		}
 		case TableReferenceType::SHOW_REF: {
 			auto &show = ref.Cast<ShowRef>();
-			if (visit_show) {
-				visit_show(show);
-			}
 			if (show.show_type == ShowType::SHOW_FROM && show.qualified_name.Path().size() > 1) {
 				// the schema of SHOW TABLES FROM: the name without its last (empty) part
 				auto schema = show.qualified_name.Parent();
@@ -962,23 +946,23 @@ bool IsEntryTarget(CatalogType type) {
 	}
 }
 
-void Visit(SQLStatement &statement, const StatementNameVisitor &visit, const ShowVisitor &visit_show) {
-	NameWalker walker(visit, visit_show);
+void Visit(SQLStatement &statement, const StatementNameVisitor &visit) {
+	NameWalker walker(visit);
 	walker.Statement(statement, NameScope::SESSION);
 }
 
-void Visit(TableRef &ref, const StatementNameVisitor &visit, const ShowVisitor &visit_show) {
-	NameWalker walker(visit, visit_show);
+void Visit(TableRef &ref, const StatementNameVisitor &visit) {
+	NameWalker walker(visit);
 	walker.ReplacementRef(ref);
 }
 
 void VisitStored(CreateInfo &info, const StatementNameVisitor &visit) {
-	NameWalker walker(visit, nullptr);
+	NameWalker walker(visit);
 	walker.Stored(info);
 }
 
 void Visit(LogicalType &type, const StatementNameVisitor &visit) {
-	NameWalker walker(visit, nullptr);
+	NameWalker walker(visit);
 	walker.ParsedType(type);
 }
 

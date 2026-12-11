@@ -15,8 +15,6 @@
 namespace duckdb {
 
 static constexpr const char *ACCESS_POLICIES_PREFIX = "access_policies";
-//! The setting that sets the `visible` allow-list of a connection
-static constexpr const char *ACCESS_POLICIES_SETTING = "access_policies";
 static constexpr const char *LOCK_SETTING = "lock_access_policies";
 //! The grammar extension of the policy statements, which a connection activates with
 //! SET active_grammar_extensions = ['access_policies']
@@ -34,8 +32,6 @@ struct PolicyError {
 	[[noreturn]] static void Refuse(const string &what, const string &reason);
 	//! Rejects a policy statement: its syntax, its SQL, or what it names
 	[[noreturn]] static void InvalidPolicy(const string &message);
-	//! Rejects the value of the access_policies setting
-	[[noreturn]] static void InvalidSetting(const string &message);
 	//! Rethrows an error from binding the SQL of a policy, naming what it was applied to (`mask "m" to column t.c`).
 	//! Refusals and interruptions are rethrown as they are. Call it from a catch block
 	[[noreturn]] static void RethrowBind(std::exception &ex, const string &what);

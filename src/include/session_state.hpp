@@ -3,7 +3,7 @@
 //
 // session_state.hpp
 //
-// The policies of one connection, its `visible` allow-list, and whether they are locked.
+// The policies of one connection, and whether they are locked.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -17,11 +17,13 @@ namespace duckdb {
 struct EnforcementContext;
 
 //! What a policy statement creates or drops
-enum class PolicyKind : uint8_t { MASK, ROW_FILTER };
+enum class PolicyKind : uint8_t { MASK, ROW_FILTER, VISIBILITY };
 
-//! Holds the policies of a connection, which its CREATE TEMP ... POLICY statements create and SET access_policies gives
-//! a `visible` allow-list, until the host locks them with SET lock_access_policies = true. It is the source of truth
-//! for enforcement
+//! The kind as statements name it: MASKING, ROW FILTER, VISIBILITY
+const char *PolicyKindName(PolicyKind kind);
+
+//! Holds the policies of a connection, which its CREATE TEMP ... POLICY statements create, until the host locks them
+//! with SET lock_access_policies = true. It is the source of truth for enforcement
 class AccessPoliciesState : public ClientContextState {
 public:
 	AccessPoliciesState();
@@ -40,20 +42,19 @@ public:
 	//! Adds a policy. Throws when the policies are locked, or when a policy has its name
 	void CreateMask(MaskPolicy mask);
 	void CreateRowFilter(RowFilterPolicy filter);
-	//! Drops a policy of the kind by name. Throws when the policies are locked, or when it does not exist (unless
-	//! `if_exists`)
-	void Drop(PolicyKind kind, const string &name, bool if_exists);
-	//! The callback of SET and RESET access_policies (NULL for RESET). Throws when the policies are locked, or when
-	//! the setting already has a value
-	void SetVisible(ClientContext &context, const Value &value);
+	//! Also throws when the connection's current schema or search path would not be visible
+	void CreateVisibility(ClientContext &context, VisibilityPolicy policy);
+	//! Drops a policy of the kind by name. Throws when the policies are locked, when it does not exist (unless
+	//! `if_exists`), or when the connection's current schema or search path would not be visible
+	void Drop(ClientContext &context, PolicyKind kind, const string &name, bool if_exists);
 	//! The callback of SET and RESET lock_access_policies. Once locked, the policies and the lock cannot change
 	void SetLock(const Value &value);
 
 	//! The enforcement context lives for one statement
 	void StatementBegin(ClientContext &context) override;
 	void QueryEnd() override;
-	//! With `visible`, the errors of a statement that names hidden objects are raised again on a rebind, as for missing
-	//! ones (HiddenNames::Rewrite)
+	//! With visibility policies, the errors of a statement that names hidden objects are raised again on a rebind, as
+	//! for missing ones (HiddenNames::Rewrite)
 	bool CanRequestRebind() override;
 	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override;
 	//! Throws the error that OnPlanningError kept for the rebind, if any
@@ -78,9 +79,6 @@ private:
 	//! The error to raise on the rebind
 	unique_ptr<ErrorData> pending_error;
 };
-
-//! The callback of the `access_policies` setting, for SET and RESET in every scope
-void SetAccessPolicies(ClientContext &context, SetScope scope, Value &parameter);
 
 //! The callback of the `lock_access_policies` setting, for SET and RESET in every scope
 void SetLockAccessPolicies(ClientContext &context, SetScope scope, Value &parameter);

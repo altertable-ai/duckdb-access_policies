@@ -43,7 +43,6 @@ source:
 | `MissingSchemaOfEntry` | `Catalog::LookupEntry` (`catalog.cpp`) |
 | `NotACatalogOrSchema` | `DuckCatalog::CreateSchema` (`duck_catalog.cpp`) |
 | `MissingSearchPath` | `CatalogSearchPath::Set` (`catalog_search_path.cpp`) |
-| `MissingShowSetting` | `Binder::Bind(ShowRef)` (`bind_showref.cpp`) |
 | `MissingCatalog` | `Catalog::GetCatalog` (`catalog.cpp`), DuckLake's `base_metadata_function.cpp` |
 | `MissingEntry` | `CatalogException::MissingEntry` (`catalog_exception.cpp`) |
 | `WithoutSuggestions` | `StringUtil::CandidatesErrorMessage` (`string_util.cpp`) |
@@ -84,7 +83,6 @@ Other code follows how DuckDB resolves names, or relies on how it behaves. It is
 | `StoredReference` (`hidden_names.cpp`) | DuckDB binds the query of a view and the body of a macro as they are stored, and locates an error where the name is in what it stored |
 | `SCHEMA_CONTENT_TYPES` (`visible_ddl.cpp`) | `DuckSchemaEntry::GetCatalogSet` (`duck_schema_entry.cpp`): the sets of entries of a schema. DuckLake's `TryDropSchema` names what a schema holds too |
 | `GivenOids` (`type_oids.cpp`) | `DuckDBTypesFunction` (`duckdb_types.cpp`): `duckdb_types()` is scanned on one thread |
-| `OwnSetting::HideInShow` (`own_setting.cpp`) | `Binder::Bind(ShowRef)` (`bind_showref.cpp`) |
 | `CallsTableMacroAt` (`hidden_names.cpp`) | `Binder::Bind(TableFunctionRef &)` (`bind_table_function.cpp`), which locates every error of a table macro's body on its call |
 | `FailOnHiddenTypeString`, `TypeStrings::FailOnHiddenTypes` (`type_strings.cpp`) | `TransformStringToUnboundType`, `ParseLogicalTypeInternal` (`type_manager.cpp`): how a type string is parsed, then bound |
 | `PathEntry`, `WithoutHiddenCatalog`, `DefaultSchemaOfCatalog`, `SessionPath::CheckReset` (`session_path.cpp`) | `CatalogSearchPath::Set` (`catalog_search_path.cpp`): a catalog that isn't attached is the outermost schema of an entry, and a name alone that no schema has is the default schema of the catalog of that name. `SchemaSetting::ResetLocal`, `SearchPathSetting::ResetLocal` (`custom_settings.cpp`) |

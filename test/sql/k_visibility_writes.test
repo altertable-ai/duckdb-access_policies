@@ -44,7 +44,7 @@ statement ok con_k8
 CREATE TEMP MASKING POLICY dep_mask ON COLUMN r IN memory.main.hid_dep AS (val) -> NULL
 
 statement ok con_k8
-SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.pk"]}, {"schemas": ["memory.vis"]}]}$$
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.customers, memory.main.pk, SCHEMA memory.vis
 
 statement error con_k8
 COPY memory.main.secret FROM '__TEST_DIR__/k8.csv'
@@ -240,7 +240,10 @@ SELECT count(*) FROM duckdb_tables() WHERE comment IS NOT NULL AND comment <> ''
 # K21: a foreign key to a hidden table, from a visible one: whether a write succeeds would tell whether a hidden row
 # holds the key, so INSERT, UPDATE and COPY FROM on the referencing table are refused, whatever the key
 statement ok con_k21
-SET access_policies = '{"visible": [{"tables": ["memory.main.fk_child"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k21
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.fk_child
 
 statement error con_k21
 INSERT INTO memory.main.fk_child VALUES (1, 1)
@@ -339,8 +342,11 @@ statement ok
 CREATE SCHEMA memory.k22_empty
 
 statement ok con_k22
-SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.k22_partly.listed"]},
-                                     {"schemas": ["memory.k22_full", "memory.k22_open", "memory.k22_empty"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k22
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.customers, memory.k22_partly.listed,
+  SCHEMA memory.k22_full, memory.k22_open, memory.k22_empty
 
 statement error con_k22
 DROP SCHEMA memory.k22_partly

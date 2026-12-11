@@ -3,8 +3,8 @@
 //
 // policy_config.hpp
 //
-// The policies of a connection, as the CREATE TEMP MASKING POLICY and CREATE TEMP ROW FILTER POLICY statements
-// create them, and the `visible` allow-list that the access_policies setting sets.
+// The policies of a connection, as the CREATE TEMP MASKING POLICY, CREATE TEMP ROW FILTER POLICY and CREATE TEMP
+// VISIBILITY POLICY statements create them.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -31,17 +31,12 @@ struct TableSet {
 
 //! A dotted name (catalog, catalog.schema, catalog.schema.table). Compared case-insensitively, like DuckDB identifiers
 struct QualifiedObjectName {
-	vector<string> parts;
-
-	//! Parses a dotted name, where each part may be double-quoted. `owner` names what the name belongs to, for error
-	//! messages (`entry 1 of "visible"`)
-	static QualifiedObjectName Parse(const string &text, idx_t expected_parts, const string &owner);
 	//! A key that two names have in common when they are equal, compared case-insensitively
 	static string Key(const vector<string> &parts);
 };
 
-//! Selects the DuckLake tables (`visible`) or columns (masks) that have a tag, compared exactly. Without a value, any
-//! value matches
+//! Selects the DuckLake tables (visibility policies) or columns (masks) that have a tag, compared exactly. Without a
+//! value, any value matches
 struct TagSelector {
 	string name;
 	optional<string> value;
@@ -103,8 +98,17 @@ struct RowFilterPolicy {
 	string BodyString() const;
 };
 
-//! The objects a connection may see (the `visible` allow-list, with the system and temp catalogs), as keys of their
-//! names. Visibility adds the tables and views that the tag selectors select
+//! Makes what it lists visible: a connection with visibility policies sees what one of them lists, and nothing else
+struct VisibilityPolicy {
+	string name;
+	//! The catalogs (one part), schemas (catalog.schema) and entries of schemas (catalog.schema.name) it lists
+	vector<vector<string>> objects;
+	//! The DuckLake tables and views it lists by tag
+	vector<TagSelector> tags;
+};
+
+//! The objects a connection may see (the union of its visibility policies, with the system and temp catalogs), as keys
+//! of their names. Visibility adds the tables and views that the tag selectors select
 struct VisibleObjects {
 	//! Keys (QualifiedObjectName::Key) of the listed catalogs, schemas (catalog.schema) and entries
 	//! (catalog.schema.name): visible with everything in them
@@ -128,9 +132,8 @@ struct VisibleObjects {
 	bool CatalogFullyListed(const string &catalog) const;
 	bool SchemaFullyListed(const string &catalog, const string &schema) const;
 
-	//! Parses and validates the value of the access_policies setting, `{"visible": [...]}`. Throws an
-	//! InvalidInputException naming access_policies
-	static shared_ptr<const VisibleObjects> ParseSetting(const string &json);
+	//! What the visibility policies make visible, or nullptr when there are none: every object is visible then
+	static shared_ptr<const VisibleObjects> Build(const vector<VisibilityPolicy> &policies);
 };
 
 //! The policies of a connection. A value is never changed once it is shared: creating or dropping a policy makes a
@@ -139,7 +142,8 @@ struct AccessPolicies {
 	//! In the order they were created: of the masks that match a column, the last one applies
 	vector<MaskPolicy> masks;
 	vector<RowFilterPolicy> row_filters;
-	//! The `visible` allow-list, or nullptr when every object is visible
+	vector<VisibilityPolicy> visibility;
+	//! What `visibility` makes visible (VisibleObjects::Build), or nullptr when every object is visible
 	shared_ptr<const VisibleObjects> visible;
 
 	bool HasPolicies() const {

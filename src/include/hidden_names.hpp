@@ -61,8 +61,7 @@ public:
 	explicit HiddenNames(Visibility &visibility_p) : visibility(visibility_p) {
 	}
 
-	//! Replaces, in the statement, the hidden names that the session resolves by names that no entry has, and hides
-	//! the policies' own setting from its SHOW references (OwnSetting::HideInShow)
+	//! Replaces, in the statement, the hidden names that the session resolves by names that no entry has
 	RenamedStatement Rename(SQLStatement &statement);
 	//! Replaces, in the statement, the hidden names that DuckDB resolves in the schema of what the statement defines,
 	//! with the search path of `definition`. Adds to `renamed`

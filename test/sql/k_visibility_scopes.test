@@ -58,8 +58,8 @@ SELECT count(*) AS n FROM duckdb_views() WHERE view_name = 'w1'
 ----
 0
 
-# K17: SHOW TABLES FROM a hidden schema or catalog, in a definition and in the SQL that query() parses; the policies'
-# own setting, a hidden enum of PIVOT, DESCRIBE and a window call there
+# K17: SHOW TABLES FROM a hidden schema or catalog, in a definition and in the SQL that query() parses; a hidden enum
+# of PIVOT, DESCRIBE and a window call there
 statement error con_v
 CREATE VIEW memory.vis.w1 AS SHOW TABLES FROM nix
 ----
@@ -134,11 +134,6 @@ statement error con_v
 SELECT * FROM query('SHOW nosuch_settings')
 ----
 <REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch_settings\ does\ not\ exist!"|"name":"nosuch_settings"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch_settings\ does\ not\ exist!"|"name":"nosuch_settings"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
-
-statement error con_v
-SELECT * FROM query('SHOW access_policies')
-----
-<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ access_policies\ does\ not\ exist!"|"name":"access_policies"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ access_policies\ does\ not\ exist!"|"name":"access_policies"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
 
 statement error con_v
 SELECT * FROM query('SELECT * FROM (PIVOT memory.vis.ok ON a IN nosuch_type USING count(*))')

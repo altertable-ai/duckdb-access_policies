@@ -15,10 +15,6 @@ void PolicyError::InvalidPolicy(const string &message) {
 	throw InvalidInputException(Format("%s", message));
 }
 
-void PolicyError::InvalidSetting(const string &message) {
-	throw InvalidInputException("Invalid value for \"%s\": %s", ACCESS_POLICIES_SETTING, message);
-}
-
 bool PolicyError::IsUnrecoverable(const ErrorData &error) {
 	switch (error.Type()) {
 	case ExceptionType::INTERRUPT:

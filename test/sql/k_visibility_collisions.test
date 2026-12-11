@@ -54,7 +54,10 @@ ATTACH ':memory:' AS viscat2
 
 # con_all sees the whole catalog memory, and so its nested schemas
 statement ok con_all
-SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_all
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG memory
 
 query I con_all
 SELECT x FROM vis.sub.st
@@ -247,7 +250,10 @@ CREATE VIEW vis.sub.made_view AS SELECT x FROM vis.sub.st
 # and the search path of the session: where the schema is hidden it is the catalog, as where the schema was never
 # created
 statement ok con_cat
-SET access_policies = '{"visible": [{"catalogs": ["viscat", "viscat2"]}, {"schemas": ["memory.vis"]}, {"tables": ["memory.main.customers"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_cat
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG viscat, viscat2, SCHEMA memory.vis, TABLE memory.main.customers
 
 statement ok con_cat
 USE viscat

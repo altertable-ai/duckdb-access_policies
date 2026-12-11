@@ -98,6 +98,25 @@ void AccessPoliciesState::CreateRowFilter(RowFilterPolicy filter) {
 	});
 }
 
+//! Makes what the visibility policies list visible, checking that the session's current schema and search path stay
+//! visible. `what` names the statement, for the error
+static void UpdateVisible(ClientContext &context, AccessPolicies &changed, const string &what) {
+	changed.visible = VisibleObjects::Build(changed.visibility);
+	if (changed.visible) {
+		Visibility visibility(context, changed.visible);
+		SessionPath::CheckSession(visibility, what);
+	}
+}
+
+void AccessPoliciesState::CreateVisibility(ClientContext &context, VisibilityPolicy policy) {
+	Change("CREATE VISIBILITY POLICY", [&](AccessPolicies &changed) {
+		CheckNewName(changed, policy.name);
+		auto what = StringUtil::Format("visibility policy \"%s\"", policy.name);
+		changed.visibility.push_back(std::move(policy));
+		UpdateVisible(context, changed, what);
+	});
+}
+
 template <class POLICY>
 static bool Erase(vector<POLICY> &list, const string &name) {
 	auto entry = std::find_if(list.begin(), list.end(),
@@ -109,38 +128,43 @@ static bool Erase(vector<POLICY> &list, const string &name) {
 	return true;
 }
 
-void AccessPoliciesState::Drop(PolicyKind kind, const string &name, bool if_exists) {
-	auto kind_name = kind == PolicyKind::MASK ? "MASKING POLICY" : "ROW FILTER POLICY";
-	Change(StringUtil::Format("DROP %s", kind_name), [&](AccessPolicies &changed) {
-		auto erased = kind == PolicyKind::MASK ? Erase(changed.masks, name) : Erase(changed.row_filters, name);
+const char *PolicyKindName(PolicyKind kind) {
+	switch (kind) {
+	case PolicyKind::MASK:
+		return "MASKING";
+	case PolicyKind::ROW_FILTER:
+		return "ROW FILTER";
+	case PolicyKind::VISIBILITY:
+		return "VISIBILITY";
+	}
+	throw InternalException("access_policies: unknown policy kind %d", static_cast<int>(kind));
+}
+
+void AccessPoliciesState::Drop(ClientContext &context, PolicyKind kind, const string &name, bool if_exists) {
+	auto kind_name = StringUtil::Format("%s POLICY", PolicyKindName(kind));
+	auto what = "DROP " + kind_name;
+	Change(what, [&](AccessPolicies &changed) {
+		// whether a policy of the kind had the name
+		auto erase = [&]() {
+			switch (kind) {
+			case PolicyKind::MASK:
+				return Erase(changed.masks, name);
+			case PolicyKind::ROW_FILTER:
+				return Erase(changed.row_filters, name);
+			case PolicyKind::VISIBILITY:
+				if (!Erase(changed.visibility, name)) {
+					return false;
+				}
+				UpdateVisible(context, changed, StringUtil::Format("%s \"%s\"", what, name));
+				return true;
+			}
+			throw InternalException("access_policies: unknown policy kind %d", static_cast<int>(kind));
+		};
+		auto erased = erase();
 		if (!erased && !if_exists) {
 			PolicyError::InvalidPolicy(
 			    StringUtil::Format("there is no %s named \"%s\"", StringUtil::Lower(kind_name), name));
 		}
-	});
-}
-
-void AccessPoliciesState::SetVisible(ClientContext &context, const Value &value) {
-	if (value.IsNull()) {
-		// RESET: refused once the setting has a value, or the policies are locked
-		Change("RESET access_policies", [&](AccessPolicies &changed) {
-			if (changed.visible) {
-				throw PermissionException("\"%s\" is already set for this connection and cannot be changed or reset",
-				                          ACCESS_POLICIES_SETTING);
-			}
-		});
-		return;
-	}
-	Change("SET access_policies", [&](AccessPolicies &changed) {
-		if (changed.visible) {
-			// this covers SET and SET SESSION
-			throw PermissionException("\"%s\" is already set for this connection and cannot be changed or reset",
-			                          ACCESS_POLICIES_SETTING);
-		}
-		auto visible = VisibleObjects::ParseSetting(StringValue::Get(value));
-		Visibility visibility(context, visible);
-		SessionPath::CheckSession(visibility);
-		changed.visible = std::move(visible);
 	});
 }
 
@@ -197,14 +221,6 @@ RebindQueryInfo AccessPoliciesState::OnRebindPreparedStatement(ClientContext &co
                                                                BindPreparedStatementCallbackInfo &info,
                                                                RebindQueryInfo current_rebind) {
 	return GetPolicies()->HasPolicies() ? RebindQueryInfo::ATTEMPT_TO_REBIND : current_rebind;
-}
-
-void SetAccessPolicies(ClientContext &context, SetScope scope, Value &parameter) {
-	if (scope == SetScope::GLOBAL) {
-		throw PermissionException("\"%s\" can only be set for a connection (SET or SET SESSION), not with SET GLOBAL",
-		                          ACCESS_POLICIES_SETTING);
-	}
-	AccessPoliciesState::GetOrCreate(context).SetVisible(context, parameter);
 }
 
 void SetLockAccessPolicies(ClientContext &context, SetScope scope, Value &parameter) {

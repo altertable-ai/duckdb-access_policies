@@ -45,8 +45,6 @@ CatalogException MissingSchemaOfEntry(CatalogType type, const vector<string> &sc
 CatalogException NotACatalogOrSchema(const Identifier &root);
 //! SET schema / SET search_path to a missing schema (CatalogSearchPath::Set, catalog_search_path.cpp)
 CatalogException MissingSearchPath(CatalogSetPathType set_type, const string &path);
-//! SHOW of a missing setting, with show_behavior = 'setting' (Binder::Bind(ShowRef), bind_showref.cpp)
-CatalogException MissingShowSetting(const string &name);
 //! A table function of a catalog, given a missing catalog: pragma_metadata_info (Catalog::GetCatalog, catalog.cpp)
 //! and the DuckLake functions (base_metadata_function.cpp of DuckLake)
 enum class CatalogFunctionError : uint8_t { CATALOG, DUCKLAKE };

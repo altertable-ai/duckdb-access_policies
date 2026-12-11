@@ -379,7 +379,10 @@ statement ok con_s
 USE memory.vis
 
 statement ok con_s
-SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_s
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.vis
 
 statement error con_s
 SELECT * FROM (PIVOT pv ON k IN nosuch_type USING sum(v))

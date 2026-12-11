@@ -44,10 +44,6 @@ CatalogException MissingSearchPath(CatalogSetPathType set_type, const string &pa
 	                        set_type == CatalogSetPathType::SET_SCHEMA ? "SET schema" : "SET search_path", path);
 }
 
-CatalogException MissingShowSetting(const string &name) {
-	return CatalogException("Setting with name \"%s\" does not exist", name);
-}
-
 BinderException MissingCatalog(CatalogFunctionError error, const string &name) {
 	switch (error) {
 	case CatalogFunctionError::DUCKLAKE:

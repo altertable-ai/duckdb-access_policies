@@ -92,5 +92,4 @@ statement ok con_v
 CREATE TEMP ROW FILTER POLICY acl ON memory.main.customers USING (id IN (SELECT id FROM memory.main.acl))
 
 statement ok con_v
-SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.v_secret"]},
-                                     {"schemas": ["memory.vis"]}]}$$
+CREATE TEMP VISIBILITY POLICY visible ON TABLE memory.main.customers, memory.main.v_secret, SCHEMA memory.vis

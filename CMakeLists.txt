@@ -33,7 +33,6 @@ set(EXTENSION_SOURCES
     src/enforcement/hidden_lookups.cpp
     src/enforcement/hidden_names.cpp
     src/enforcement/hidden_renames.cpp
-    src/enforcement/own_setting.cpp
     src/enforcement/statement_names.cpp
     src/enforcement/type_oids.cpp
     src/enforcement/type_strings.cpp

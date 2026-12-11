@@ -40,11 +40,12 @@ struct PolicyStatementData : public ParserExtensionParseData {
 	vector<TableSet> tables;
 	//! Row filters
 	string filter_sql;
+	//! Visibility policies: the catalogs, schemas and entries they list (their tags are in `tags`)
+	vector<vector<string>> objects;
 
 	//! The statement, for messages: CREATE MASKING POLICY
 	string What() const {
-		return StringUtil::Format("%s %s POLICY", drop ? "DROP" : "CREATE",
-		                          kind == PolicyKind::MASK ? "MASKING" : "ROW FILTER");
+		return StringUtil::Format("%s %s POLICY", drop ? "DROP" : "CREATE", PolicyKindName(kind));
 	}
 
 	unique_ptr<ParserExtensionParseData> Copy() const override {
@@ -70,15 +71,19 @@ constexpr const char *CREATE_MASK_RULE =
 constexpr const char *CREATE_ROW_FILTER_RULE =
     "AccessPolicyCreateRowFilter <- 'CREATE' AccessPolicyTemporary? 'ROW' 'FILTER' 'POLICY' AccessPolicyName 'ON' "
     "List(AccessPolicyTables) 'USING' '(' AccessPolicyCondition ')'";
+constexpr const char *CREATE_VISIBILITY_RULE =
+    "AccessPolicyCreateVisibility <- 'CREATE' AccessPolicyTemporary? 'VISIBILITY' 'POLICY' AccessPolicyName 'ON' "
+    "List(AccessPolicyVisibleObject)";
 constexpr const char *DROP_RULE = "AccessPolicyDrop <- 'DROP' AccessPolicyTemporary? AccessPolicyKind 'POLICY' "
                                   "AccessPolicyIfExists? AccessPolicyName";
 
 //! The rules that the statements are made of
 const char *const PART_RULES[] = {
     "AccessPolicyTemporary <- 'TEMP' / 'TEMPORARY'",
-    "AccessPolicyKind <- AccessPolicyMasking / AccessPolicyRowFilter",
+    "AccessPolicyKind <- AccessPolicyMasking / AccessPolicyRowFilter / AccessPolicyVisibility",
     "AccessPolicyMasking <- 'MASKING'",
     "AccessPolicyRowFilter <- 'ROW' 'FILTER'",
+    "AccessPolicyVisibility <- 'VISIBILITY'",
     "AccessPolicyIfExists <- 'IF' 'EXISTS'",
     "AccessPolicyName <- ColId",
     "AccessPolicyMaskTarget <- AccessPolicyTags / AccessPolicyColumns",
@@ -92,6 +97,11 @@ const char *const PART_RULES[] = {
     "AccessPolicyContainer <- AccessPolicySchema / AccessPolicyCatalog",
     "AccessPolicySchema <- 'SCHEMA'",
     "AccessPolicyCatalog <- 'CATALOG'",
+    // the kind of an object applies to the names after it, until the next kind
+    "AccessPolicyVisibleObject <- AccessPolicyObjectKind? AccessPolicyQualifiedName AccessPolicyTagValue?",
+    "AccessPolicyObjectKind <- AccessPolicyCatalog / AccessPolicySchema / AccessPolicyTable / AccessPolicyTagKind",
+    "AccessPolicyTable <- 'TABLE'",
+    "AccessPolicyTagKind <- 'TAG'",
     "AccessPolicyQualifiedName <- AccessPolicyName AccessPolicyNamePart*",
     "AccessPolicyNamePart <- '.' ColLabel",
     "AccessPolicyOverload <- '(' AccessPolicyName AccessPolicyType? ')' '->' AccessPolicyExpression",
@@ -300,26 +310,102 @@ void ReadMask(PEGTransformer &transformer, ParseResult &result, PolicyStatementD
 	}
 }
 
+void ReadVisibility(PEGTransformer &transformer, ParseResult &result, PolicyStatementData &data) {
+	enum class ObjectKind : uint8_t { NONE, CATALOG, SCHEMA, TABLE, TAG };
+	auto kind = ObjectKind::NONE;
+	for (auto &object : FindAll(result, "AccessPolicyVisibleObject")) {
+		auto kind_result = FindFirst(object, "AccessPolicyObjectKind");
+		if (kind_result) {
+			if (FindFirst(*kind_result, "AccessPolicyCatalog")) {
+				kind = ObjectKind::CATALOG;
+			} else if (FindFirst(*kind_result, "AccessPolicySchema")) {
+				kind = ObjectKind::SCHEMA;
+			} else if (FindFirst(*kind_result, "AccessPolicyTable")) {
+				kind = ObjectKind::TABLE;
+			} else {
+				kind = ObjectKind::TAG;
+			}
+		}
+		auto parts = ReadQualifiedName(transformer, Require(object, "AccessPolicyQualifiedName"));
+		auto value = FindFirst(object, "AccessPolicyTagValue");
+		if (value && kind != ObjectKind::TAG) {
+			SyntaxError(data, "only a TAG has a value");
+		}
+		switch (kind) {
+		case ObjectKind::NONE:
+			SyntaxError(data, "say what the first name is: CATALOG, SCHEMA, TABLE or TAG");
+		case ObjectKind::CATALOG:
+			if (parts.size() != 1) {
+				SyntaxError(data, "a catalog name has a single part");
+			}
+			break;
+		case ObjectKind::SCHEMA:
+			if (parts.size() != 2) {
+				SyntaxError(data, "a schema must be named with its catalog: catalog.schema");
+			}
+			break;
+		case ObjectKind::TABLE:
+			if (parts.size() != 3) {
+				SyntaxError(data, "a table must be named with its catalog and schema: catalog.schema.table");
+			}
+			break;
+		case ObjectKind::TAG: {
+			if (parts.size() != 1) {
+				SyntaxError(data, "a tag name has a single part");
+			}
+			TagSelector tag;
+			tag.name = std::move(parts[0]);
+			if (value) {
+				tag.value = ReadString(*value);
+			}
+			data.tags.push_back(std::move(tag));
+			continue;
+		}
+		}
+		data.objects.push_back(std::move(parts));
+	}
+}
+
+//! Reads what a CREATE statement of the kind says after the policy name
+void ReadCreate(PEGTransformer &transformer, ParseResult &result, PolicyStatementData &data) {
+	switch (data.kind) {
+	case PolicyKind::MASK:
+		ReadMask(transformer, result, data);
+		return;
+	case PolicyKind::ROW_FILTER:
+		data.tables = ReadTableSets(transformer, result, data);
+		data.filter_sql = SourceText(transformer, Require(result, "AccessPolicyCondition"));
+		return;
+	case PolicyKind::VISIBILITY:
+		ReadVisibility(transformer, result, data);
+		return;
+	}
+	throw InternalException("access_policies: unknown policy kind %d", static_cast<int>(data.kind));
+}
+
 //! The statement for a parse result of one of the statement rules
 unique_ptr<SQLStatement> ReadStatement(PEGTransformer &transformer, ParseResult &result, PolicyKind kind, bool drop) {
 	auto data = make_uniq<PolicyStatementData>();
 	data->drop = drop;
 	data->kind = kind;
 	if (drop) {
-		data->kind = FindFirst(result, "AccessPolicyMasking") ? PolicyKind::MASK : PolicyKind::ROW_FILTER;
+		if (FindFirst(result, "AccessPolicyMasking")) {
+			data->kind = PolicyKind::MASK;
+		} else if (FindFirst(result, "AccessPolicyRowFilter")) {
+			data->kind = PolicyKind::ROW_FILTER;
+		} else if (FindFirst(result, "AccessPolicyVisibility")) {
+			data->kind = PolicyKind::VISIBILITY;
+		} else {
+			throw InternalException("access_policies: no policy kind in the parse result of %s", result.Name());
+		}
 		data->if_exists = FindFirst(result, "AccessPolicyIfExists") != nullptr;
 	} else if (!FindFirst(result, "AccessPolicyTemporary")) {
 		SyntaxError(*data, "policies only live for the connection: write CREATE TEMP");
 	}
 	// the policy name comes before any other name in every statement
 	data->name = ReadName(transformer, Require(result, "AccessPolicyName"));
-	if (drop) {
-		// done
-	} else if (kind == PolicyKind::MASK) {
-		ReadMask(transformer, result, *data);
-	} else {
-		data->tables = ReadTableSets(transformer, result, *data);
-		data->filter_sql = SourceText(transformer, Require(result, "AccessPolicyCondition"));
+	if (!drop) {
+		ReadCreate(transformer, result, *data);
 	}
 	ParserExtension extension;
 	extension.plan_function = PlanPolicyStatement;
@@ -339,8 +425,9 @@ arena_ptr<TransformProcess> TransformStatement(PEGTransformer &transformer, Pars
 class PolicyGrammar final : public GrammarExtension {
 public:
 	PolicyGrammar()
-	    : GrammarExtension(GRAMMAR_EXTENSION_NAME, "CREATE TEMP MASKING POLICY, CREATE TEMP ROW FILTER POLICY and "
-	                                               "DROP ... POLICY: the access policies of the connection") {
+	    : GrammarExtension(GRAMMAR_EXTENSION_NAME,
+	                       "CREATE TEMP MASKING POLICY, CREATE TEMP ROW FILTER POLICY, CREATE TEMP VISIBILITY POLICY "
+	                       "and DROP ... POLICY: the access policies of the connection") {
 	}
 
 	vector<GrammarChange> GetChanges() const override {
@@ -348,11 +435,14 @@ public:
 		changes.push_back(GrammarChange::AddRule(CREATE_MASK_RULE, TransformStatement<PolicyKind::MASK, false>));
 		changes.push_back(
 		    GrammarChange::AddRule(CREATE_ROW_FILTER_RULE, TransformStatement<PolicyKind::ROW_FILTER, false>));
+		changes.push_back(
+		    GrammarChange::AddRule(CREATE_VISIBILITY_RULE, TransformStatement<PolicyKind::VISIBILITY, false>));
 		changes.push_back(GrammarChange::AddRule(DROP_RULE, TransformStatement<PolicyKind::MASK, true>));
 		for (auto rule : PART_RULES) {
 			changes.push_back(GrammarChange::AddRule(rule));
 		}
-		for (auto statement : {"AccessPolicyCreateMask", "AccessPolicyCreateRowFilter", "AccessPolicyDrop"}) {
+		for (auto statement : {"AccessPolicyCreateMask", "AccessPolicyCreateRowFilter", "AccessPolicyCreateVisibility",
+		                       "AccessPolicyDrop"}) {
 			changes.push_back(GrammarChange::PrependChoice("Statement", statement));
 		}
 		return changes;
@@ -427,6 +517,14 @@ RowFilterPolicy BuildRowFilter(ClientContext &context, const PolicyStatementData
 	return filter;
 }
 
+VisibilityPolicy BuildVisibility(const PolicyStatementData &data) {
+	VisibilityPolicy policy;
+	policy.name = data.name;
+	policy.objects = data.objects;
+	policy.tags = data.tags;
+	return policy;
+}
+
 //===--------------------------------------------------------------------===//
 // Planning and running
 //===--------------------------------------------------------------------===//
@@ -438,6 +536,7 @@ struct PolicyChange : public TableFunctionInfo {
 	string name;
 	optional<MaskPolicy> mask;
 	optional<RowFilterPolicy> row_filter;
+	optional<VisibilityPolicy> visibility;
 };
 
 struct PolicyChangeData : public TableFunctionData {
@@ -477,12 +576,30 @@ void PolicyChangeFunction(ClientContext &context, TableFunctionInput &input, Dat
 	auto &change = *input.bind_data->Cast<PolicyChangeData>().change;
 	auto &policies = AccessPoliciesState::GetOrCreate(context);
 	if (change.drop) {
-		policies.Drop(change.kind, change.name, change.if_exists);
+		policies.Drop(context, change.kind, change.name, change.if_exists);
 	} else if (change.mask) {
 		policies.CreateMask(*change.mask);
 	} else if (change.row_filter) {
 		policies.CreateRowFilter(*change.row_filter);
+	} else if (change.visibility) {
+		policies.CreateVisibility(context, *change.visibility);
 	}
+}
+
+//! The policy that a CREATE statement creates
+void BuildPolicy(ClientContext &context, const PolicyStatementData &data, PolicyChange &change) {
+	switch (data.kind) {
+	case PolicyKind::MASK:
+		change.mask = BuildMask(context, data);
+		return;
+	case PolicyKind::ROW_FILTER:
+		change.row_filter = BuildRowFilter(context, data);
+		return;
+	case PolicyKind::VISIBILITY:
+		change.visibility = BuildVisibility(data);
+		return;
+	}
+	throw InternalException("access_policies: unknown policy kind %d", static_cast<int>(data.kind));
 }
 
 ParserExtensionPlanResult PlanPolicyStatement(ParserExtensionInfo *info, ClientContext &context,
@@ -495,11 +612,7 @@ ParserExtensionPlanResult PlanPolicyStatement(ParserExtensionInfo *info, ClientC
 	change->if_exists = data.if_exists;
 	change->name = data.name;
 	if (!data.drop) {
-		if (data.kind == PolicyKind::MASK) {
-			change->mask = BuildMask(context, data);
-		} else {
-			change->row_filter = BuildRowFilter(context, data);
-		}
+		BuildPolicy(context, data, *change);
 	}
 	ParserExtensionPlanResult result;
 	result.function = TableFunction(Identifier(POLICY_STATEMENT_FUNCTION), {}, PolicyChangeFunction, PolicyChangeBind,
@@ -525,6 +638,7 @@ vector<vector<Value>> ListPolicies(ClientContext &context) {
 		rows.push_back(
 		    {Value(filter.name), Value("ROW FILTER"), Value(filter.TargetString()), Value(filter.BodyString())});
 	}
+	// a connection with visibility policies can't list its policies, which name what it may not see
 	return rows;
 }
 

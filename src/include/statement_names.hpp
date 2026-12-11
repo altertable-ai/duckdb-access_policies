@@ -89,8 +89,6 @@ struct StatementName {
 
 //! Called on each name; returns whether it changed the name
 using StatementNameVisitor = std::function<bool(StatementName &name)>;
-//! Called on each SHOW and DESCRIBE reference; returns whether it changed the reference
-using ShowVisitor = std::function<bool(ShowRef &show)>;
 
 namespace StatementNames {
 
@@ -98,12 +96,10 @@ namespace StatementNames {
 //! their target. Schemas are visited too (DROP SCHEMA, ALTER SCHEMA). A statement that names another kind of entry
 //! names something Visit doesn't know of: it must be refused, or name nothing that `visible` hides
 bool IsEntryTarget(CatalogType type);
-//! Visits the names of catalog entries of the statement, and its SHOW and DESCRIBE references when `visit_show` is
-//! given
-void Visit(SQLStatement &statement, const StatementNameVisitor &visit, const ShowVisitor &visit_show = nullptr);
-//! Visits the names of catalog entries of a table reference (one that a table function replaced itself with), and
-//! its SHOW and DESCRIBE references when `visit_show` is given
-void Visit(TableRef &ref, const StatementNameVisitor &visit, const ShowVisitor &visit_show = nullptr);
+//! Visits the names of catalog entries of the statement
+void Visit(SQLStatement &statement, const StatementNameVisitor &visit);
+//! Visits the names of catalog entries of a table reference (one that a table function replaced itself with)
+void Visit(TableRef &ref, const StatementNameVisitor &visit);
 //! Visits the names of catalog entries of what a CREATE stores as it is written, to bind it when it is used: the
 //! query of a view, the bodies of macros
 void VisitStored(CreateInfo &info, const StatementNameVisitor &visit);

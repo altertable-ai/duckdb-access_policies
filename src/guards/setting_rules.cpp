@@ -45,8 +45,8 @@ void SettingRules::Check(PathGuard &paths, const string &name, SetScope scope, o
 		// policies cannot read variables
 		return;
 	}
-	if (StringUtil::CIEquals(name, LOCK_SETTING) || StringUtil::CIEquals(name, ACCESS_POLICIES_SETTING)) {
-		// the settings refuse to be changed once they are set, and once the policies are locked
+	if (StringUtil::CIEquals(name, LOCK_SETTING)) {
+		// the setting refuses to be changed once it is set
 		return;
 	}
 	auto what = StringUtil::Format("%s %s", value ? "SET" : "RESET", name);

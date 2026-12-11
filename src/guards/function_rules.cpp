@@ -54,12 +54,6 @@ VisibleRule Listing(ListingRule listing) {
 	return rule;
 }
 
-VisibleRule OwnSetting() {
-	VisibleRule rule;
-	rule.kind = VisibleRuleKind::OWN_SETTING;
-	return rule;
-}
-
 VisibleRule TypeArgument() {
 	VisibleRule rule;
 	rule.kind = VisibleRuleKind::TYPE_ARGUMENT;
@@ -266,7 +260,7 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"duckdb_secret_types", Allowed()},
 	    {"duckdb_secrets", Allowed(RefusedWhenVisible(VISIBLE_SECRETS_REASON))},
 	    {"duckdb_sequences", Allowed(Listing({{"database_name", "schema_name", "sequence_name"}}, "schema_oid"))},
-	    {"duckdb_settings", Allowed(OwnSetting())},
+	    {"duckdb_settings", Allowed()},
 	    {"duckdb_tables", Allowed(Listing({{"database_name", "schema_name", "table_name"}}, "schema_oid"))},
 	    {"duckdb_temporary_files", Allowed(RefusedWhenVisible(VISIBLE_FILES_REASON))},
 	    {"duckdb_triggers", Allowed(Listing({{"database_name", "schema_name", "table_name"}}, "schema_oid"))},
@@ -326,7 +320,7 @@ const case_insensitive_map_t<FunctionRule> &ScalarRules() {
 	    // the statistics of every row (a filter that no row can match turns into an empty result)
 	    {"json_serialize_plan", Refused("it returns the optimized plan inside the boundary of protected tables, which "
 	                                    "depends on the statistics of the rows the policies hide")},
-	    {"current_setting", Allowed(OwnSetting())},
+	    {"current_setting", Allowed()},
 	    // it binds the type it is given by name with a binder of its own, which finds hidden types
 	    {"make_type", Allowed(TypeArgument())},
 	    // they resolve the name of the sequence from a string, where DuckDB finds a name ambiguous with a hidden
@@ -361,8 +355,6 @@ const char *VisibleKindName(VisibleRuleKind kind) {
 		return "unaffected";
 	case VisibleRuleKind::LISTING:
 		return "listing";
-	case VisibleRuleKind::OWN_SETTING:
-		return "own setting";
 	case VisibleRuleKind::NAME_ARGUMENT:
 		return "name argument";
 	case VisibleRuleKind::CATALOG_ARGUMENT:

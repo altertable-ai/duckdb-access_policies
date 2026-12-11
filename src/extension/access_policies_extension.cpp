@@ -29,11 +29,6 @@ static void LoadInternal(ExtensionLoader &loader) {
 	auto &db = loader.GetDatabaseInstance();
 	auto &config = DBConfig::GetConfig(db);
 
-	config.AddExtensionOption(
-	    ACCESS_POLICIES_SETTING,
-	    "The `visible` allow-list of this connection, as JSON. It can be set once per connection, "
-	    "and cannot be changed or reset afterwards",
-	    LogicalType::VARCHAR, Value(), SetAccessPolicies, SetScope::SESSION);
 	config.AddExtensionOption(LOCK_SETTING,
 	                          "Locks the access policies of this connection: once true, they cannot be created or "
 	                          "dropped, and the setting cannot be changed or reset",

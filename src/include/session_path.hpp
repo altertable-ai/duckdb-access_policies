@@ -25,9 +25,10 @@ void ResolveSet(Visibility &visibility, const Identifier &name, SetScope scope, 
 //! RESET of the setting `name`, when it is the schema or the search path: refused when the default schema it goes back
 //! to is hidden
 void CheckReset(Visibility &visibility, const Identifier &name, SetScope scope);
-//! `visible` is set only where the connection's current schema and search path are visible: the session would
-//! otherwise resolve names in a schema it can't see
-void CheckSession(Visibility &visibility);
+//! Visibility policies are created and dropped only where the connection's current schema and search path stay
+//! visible: the session would otherwise resolve names in a schema it can't see. `what` names the statement, for the
+//! error (`visibility policy "v"`)
+void CheckSession(Visibility &visibility, const string &what);
 
 } // namespace SessionPath
 

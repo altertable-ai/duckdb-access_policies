@@ -10,7 +10,9 @@
 //     ON { TAG tag [= 'value'], ... | COLUMN column, ... } [IN tables, ...]
 //     AS (val TYPE) -> expression, ..., (val) -> expression
 //   CREATE TEMP ROW FILTER POLICY name ON tables, ... USING (condition)
-//   DROP [TEMP] { MASKING | ROW FILTER } POLICY [IF EXISTS] name
+//   CREATE TEMP VISIBILITY POLICY name
+//     ON { CATALOG catalog | SCHEMA catalog.schema | TABLE catalog.schema.name | TAG tag [= 'value'] } [, name ...], ...
+//   DROP [TEMP] { MASKING | ROW FILTER | VISIBILITY } POLICY [IF EXISTS] name
 //
 // where tables is catalog.schema.table, ALL TABLES IN SCHEMA catalog.schema or ALL TABLES IN CATALOG catalog. They
 // are refused once SET lock_access_policies = true has run. duckdb_access_policies() lists the policies.

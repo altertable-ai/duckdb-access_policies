@@ -261,9 +261,8 @@ with **one connection per principal**:
 1. Open a connection, `LOAD` the extensions and `ATTACH` the catalogs the principal may use. `ATTACH`, `LOAD` and
    `CREATE SECRET` are refused once the connection has a policy.
 2. Decide which policies apply to the principal (from your users, roles, groups, whatever), and run a script on the
-   connection: `SET active_grammar_extensions = ['access_policies']`, their `CREATE TEMP ... POLICY` statements, the
-   `visible` allow-list if any (`SET access_policies`, see [hiding catalogs, schemas and
-   tables](#hiding-catalogs-schemas-and-tables)), then `SET lock_access_policies = true`. The script can be one query, statements separated by `;`.
+   connection: `SET active_grammar_extensions = ['access_policies']`, their `CREATE TEMP ... POLICY` statements, then
+   `SET lock_access_policies = true`. The script can be one query, statements separated by `;`.
 3. Hand the connection over. Every statement it runs from then on is checked, and its policies can't change.
 
 A connection without policies is not affected at all, so trusted connections (the host's own, an admin's, the one
@@ -277,8 +276,8 @@ The extension only closes the paths to data that it protects. Lock down the rest
 with `enable_external_access`, `allowed_directories` and `lock_configuration`. Two more things are the host's:
 
 - **Check that every statement of the script succeeded** before handing the connection over. A statement that is
-  refused (a policy whose SQL is invalid, a `SET access_policies` with invalid JSON or a `visible` that hides the
-  current schema) changes nothing, which leaves the connection less restricted than intended.
+  refused (a policy whose SQL is invalid, a visibility policy that hides the current schema) changes nothing, which
+  leaves the connection less restricted than intended.
 - **Turn off `autoinstall_known_extensions` and `autoload_known_extensions`** (before `lock_configuration`) unless
   the principal may load extensions: `LOAD` is refused once policies are set, but DuckDB loads a known extension by
   itself when a statement names one of its functions, settings or file types (`FROM 'https://...'`, `sqlite_scan`,
@@ -308,10 +307,17 @@ CREATE TEMP ROW FILTER POLICY name
   ON tables [, ...]
   USING (condition)
 
-DROP [TEMP] { MASKING | ROW FILTER } POLICY [IF EXISTS] name
+CREATE TEMP VISIBILITY POLICY name
+  ON { CATALOG catalog | SCHEMA catalog.schema | TABLE catalog.schema.name | TAG tag [= 'value'] } [, ...]
+
+DROP [TEMP] { MASKING | ROW FILTER | VISIBILITY } POLICY [IF EXISTS] name
 
 SET lock_access_policies = true
 ```
+
+A visibility policy lists what the connection sees (see [hiding catalogs, schemas and
+tables](#hiding-catalogs-schemas-and-tables)). `CATALOG`, `SCHEMA`, `TABLE` and `TAG` apply to the names after them,
+until the next one: `ON TABLE a.b.c, a.b.d, SCHEMA a.e`.
 
 where `tables` is one of:
 
@@ -496,30 +502,27 @@ and types resolve to built-in ones only, so a macro the user creates can't stand
 `visible` is an allow-list, as in Snowflake and Databricks: the connection sees what it lists, and everything else
 behaves as if it didn't exist, with the errors DuckDB raises for missing objects.
 
-It is set with the `access_policies` setting, as JSON, once per connection and before the lock:
+It is made of the connection's visibility policies, created before the lock:
 
 ```sql
-SET access_policies = $${
-  "visible": [
-    {"catalogs": ["memory"]},
-    {"schemas": ["lake.sales"]},
-    {"tables": ["lake.main.customers", "lake.main.orders_view"]},
-    {"tag": {"name": "domain", "value": "sales"}}
-  ]
-}$$;
+CREATE TEMP VISIBILITY POLICY analyst_scope
+  ON CATALOG memory,
+     SCHEMA lake.sales,
+     TABLE lake.main.customers, lake.main.orders_view,
+     TAG domain = 'sales';
 ```
 
-- **Validated when it is set.** Invalid JSON, unknown or missing fields, fields of the wrong type, and an entry with
-  zero or several selectors are errors, and the setting stays unset. `SET GLOBAL access_policies` is refused, and so is
-  any later `SET` or `RESET` of it, and any `SET` once the policies are locked.
+Below, `visible` is what the visibility policies of the connection list, together: a connection with several sees
+what any of them lists. `TABLE` lists any entry of a schema by name: table, view, macro, sequence, type. `TAG` lists
+the DuckLake tables and views with that tag.
 
 - **What is visible**: a listed catalog and everything in it; a listed schema, everything in it, and its catalog (not
   the catalog's other schemas); a listed or tagged table, and its schema and catalog (not their other entries). The
   `system` and `temp` catalogs are always visible: built-in functions, and what the session creates in `temp`. A schema
   is *fully visible* when it or its catalog is listed, and *partly visible* when it is only the parent of listed or
   tagged tables. A schema nested in another one is visible only when its catalog is listed.
-- **`visible` alone is a policy**: the connection is restricted, as with masks or row filters. Without `visible`,
-  everything is visible.
+- **A visibility policy alone restricts the connection**, as masks or row filters do. Without one, everything is
+  visible.
 - **A DuckLake table is visible for what it is now**, as policies apply to it: by its name and its tags at the latest
   snapshot, not by the name it has in the snapshot read. A read `AT (VERSION => n)` or `AT (TIMESTAMP => ...)`, or in a
   transaction that started earlier, of a name that was then a table renamed since fails as for a missing table when
@@ -571,7 +574,7 @@ SET access_policies = $${
   check would tell about its rows; `INSERT` into the referenced table is allowed. The refusal itself tells that some
   hidden object depends on the visible one.
 - **The current schema stays visible**: `USE`, `SET schema` and `SET search_path` fail on a hidden catalog or schema
-  as on a missing one, and `SET access_policies` with a `visible` that hides the connection's current schema or an
+  as on a missing one, and a `CREATE` or `DROP` of a visibility policy that hides the connection's current schema or an
   entry of its search path is refused. A host that sets `visible` on a fresh connection whose current schema is
   `memory.main` and doesn't list it runs `USE` first. `RESET schema` and `RESET search_path` are refused when the
   default schema they would go back to is hidden.
@@ -597,9 +600,8 @@ SET access_policies = $${
   that name itself nor create a temporary object that has it.
 - **Refused writes don't name the policies**: a write to a protected table is refused with
   `is refused: policies protect the table`, without the names of the masks and row filters.
-- **The policies are not readable**: `current_setting('access_policies')`, `SHOW access_policies` and
-  `duckdb_settings()` behave as for a setting that doesn't exist, and `duckdb_access_policies()` is refused, since the
-  policies name the objects that row filters read and that `visible` lists. `EXPLAIN` shows which kinds of policies
+- **The policies are not readable**: `duckdb_access_policies()` is refused, since the policies name the objects that
+  row filters read and that `visible` lists. `EXPLAIN` shows which kinds of policies
   apply to a table, without their names.
 - **Errors of the extension don't name hidden catalogs**: a path in the data of a hidden DuckLake catalog is refused
   as `in the data of an attached DuckLake catalog`.
@@ -935,7 +937,7 @@ The query fails rather than returning unprotected data when:
 
 ## Limitations
 
-- **The policies are visible to the session** unless it has `visible`: `duckdb_access_policies()` lists them,
+- **The policies are visible to the session** unless it has a visibility policy: `duckdb_access_policies()` lists them,
   including the SQL of masks and filters. Don't put secrets in them.
 - **Only the data files and database files are closed.** Other files stay readable and writable; use
   `enable_external_access`, `allowed_directories` and `lock_configuration` on the host side for those.
@@ -1015,14 +1017,14 @@ columns by writing to its metadata tables.
 | `h_snapshots.test` | tables resolved at the snapshot the transaction reads, renames, time zones of `AT (TIMESTAMP)` |
 | `i_time_travel.test` | `AT (TIMESTAMP)` reads refused when the snapshot DuckLake reads can't be told |
 | `j_metadata_connection.test` | macros, global settings and secrets don't change how the metadata is read |
-| `k_visibility.test` | `visible`: validation, visible objects working, policies reading hidden tables |
+| `k_visibility.test` | visibility policies: validation, the union of several, visible objects working, policies reading hidden tables |
 | `k_visibility_lookups.test` | `visible`: every way to name a hidden object fails as for a missing one (each hidden case next to the same missing case), without suggestions |
-| `k_visibility_listings.test` | `visible`: catalog listings, table functions, the policies' own setting |
+| `k_visibility_listings.test` | `visible`: catalog listings and table functions |
 | `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
 | `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path`, `RESET` |
 | `k_visibility_paths.test` | `visible`: names resolved only once bound (computed strings, macro parameters, types in strings), objects of the host that use hidden ones, listings however reached, plans, profiles and JSON errors |
 | `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, a catalog and a schema of the same name, replacement names that can't be guessed, `make_type` |
-| `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
+| `k_visibility_selectors.test` | `visible`: `TABLE` listing any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
 | `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
 | `k_visibility_other_lookups.test` | `visible`: the lookups that the binder of the statement doesn't make: sequences in the parameters of `EXECUTE`, the arguments of `PRAGMA` and index expressions, `index_key`, the owner of `ALTER SEQUENCE ... OWNED BY`; every scalar function of the build is on the reviewed list |
 | `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |
@@ -1045,8 +1047,8 @@ See [docs/UPDATING.md](docs/UPDATING.md) for moving to new DuckDB and DuckLake v
 
 Bug reports, questions and pull requests are welcome on
 [GitHub](https://github.com/altertable-ai/duckdb-access_policies/issues). If you find a way to read data that a policy
-should hide, please report it privately rather than in a public issue. A good bug report includes the value of
-`access_policies`, the statements that set up the tables (and tags), and the query. Pull requests should come with
+should hide, please report it privately rather than in a public issue. A good bug report includes the policy
+statements, the statements that set up the tables (and tags), and the query. Pull requests should come with
 sqllogictest coverage for any behavior change (see [development](#development)) and pass `make format-check` and
 `make tidy-check`.
 

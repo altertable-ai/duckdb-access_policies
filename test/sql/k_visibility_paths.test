@@ -571,11 +571,6 @@ SELECT count(*) FROM pg_catalog.pg_type WHERE typname IN ('secret_type', 'mood')
 ----
 0
 
-query I con_v
-SELECT count(*) FROM pg_catalog.pg_settings WHERE name = 'access_policies'
-----
-0
-
 query II con_v
 SELECT catalog_name, schema_name FROM information_schema.schemata WHERE catalog_name NOT IN ('system', 'temp') ORDER BY ALL
 ----

@@ -24,7 +24,10 @@ statement ok con_t
 USE lake
 
 statement ok con_t
-SET access_policies = $${"visible": [{"tag": {"name": "domain", "value": "sales"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_t
+CREATE TEMP VISIBILITY POLICY visible ON TAG domain = 'sales'
 
 query I con_t
 SELECT count(*) FROM lake.orders
@@ -65,7 +68,10 @@ statement ok con_tx
 USE lake
 
 statement ok con_tx
-SET access_policies = $${"visible": [{"schemas": ["lake.scratch"]}, {"tag": {"name": "domain", "value": "sales"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tx
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA lake.scratch, TAG domain = 'sales'
 
 query I con_tx
 SELECT count(*) FROM lake.main.orders
@@ -103,7 +109,10 @@ SELECT count(*) > 0 FROM ducklake_settings('lake')
 true
 
 statement ok con_memory
-SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_memory
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG memory
 
 statement error con_memory
 SELECT * FROM ducklake_settings('nosuchdb')
@@ -145,7 +154,10 @@ statement ok con_lake
 USE lake
 
 statement ok con_lake
-SET access_policies = '{"visible": [{"catalogs": ["lake"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_lake
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG lake
 
 query I con_lake
 SELECT count(*) > 0 FROM ducklake_snapshots('lake')
@@ -173,7 +185,10 @@ statement ok con_any
 USE lake
 
 statement ok con_any
-SET access_policies = $${"visible": [{"tag": {"name": "domain"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_any
+CREATE TEMP VISIBILITY POLICY visible ON TAG domain
 
 query I con_any
 SELECT table_name FROM duckdb_tables() ORDER BY ALL
@@ -273,7 +288,10 @@ statement ok con_tt
 SET schema = 'tt'
 
 statement ok con_tt
-SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tt
+CREATE TEMP VISIBILITY POLICY visible ON TABLE lake.tt.ledger
 
 statement ok con_tt
 SET VARIABLE before = (SELECT id FROM ducklake_current_snapshot('lake'))
@@ -282,7 +300,10 @@ statement ok con_tg
 USE lake
 
 statement ok con_tg
-SET access_policies = $${"visible": [{"tag": {"name": "domain", "value": "sales"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tg
+CREATE TEMP VISIBILITY POLICY visible ON TAG domain = 'sales'
 
 statement ok con_tg
 SET VARIABLE before = (SELECT id FROM ducklake_current_snapshot('lake'))
@@ -291,7 +312,10 @@ statement ok con_tx8
 USE lake.tt
 
 statement ok con_tx8
-SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tx8
+CREATE TEMP VISIBILITY POLICY visible ON TABLE lake.tt.ledger
 
 statement ok con_tx8
 BEGIN
@@ -308,7 +332,10 @@ statement ok con_tx9
 SET schema = 'tt'
 
 statement ok con_tx9
-SET access_policies = $${"visible": [{"tables": ["lake.tt.ledger"]}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tx9
+CREATE TEMP VISIBILITY POLICY visible ON TABLE lake.tt.ledger
 
 statement ok con_tx9
 BEGIN

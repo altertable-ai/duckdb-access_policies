@@ -58,76 +58,35 @@ SELECT count(*) FROM ok
 statement ok con_v
 RESET search_path
 
-# the policies are not readable: the setting fails, and is listed, as an unknown one
-statement error con_v
-SELECT current_setting('nosuch_setting')
-----
-<REGEX>:Catalog Error: unrecognized configuration parameter "nosuch_setting"\n\n
+# a visibility policy is created, and dropped, only where the connection's current schema, and its search path, stay
+# visible
+statement ok con_k6_main
+SET active_grammar_extensions = ['access_policies']
 
-statement error con_v
-SELECT current_setting('access_policies')
-----
-<REGEX>:Catalog Error: unrecognized configuration parameter "access_policies"\n\n
-
-statement error con_v
-SHOW nosuch_setting
-----
-<REGEX>:Catalog Error: Table with name nosuch_setting does not exist!\n\nLINE 1: SHOW nosuch_setting\n {22}\^+\n?
-
-statement error con_v
-SHOW access_policies
-----
-<REGEX>:Catalog Error: Table with name access_policies does not exist!\n\nLINE 1: SHOW access_policies\n {22}\^+\n?
-
-# so does a SHOW where the statement keeps a copy of what it walks (a default of a column)
-statement error con_v
-CREATE TABLE show_in_default (a INTEGER DEFAULT (SELECT count(*) FROM (SHOW nosuch_setting)))
-----
-<REGEX>:Binder Error: DEFAULT value cannot contain subqueries.*
-
-statement error con_v
-CREATE TABLE show_in_default (a INTEGER DEFAULT (SELECT count(*) FROM (SHOW access_policies)))
-----
-<REGEX>:Binder Error: DEFAULT value cannot contain subqueries.*
-
-# with show_behavior = 'setting', SHOW only shows settings
-statement ok
-SET GLOBAL show_behavior = 'setting'
-
-statement error con_v
-SHOW nosuch_setting
-----
-<REGEX>:Catalog Error: Setting with name "nosuch_setting" does not exist\n?
-
-statement error con_v
-SHOW access_policies
-----
-<REGEX>:Catalog Error: Setting with name "access_policies" does not exist\n?
-
-statement ok
-RESET GLOBAL show_behavior
-
-query I con_v
-SELECT count(*) FROM duckdb_settings() WHERE name = 'access_policies'
-----
-0
-
-query I con_plain
-SELECT count(*) FROM duckdb_settings() WHERE name = 'access_policies'
-----
-1
-
-# `visible` is set only where the connection's current schema, and its search path, are visible
 statement error con_k6_main
-SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.vis
 ----
-<REGEX>:Invalid Input Error: Invalid value for "access_policies": the current schema memory\.main is not visible: list it, or USE a visible schema first\n?
+<REGEX>:Invalid Input Error: access_policies: visibility policy "visible": the current schema memory\.main is not visible: list it, or USE a visible schema first\n?
+
+statement ok con_k6_main
+CREATE TEMP VISIBILITY POLICY main_too ON SCHEMA memory.main
+
+statement ok con_k6_main
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.vis
+
+statement error con_k6_main
+DROP VISIBILITY POLICY main_too
+----
+<REGEX>:Invalid Input Error: access_policies: DROP VISIBILITY POLICY "main_too": the current schema memory\.main is not visible: list it, or USE a visible schema first\n?
 
 statement ok con_k6_vis
 USE memory.vis
 
 statement ok con_k6_vis
-SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k6_vis
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.vis
 
 query I con_k6_vis
 SELECT count(*) FROM ok
@@ -138,10 +97,13 @@ SELECT count(*) FROM ok
 statement ok con_k6_path
 SET search_path = 'memory.vis,memory.hid'
 
+statement ok con_k6_path
+SET active_grammar_extensions = ['access_policies']
+
 statement error con_k6_path
-SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+CREATE TEMP VISIBILITY POLICY visible ON SCHEMA memory.vis
 ----
-<REGEX>:Invalid Input Error: Invalid value for "access_policies": the search path entry memory\.hid is not visible: list it, or USE a visible schema first\n?
+<REGEX>:Invalid Input Error: access_policies: visibility policy "visible": the search path entry memory\.hid is not visible: list it, or USE a visible schema first\n?
 
 # a schema name without its catalog is resolved as DuckDB resolves it: `main` is the default catalog's, not the
 # visible `main` of temp or system
@@ -229,21 +191,27 @@ USE "hiddendb"."main"
 ----
 <REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hiddendb\.main" found\.\n?
 
-# K7: `visible` is set with the policies, before the lock, and makes them unreadable
+# K7: visibility policies are locked with the other policies, and make them unreadable
+statement ok con_k7_locked
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k7_locked
+CREATE TEMP VISIBILITY POLICY visible ON CATALOG memory
+
 statement ok con_k7_locked
 SET lock_access_policies = true
 
 statement error con_k7_locked
-SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+DROP VISIBILITY POLICY visible
 ----
-<REGEX>:Permission Error: access_policies: SET access_policies is refused: the policies of this connection are locked \(lock_access_policies\)\n?
+<REGEX>:Permission Error: access_policies: DROP VISIBILITY POLICY is refused: the policies of this connection are locked \(lock_access_policies\)\n?
+
+statement error con_k7_locked
+CREATE TEMP VISIBILITY POLICY more ON CATALOG hiddendb
+----
+<REGEX>:Permission Error: access_policies: CREATE VISIBILITY POLICY is refused: the policies of this connection are locked \(lock_access_policies\)\n?
 
 statement error con_v
 FROM duckdb_access_policies()
 ----
 <REGEX>:Permission Error: access_policies: table function duckdb_access_policies is refused while policies are set: it lists the policies, which can name objects that are not visible\n\nLINE 1: .*
-
-statement error con_v
-SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
-----
-<REGEX>:Permission Error: "access_policies" is already set for this connection and cannot be changed or reset\n?
