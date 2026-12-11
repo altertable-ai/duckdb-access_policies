@@ -395,7 +395,8 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
                           unique_ptr<LogicalOperator> &slot) {
 	auto function = get.function.GetName().GetIdentifierName();
 	auto filter = FreezeFilter(binder.context, visibility, rule);
-	auto type_oids = rule.built_in_types ? TakeTypeOids(binder, get, *rule.built_in_types) : optional<TypeOidColumn>();
+	auto built_in_types = rule.built_in_types;
+	auto type_oids = built_in_types ? TakeTypeOids(binder, get, *built_in_types) : optional<TypeOidColumn>();
 	// the arguments of the filter, in the order of the ListingFilter positions
 	vector<idx_t> projected;
 	auto argument = [&](const char *column) {
@@ -409,7 +410,7 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
 	for (auto column : rule.entry_oids) {
 		filter->entry_oids.push_back(argument(column));
 	}
-	filter->internal = optional_argument(rule.built_in_types ? rule.built_in_types->internal : nullptr);
+	filter->internal = optional_argument(built_in_types ? built_in_types->internal : nullptr);
 	for (auto &names : rule.names) {
 		NameColumns columns;
 		columns.catalog = optional_argument(names.catalog);
@@ -419,8 +420,8 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
 	}
 	auto visible = FilterScan(get, std::move(slot), projected, "access_policies_visible", VisibleRows,
 	                          make_uniq<ListingFilterData>(std::move(filter)));
-	if (type_oids) {
-		visible = GiveTypeOids(get, function, *rule.built_in_types, *type_oids, std::move(visible));
+	if (built_in_types && type_oids) {
+		visible = GiveTypeOids(get, function, *built_in_types, *type_oids, std::move(visible));
 	}
 	SecureView(slot, function, std::move(visible));
 }
