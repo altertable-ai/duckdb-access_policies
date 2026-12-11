@@ -105,19 +105,16 @@ bool DuckLakeMetadata::IsMetadataCatalog(ClientContext &context, const string &c
 //! that apply to the session do not apply to it. It is kept with the session, so that reads do not each open one.
 //!
 //! Nothing that a session can create or set reaches its SQL: names resolve to built-in functions before the macros
-//! of the default database (which every connection can create), and the settings that change what the SQL computes
-//! are pinned for the connection, whatever their global values
+//! of the default database (which every connection can create), and the SQL spells out what global settings could
+//! change (sort orders, binary collation, no division), so the connection only sets its search path. That setting
+//! can be changed under lock_configuration, which hosts set before handing sessions over.
 class InternalConnection : public ClientContextState {
 public:
 	explicit InternalConnection(DatabaseInstance &db) : connection(db) {
-		for (auto setting :
-		     {"search_path = 'system.main'", "default_order = 'ASC'", "default_null_order = 'NULLS_LAST'",
-		      "default_collation = ''", "integer_division = false", "errors_as_json = false"}) {
-			auto result = connection.Query(StringUtil::Format("SET SESSION %s", setting));
-			if (result->HasError()) {
-				throw InternalException(
-				    PolicyError::Format("cannot set %s on the metadata connection: %s", setting, result->GetError()));
-			}
+		auto result = connection.Query("SET SESSION search_path = 'system.main'");
+		if (result->HasError()) {
+			throw InternalException(
+			    PolicyError::Format("cannot set the search path of the metadata connection: %s", result->GetError()));
 		}
 	}
 
@@ -220,7 +217,8 @@ vector<string> DuckLakeMetadata::GetRecordedPaths(ClientContext &context, Attach
 	for (auto table : {"ducklake_schema", "ducklake_table", "ducklake_data_file", "ducklake_delete_file"}) {
 		queries.push_back(StringUtil::Format("SELECT path FROM %s%s WHERE NOT path_is_relative", prefix, table));
 	}
-	return QueryPaths(context, StringUtil::Join(queries, " UNION "),
+	// UNION ALL: deduplicating would compare the paths with the global collation, which may ignore case
+	return QueryPaths(context, StringUtil::Join(queries, " UNION ALL "),
 	                  StringUtil::Format("the paths outside the data path of DuckLake catalog \"%s\"",
 	                                     ducklake.GetName().GetIdentifierName()));
 }
@@ -285,7 +283,7 @@ static string MetadataCTEs(ClientContext &context, AttachedDatabase &ducklake, c
 	string result;
 	for (auto &cte : ctes) {
 		result += StringUtil::Format("%s AS (FROM %s%s%s),\n", cte.name, prefix, cte.metadata_table,
-		                             cte.tags ? " WHERE key <> 'comment'" : "");
+		                             cte.tags ? " WHERE key COLLATE \"binary\" <> 'comment'" : "");
 	}
 	return result;
 }
@@ -321,13 +319,16 @@ static string ReadTagsInputs(ClientContext &context, AttachedDatabase &ducklake)
 //
 // A version of an entry is visible at snapshot s when begin_snapshot <= s < end_snapshot (end_snapshot NULL: still
 // current).
+//
+// Names are compared with COLLATE "binary" and sort orders are written out, so global settings (default_collation,
+// default_order, default_null_order) can't change which table or columns are found.
 static constexpr const char *READ_TAGS_SQL = R"(
 latest AS (SELECT max(snapshot_id) AS snapshot_id FROM snapshots),
 -- whether snapshot times strictly increase with snapshot ids
 ordered AS (
 	SELECT coalesce(bool_and(snapshot_time > previous), true) AS increasing
 	FROM (SELECT snapshot_time::TIMESTAMPTZ AS snapshot_time,
-	             lag(snapshot_time::TIMESTAMPTZ) OVER (ORDER BY snapshot_id ASC) AS previous
+	             lag(snapshot_time::TIMESTAMPTZ) OVER (ORDER BY snapshot_id ASC NULLS LAST) AS previous
 	      FROM snapshots)
 ),
 -- the snapshot that each request reads
@@ -352,9 +353,9 @@ reads AS (
 read_tables AS (
 	SELECT r.request_id, r.snapshot_id, t.table_id
 	FROM reads r
-	JOIN schemas s ON s.schema_name = r.schema_name
+	JOIN schemas s ON s.schema_name COLLATE "binary" = r.schema_name
 		AND s.begin_snapshot <= r.snapshot_id AND (s.end_snapshot IS NULL OR r.snapshot_id < s.end_snapshot)
-	JOIN tables t ON t.schema_id = s.schema_id AND t.table_name = r.table_name
+	JOIN tables t ON t.schema_id = s.schema_id AND t.table_name COLLATE "binary" = r.table_name
 		AND t.begin_snapshot <= r.snapshot_id AND (t.end_snapshot IS NULL OR r.snapshot_id < t.end_snapshot)
 ),
 -- every column of those tables, with the top-level column that contains it
@@ -383,7 +384,7 @@ SELECT
 	 WHERE g.object_id = rt.table_id
 		AND g.begin_snapshot <= latest.snapshot_id AND (g.end_snapshot IS NULL OR latest.snapshot_id < g.end_snapshot)
 	) AS table_tags,
-	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name} ORDER BY c.column_order ASC)
+	(SELECT list({'column_id': c.column_id, 'column_name': c.column_name} ORDER BY c.column_order ASC NULLS LAST)
 	 FROM columns c
 	 WHERE c.table_id = rt.table_id AND c.parent_column IS NULL
 		AND c.begin_snapshot <= rt.snapshot_id AND (c.end_snapshot IS NULL OR rt.snapshot_id < c.end_snapshot)

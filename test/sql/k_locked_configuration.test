@@ -1,0 +1,97 @@
+# name: test/sql/k_locked_configuration.test
+# description: K. A host that locks the configuration before handing sessions over
+# group: [sql]
+
+# The policy statements and the lock of the policies are let through with allowed_configs, and reading the tags needs
+# no other setting
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok con2
+EXECUTE tag_column('users', 'email', 'pii', 'true')
+
+# K1: global settings that change how queries order, compare, divide and report errors, then the lock
+statement ok con2
+SET GLOBAL default_order = 'DESC'
+
+statement ok con2
+SET GLOBAL default_null_order = 'NULLS_FIRST'
+
+statement ok con2
+SET GLOBAL default_collation = 'nocase'
+
+statement ok con2
+SET GLOBAL integer_division = true
+
+statement ok con2
+SET GLOBAL errors_as_json = true
+
+# the sessions are opened before the lock, as a host opens them: the test runner sets enable_optimizer on every new
+# connection, which the lock would refuse
+statement ok con1
+SELECT 1
+
+statement ok con3
+SELECT 1
+
+statement ok con2
+SET allowed_configs = ['active_grammar_extensions', 'lock_access_policies']
+
+statement ok con2
+SET lock_configuration = true
+
+# K2: a session sets and locks its policies, and its first read opens the metadata connection under the lock
+statement ok con1
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con1
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED'
+
+statement ok con1
+SET lock_access_policies = true
+
+query II con1
+SELECT id, email FROM lake.users ORDER BY id ASC NULLS LAST LIMIT 1
+----
+1	PII_MASKED
+
+query I con1
+SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id ASC NULLS LAST LIMIT 1
+----
+PII_MASKED
+
+# K3: the policies stay locked, and the configuration too
+statement error con1
+DROP MASKING POLICY pii
+----
+<REGEX>:.*access_policies.*locked.*
+
+statement error con1
+SET lock_access_policies = false
+----
+<REGEX>:.*lock_access_policies.*cannot be changed or reset.*
+
+statement error con1
+SET GLOBAL default_collation = ''
+----
+<REGEX>:.*access_policies.*SET default_collation is refused while policies are set.*
+
+statement error con2
+SET GLOBAL default_collation = ''
+----
+<REGEX>:.*configuration has been locked.*
+
+# K4: a session without policies only locks them, and reads in clear
+statement ok con3
+SET lock_access_policies = true
+
+query I con3
+SELECT email FROM lake.users ORDER BY id ASC NULLS LAST LIMIT 1
+----
+alice@x.io
+
+statement error con3
+SET active_grammar_extensions = ['access_policies'];
+CREATE TEMP MASKING POLICY self ON TAG pii AS (val) -> NULL
+----
+<REGEX>:.*access_policies.*locked.*
