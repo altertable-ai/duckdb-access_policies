@@ -1,0 +1,350 @@
+# name: test/sql/k_visibility_collisions.test
+# description: K. `visible`: a catalog and a schema of the same name, in names of three parts and in the search path
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K9: DuckDB takes the first part of a name of three parts or more for a catalog when an attached catalog has that
+# name, by its position. Where the catalog is hidden and a visible schema has its name, the name is that of the
+# schema, as where the catalog was never attached (the expected results are those of stock DuckDB there)
+
+# a hidden catalog with the name of the visible schema memory.vis
+statement ok
+ATTACH ':memory:' AS vis
+
+statement ok
+CREATE TABLE vis.main.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA vis.sub
+
+statement ok
+CREATE TABLE vis.sub.hidden_t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.vis.sub
+
+statement ok
+CREATE TABLE memory.vis.sub.st(x INTEGER)
+
+statement ok
+INSERT INTO memory.vis.sub.st VALUES (7)
+
+statement ok
+CREATE SEQUENCE memory.vis.sub.sq
+
+# a visible catalog with the name of a hidden schema
+statement ok
+ATTACH ':memory:' AS viscat
+
+statement ok
+CREATE TABLE viscat.main.vt(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.viscat
+
+statement ok
+CREATE TABLE memory.viscat.ct(x INTEGER)
+
+# a visible catalog whose name no schema has
+statement ok
+ATTACH ':memory:' AS viscat2
+
+# con_all sees the whole catalog memory, and so its nested schemas
+statement ok con_all
+SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+
+query I con_all
+SELECT x FROM vis.sub.st
+----
+7
+
+statement error con_all
+SELECT x FROM vis.sub.hidden_t
+----
+<REGEX>:Catalog Error: Table with name hidden_t does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_all
+SELECT x FROM vis.main.t
+----
+<REGEX>:Catalog Error: Table with name "vis\.main\.t" does not exist because schema "vis\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement ok con_all
+INSERT INTO vis.sub.st VALUES (8)
+
+statement ok con_all
+CREATE TABLE vis.sub.made(x INTEGER)
+
+query I
+SELECT count(*) FROM memory.vis.sub.made
+----
+0
+
+statement ok con_all
+DROP TABLE vis.sub.made
+
+statement ok con_all
+CREATE SCHEMA vis.sub.deeper
+
+statement ok con_all
+DROP SCHEMA vis.sub.deeper
+
+query T con_all
+SELECT name FROM (SHOW TABLES FROM vis.sub)
+----
+st
+
+# DuckDB's error writes the name as it is in the statement: no catalog shows before it
+statement error con_all
+SHOW TABLES FROM vis.nosuch
+----
+<REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "vis\.nosuch" found\.\n?(\nLINE 1: .*)?
+
+# in the strings that functions resolve on their own
+query I con_all
+SELECT nextval('vis.sub.sq')
+----
+1
+
+query T con_all
+SELECT name FROM pragma_table_info('vis.sub.st')
+----
+x
+
+query I con_all
+SELECT count(*) FROM query_table('vis.sub.st')
+----
+2
+
+statement ok con_all
+PREPARE collision AS SELECT count(*) FROM vis.sub.st
+
+query I con_all
+EXECUTE collision
+----
+2
+
+statement ok con_all
+DEALLOCATE collision
+
+# in the schema and the search path of the session
+statement ok con_all
+USE vis.sub
+
+query TT con_all
+SELECT current_schema(), current_database()
+----
+vis.sub	memory
+
+query I con_all
+SELECT count(*) FROM st
+----
+2
+
+statement ok con_all
+USE memory.main
+
+statement ok con_all
+SET search_path = 'vis.sub'
+
+query TT con_all
+SELECT current_schema(), current_database()
+----
+vis.sub	memory
+
+statement ok con_all
+USE memory.main
+
+# the schemas of the hidden catalog are not found: memory.vis has no schema main
+statement error con_all
+USE vis.main
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "vis\.main" found\.\n?
+
+statement error con_all
+SET search_path = 'vis.main'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "vis\.main" found\.\n?
+
+query TT con_all
+SELECT current_schema(), current_database()
+----
+main	memory
+
+# con_v sees memory.vis, and not the schemas nested in it: they fail as missing schemas of memory.vis, where the
+# hidden catalog would make DuckDB fail on vis itself
+statement error con_v
+CREATE TABLE vis.sub.made(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name sub does not exist!\n?
+
+statement error con_v
+CREATE TABLE vis.nosuch.made(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+SELECT * FROM vis.sub.st
+----
+<REGEX>:Catalog Error: Table with name "vis\.sub\.st" does not exist because schema "vis\.sub" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM vis.main.t
+----
+<REGEX>:Catalog Error: Table with name "vis\.main\.t" does not exist because schema "vis\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE SCHEMA vis.sub.x
+----
+<REGEX>:Catalog Error: Schema with name sub does not exist!\n?
+
+statement error con_v
+CREATE SCHEMA vis.nosuch.x
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+DROP SCHEMA vis.sub.x
+----
+<REGEX>:Catalog Error: Schema with name sub does not exist!\n?
+
+statement error con_v
+DROP SCHEMA vis.nosuch.x
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+# memory is only partly visible, so no schema is created in it: the refusal is that of a schema nested in memory.vis
+statement error con_v
+CREATE SCHEMA vis.x
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+SHOW TABLES FROM vis.sub
+----
+<REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "vis\.sub" found\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+USE vis.sub
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "vis\.sub" found\.\n?
+
+statement error con_v
+SET search_path = 'vis.main'
+----
+<REGEX>:Catalog Error: SET search_path: No catalog \+ schema named "vis\.main" found\.\n?
+
+# a known limitation, pinned: DuckDB removes the catalog of a view from the names of its definition, so the name
+# is that of the hidden catalog again in the definition of a view (see the README)
+statement error con_all
+CREATE VIEW vis.sub.made_view AS SELECT x FROM vis.sub.st
+----
+<REGEX>:Catalog Error: Table with name st does not exist!\n?(\nLINE 1: .*)?
+
+# K10: a visible catalog with the name of a hidden schema. DuckDB reads a name alone as a schema first, in the schema
+# and the search path of the session: where the schema is hidden it is the catalog, as where the schema was never
+# created
+statement ok con_cat
+SET access_policies = '{"visible": [{"catalogs": ["viscat", "viscat2"]}, {"schemas": ["memory.vis"]}, {"tables": ["memory.main.customers"]}]}'
+
+statement ok con_cat
+USE viscat
+
+query TT con_cat
+SELECT current_schema(), current_database()
+----
+main	viscat
+
+query I con_cat
+SELECT count(*) FROM vt
+----
+0
+
+statement ok con_cat
+USE memory
+
+statement ok con_cat
+SET search_path = 'viscat'
+
+query TTT con_cat
+SELECT current_setting('search_path'), current_schema(), current_database()
+----
+viscat.main	main	viscat
+
+statement ok con_cat
+USE memory
+
+statement ok con_cat
+SET schema = 'viscat'
+
+query TT con_cat
+SELECT current_schema(), current_database()
+----
+main	viscat
+
+statement ok con_cat
+USE memory
+
+statement ok con_cat
+SET search_path = 'vis,viscat'
+
+query T con_cat
+SELECT current_setting('search_path')
+----
+memory.vis,viscat.main
+
+statement ok con_cat
+USE memory
+
+# the hidden schema itself fails as a missing one
+statement error con_cat
+USE memory.viscat
+----
+<REGEX>:Catalog Error: SET schema: No catalog \+ schema named "memory\.viscat" found\.\n?
+
+statement error con_cat
+SELECT * FROM memory.viscat.ct
+----
+<REGEX>:Catalog Error: Table with name "viscat\.ct" does not exist because schema "viscat" does not exist\.\n?(\nLINE 1: .*)?
+
+# CREATE SCHEMA x creates a schema of the current catalog, also when x is a catalog: memory is only partly visible, so
+# the schema is refused there, whatever the catalog of that name shows
+statement error con_cat
+CREATE SCHEMA nosuchschema
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_cat
+CREATE SCHEMA viscat2
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE schema_name IN ('viscat2', 'nosuchschema')
+----
+0
+
+# in a catalog that is visible whole, schemas are created
+statement ok con_cat
+CREATE SCHEMA viscat2.made
+
+statement ok con_cat
+DROP SCHEMA viscat2.made
+
+# to the host, a name alone is the schema, as in stock DuckDB
+statement ok
+USE viscat
+
+query TT
+SELECT current_schema(), current_database()
+----
+viscat	memory
+
+# a known limitation, pinned: SHOW TABLES FROM x stays ambiguous when the catalog x is visible and the schema x is
+# hidden (see the README)
+statement error con_cat
+SHOW TABLES FROM viscat
+----
+<REGEX>:Binder Error: Ambiguous reference to catalog or schema "viscat" - use a fully qualified path like 'memory\.viscat'.*

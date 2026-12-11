@@ -228,35 +228,40 @@ void PlanProtection::ProtectScan(const PendingScan &pending, vector<PendingScan>
 	}
 
 	unique_ptr<LogicalOperator> source = std::move(slot);
-	// with `visible`, the policies are not readable: the plan doesn't name them
-	bool named = !enforcement.visibility.Restricts();
-	vector<string> applied;
 	if (!table.row_filters.empty()) {
 		source = ApplyRowFilters(std::move(source), pending, table, columns, next_level);
-		applied.push_back(named ? "row filters: " + FilterNames(table) : "row filters");
 	}
-
 	vector<unique_ptr<Expression>> expressions;
-	vector<string> masked;
 	for (auto &column : columns) {
 		BoundColumnRefExpression value(column.type, column.binding);
+		expressions.push_back(column.mask ? BindMask(enforcement.context, binder, *column.mask, value,
+		                                             table.name + "." + column.name.GetIdentifierName())
+		                                  : value.Copy());
+	}
+	auto projection = make_uniq<LogicalProjection>(original_index, std::move(expressions));
+	projection->children.push_back(std::move(source));
+	slot = make_uniq<LogicalSecureView>(Label(table, columns), std::move(projection));
+}
+
+string PlanProtection::Label(const ResolvedTable &table, const vector<ScanColumn> &columns) const {
+	bool named = enforcement.NamesPolicies();
+	vector<string> applied;
+	if (!table.row_filters.empty()) {
+		applied.push_back(named ? "row filters: " + FilterNames(table) : "row filters");
+	}
+	vector<string> masked;
+	for (auto &column : columns) {
 		if (!column.mask) {
-			expressions.push_back(value.Copy());
 			continue;
 		}
 		auto column_name = column.name.GetIdentifierName();
-		expressions.push_back(
-		    BindMask(enforcement.context, binder, *column.mask, value, table.name + "." + column_name));
 		masked.push_back(named ? StringUtil::Format("%s on %s", PolicyError::Names({column.mask->name}), column_name)
 		                       : column_name);
 	}
 	if (!masked.empty()) {
 		applied.push_back((named ? "masks: " : "masks on ") + StringUtil::Join(masked, ", "));
 	}
-	auto projection = make_uniq<LogicalProjection>(original_index, std::move(expressions));
-	projection->children.push_back(std::move(source));
-	auto label = StringUtil::Format("access_policies: %s (%s)", table.name, StringUtil::Join(applied, "; "));
-	slot = make_uniq<LogicalSecureView>(label, std::move(projection));
+	return StringUtil::Format("access_policies: %s (%s)", table.name, StringUtil::Join(applied, "; "));
 }
 
 unique_ptr<LogicalOperator> PlanProtection::ApplyRowFilters(unique_ptr<LogicalOperator> scan,

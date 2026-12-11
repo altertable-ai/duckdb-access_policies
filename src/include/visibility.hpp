@@ -19,6 +19,27 @@ namespace duckdb {
 class AttachedDatabase;
 class CatalogEntry;
 
+//! What `visible` lists for one statement: the listing of the policies, with what the metadata of the DuckLake
+//! catalogs read so far adds to it and hides from it
+struct StatementVisible {
+	//! The listing of the policies, as set
+	shared_ptr<const VisibleObjects> listed;
+	//! The DuckLake tables and views that tags select, as if listed: their schema and catalog are visible, not the
+	//! rest of their content
+	VisibleObjects tagged;
+	//! Keys of DuckLake tables and views listed by the name the transaction sees, which are not visible for what they
+	//! are: their name and tags at the latest snapshot (another connection renamed them since)
+	unordered_set<string> hidden_entries;
+	//! Keys of the DuckLake catalogs whose tables and views can't be told apart (their metadata can't be read): what
+	//! they list by name is hidden, except in fully listed schemas
+	unordered_set<string> unresolved_catalogs;
+
+	bool CatalogListed(const string &catalog) const;
+	bool SchemaListed(const string &catalog, const string &schema) const;
+	//! Listed, or selected by a tag, and not hidden for what it is
+	bool EntryListed(const string &catalog, const string &schema, const string &name) const;
+};
+
 //! What one statement may see: the names of `visible`, and the DuckLake tables and views its tag selectors select. The
 //! tags of a catalog are read at most once per statement, when it is first asked about. Without `visible`, everything
 //! is visible
@@ -29,7 +50,7 @@ public:
 
 	//! Whether `visible` is set: without it, the checks of `visible` do nothing
 	bool Restricts() const {
-		return visible != nullptr;
+		return seen.listed != nullptr;
 	}
 	ClientContext &GetContext() const {
 		return context;
@@ -49,7 +70,7 @@ public:
 	bool CatalogHidden(const Identifier &catalog);
 	//! Reads the tags of every attached DuckLake catalog that has not been read yet, and returns what is visible:
 	//! usable after planning, by the filters of catalog listings at execution. Only with `visible`
-	shared_ptr<const VisibleObjects> Freeze();
+	shared_ptr<const StatementVisible> Freeze();
 	//! Whether the DuckLake table that `schema`.`name` names at `version` is visible for what it is: its name and tags
 	//! at the latest snapshot, as policies see it, not the name it had then. Nothing when no table has that name at
 	//! that version (it is missing); false when the metadata can't tell which table it is
@@ -61,16 +82,17 @@ private:
 	//! DuckLake catalog that tags or names select from, and they were not read yet
 	void ReadTags(const string &catalog);
 	void ReadTags(AttachedDatabase &database);
+	//! Whether a tag selector of `visible` selects an object with these tags
+	bool Tagged(const vector<MetadataTag> &tags) const;
 	//! Whether a DuckLake table or view whose name and tags at the latest snapshot are these is visible
 	bool VisibleAsLatest(const string &catalog, const string &latest_schema, const string &latest_name,
 	                     const vector<MetadataTag> &tags) const;
 
 	ClientContext &context;
-	//! The listing of the policies, as set
-	shared_ptr<const VisibleObjects> configured;
-	//! The listed names, the entries that tags select (as if listed), and the listed entries that are hidden for what
-	//! they are: shared with the policies until reading a catalog changes it, then copied on each change
-	shared_ptr<const VisibleObjects> visible;
+	//! What the statement sees, with the catalogs read so far
+	StatementVisible seen;
+	//! What Freeze returned, until another catalog is read
+	shared_ptr<const StatementVisible> frozen;
 	//! Keys of the catalogs whose tags were read (or that have none to read)
 	unordered_set<string> read_catalogs;
 };

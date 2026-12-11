@@ -74,9 +74,8 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	}
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (enforcement) {
-		auto name = input.table_function.GetName().GetIdentifierName();
-		FunctionRules::ResolveArguments(*enforcement, name, input.inputs);
-		FunctionRules::Check(*enforcement, FunctionKind::TABLE, name, input.inputs, input.named_parameters);
+		FunctionRules::CheckTableBind(*enforcement, input.table_function.GetName().GetIdentifierName(), input.inputs,
+		                              input.named_parameters);
 	}
 }
 
@@ -186,7 +185,7 @@ template <idx_t SLOT>
 static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input) {
 	auto enforcement = AccessPoliciesState::Enforcement(input.GetClientContext());
 	if (enforcement) {
-		FunctionRules::CheckScalar(*enforcement, input);
+		FunctionRules::CheckScalarBind(*enforcement, input);
 	}
 	auto original = GetGuards().scalar_binds.originals[SLOT];
 	return original ? original(input) : nullptr;

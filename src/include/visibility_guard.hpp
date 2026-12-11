@@ -3,67 +3,60 @@
 //
 // visibility_guard.hpp
 //
-// The checks of `visible` on a statement: before it binds (its hidden names become missing ones), once it is bound
-// (DDL creates only where its creator can see the new object, and the definitions that DuckDB binds with lookups of
-// its own name nothing hidden), and on the session (its current schema and search path).
-// Each check does nothing without `visible`.
+// `visible` over the bind of a statement: before it binds, its hidden names become missing ones and its binder fails
+// on the entries that are not visible; once it is bound, it is refused if DuckDB bound it some other way. What
+// `visible` adds to the checks of the plan is in visible_ddl.hpp and session_path.hpp.
+// Each step does nothing without `visible`.
 //===----------------------------------------------------------------------===//
 
 #pragma once
 
 #include "duckdb.hpp"
-#include "hidden_lookups.hpp"
+#include "duckdb/parser/parsed_data/create_info.hpp"
 #include "hidden_names.hpp"
 
 namespace duckdb {
 
 class Binder;
-struct CreateInfo;
 struct EnforcementContext;
 class LogicalOperator;
 class SQLStatement;
-class Visibility;
+
+//! Proof that the lookups installed on a binder are still its own: DuckDB replaces them on some of its binds
+using HidingLookupToken = shared_ptr<const bool>;
 
 namespace VisibilityGuard {
 
-//! What the checks keep about the statement being bound, from PreBind to PostBind
+//! What `visible` keeps about the statement being bound, from PreBind to PostBind
 struct BindState {
-	BindState();
-	~BindState();
-	BindState(BindState &&) noexcept;
-	BindState &operator=(BindState &&) noexcept;
-
 	//! What PreBind replaced in the statement
 	RenamedStatement renamed;
-	//! The error that DuckDB raises only when it runs the statement (DROP SCHEMA of a missing schema): raised once the
-	//! statement is bound and checked, before it runs
+	//! The error that DuckDB raises only when it runs the statement, as it then looks up what the statement names (the
+	//! schema of DROP SCHEMA, the parent of a new schema, the owner of a sequence, a default that ALTER TABLE adds):
+	//! the error of a missing object, for a hidden one. PostBind raises it
 	unique_ptr<ErrorData> deferred_error;
-	//! The view or table that the statement creates, after its hidden names were replaced: DuckDB binds its definition
-	//! with lookups of its own, so it is bound again once the statement is bound
-	unique_ptr<CreateInfo> definition;
 	//! The lookups installed on the binder of the statement
 	HidingLookupToken lookups;
-	//! The names (lowercased) of the tables that references the statement can't rename read AT a snapshot where they
-	//! name a table that is not visible for what it is now: the lookups fail on that table
-	unordered_set<string> hidden_at_snapshot;
+
+	//! Keeps `error` for PostBind, unless an earlier one is kept
+	void Defer(ErrorData error) {
+		if (!deferred_error) {
+			deferred_error = make_uniq<ErrorData>(std::move(error));
+		}
+	}
 };
 
-//! Before the statement binds: installs the lookups that hide entries, replaces the hidden names that resolve as the
-//! session resolves them by missing ones (HiddenNames::Rename), and hides the policies' own setting from SHOW
+//! Before the statement binds: installs the lookups that hide entries, replaces the hidden names by missing ones (those
+//! that resolve as the session resolves them, HiddenNames::Rename; and the first that the definition of a new view or
+//! table binds), and hides the policies' own setting from SHOW
 void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &statement);
-//! Once the statement is bound and its plan checked: raises the error that DuckDB raises only when it runs the
-//! statement (unless it is only explained), and refuses a statement that bound although a hidden name in it was
-//! replaced by a missing one, or that DuckDB bound with lookups of its own where nothing checks it again
+//! Once the statement is bound and its plan checked: refuses a statement that DuckDB bound with lookups of its own
+//! where nothing hides entries, then raises the error that DuckDB raises only when it runs the statement, if the
+//! statement runs (EXPLAIN alone doesn't run it)
 void PostBind(EnforcementContext &enforcement, Binder &binder, LogicalOperator &root);
-
-//! Once the statement is bound, on each operator of its plan: DDL creates, renames and drops only where its creator
-//! sees the result (CREATE in a fully visible schema or catalog, the definitions it adds bound again with the lookups
-//! that hide entries, no CASCADE outside a fully visible catalog, nothing that a hidden object depends on), and SET or
-//! RESET of the schema or search path lands on a visible schema
-void CheckOperator(EnforcementContext &enforcement, LogicalOperator &op);
-//! `visible` is set only where the connection's current schema and search path are visible: the session would
-//! otherwise resolve names in a schema it can't see
-void CheckSessionPath(Visibility &visibility);
+//! Makes the binder, and the binders it creates, fail on the entries that are not visible for the statement being
+//! planned (HiddenLookups::HiddenEntryError)
+HidingLookupToken HideEntries(Binder &binder, ClientContext &context);
 
 } // namespace VisibilityGuard
 

@@ -37,15 +37,14 @@ void CheckNameArgument(Visibility &visibility, const Value &argument) {
 	if (argument.IsNull()) {
 		return;
 	}
-	QualifiedName name;
-	string error;
-	if (!QualifiedName::TryParse(argument.ToString(), name, error)) {
+	auto name = HiddenLookups::ParseName(argument.ToString());
+	if (!name) {
 		// the function raises its own error
 		return;
 	}
-	auto hidden = HiddenLookups::FindEntry(visibility, name, CatalogType::TABLE_ENTRY);
+	auto hidden = HiddenLookups::FindEntry(visibility, *name, CatalogType::TABLE_ENTRY);
 	if (hidden) {
-		throw HiddenNames::MissingEntry(visibility, CatalogType::TABLE_ENTRY, name, *hidden);
+		throw HiddenLookups::MissingEntry(visibility, CatalogType::TABLE_ENTRY, *name, *hidden);
 	}
 }
 
@@ -78,7 +77,7 @@ struct NameColumns {
 
 //! What a listing scan keeps, frozen when it binds
 struct ListingFilter {
-	shared_ptr<const VisibleObjects> visible;
+	shared_ptr<const StatementVisible> visible;
 	//! Oids of the visible schemas
 	unordered_set<int64_t> visible_schemas;
 	//! Keys of (catalog, schema name) that a hidden nested schema shares: without a schema oid, a row of a schema of
@@ -92,6 +91,16 @@ struct ListingFilter {
 	vector<idx_t> entry_oids;
 	optional_idx internal;
 	vector<NameColumns> names;
+};
+
+//! The oid column of duckdb_types(), in a scan that reads it
+struct TypeOidColumn {
+	//! The table index that the scan had, which the operators above read its columns by
+	TableIndex scan_index;
+	//! How many columns of the scan the operators above read: the first ones
+	idx_t read_columns;
+	//! The position of the oid column among them
+	idx_t position;
 };
 
 struct ListingFilterData : public FunctionData {
@@ -336,24 +345,36 @@ void SecureView(unique_ptr<LogicalOperator> &slot, const string &function, uniqu
 	slot = make_uniq<LogicalSecureView>("access_policies: visible objects of " + function, std::move(visible));
 }
 
+//! Before the scan of duckdb_types() is filtered: when it reads the oids, the scan takes a new table index, for the
+//! projection that gives the oids again to take the one it had (GiveTypeOids)
+optional<TypeOidColumn> TakeTypeOids(Binder &binder, LogicalGet &get, const BuiltInTypeColumns &columns) {
+	auto &column_ids = get.GetColumnIds();
+	for (idx_t i = 0; i < column_ids.size(); i++) {
+		if (column_ids[i].IsVirtualColumn() ||
+		    get.names[column_ids[i].GetPrimaryIndex()].GetIdentifierName() != columns.oid) {
+			continue;
+		}
+		TypeOidColumn column {get.table_index, column_ids.size(), i};
+		get.table_index = binder.GenerateTableIndex();
+		return column;
+	}
+	return optional<TypeOidColumn>();
+}
+
+//! Over the visible rows of the scan of duckdb_types(): gives the oids again
+unique_ptr<LogicalOperator> GiveTypeOids(LogicalGet &get, const string &function, const BuiltInTypeColumns &columns,
+                                         const TypeOidColumn &oids, unique_ptr<LogicalOperator> visible) {
+	auto internal = ProjectColumn(get, function, columns.internal);
+	auto logical_type = ProjectColumn(get, function, columns.logical_type);
+	return TypeOids::GiveAgain(get, std::move(visible), oids.scan_index, oids.read_columns, oids.position, internal,
+	                           logical_type);
+}
+
 void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &get, const ListingRule &rule,
                           unique_ptr<LogicalOperator> &slot) {
 	auto function = get.function.GetName().GetIdentifierName();
 	auto filter = FreezeFilter(binder.context, visibility, rule);
-	// the columns that the operators above read
-	auto visible_columns = get.GetColumnIds().size();
-	optional_idx type_oid;
-	for (idx_t i = 0; rule.type_oid && i < visible_columns; i++) {
-		auto &column_id = get.GetColumnIds()[i];
-		if (!column_id.IsVirtualColumn() &&
-		    get.names[column_id.GetPrimaryIndex()].GetIdentifierName() == rule.type_oid) {
-			type_oid = i;
-		}
-	}
-	auto scan_index = get.table_index;
-	if (type_oid.IsValid()) {
-		get.table_index = binder.GenerateTableIndex();
-	}
+	auto type_oids = rule.built_in_types ? TakeTypeOids(binder, get, *rule.built_in_types) : optional<TypeOidColumn>();
 	// the arguments of the filter, in the order of the ListingFilter positions
 	vector<idx_t> projected;
 	auto argument = [&](const char *column) {
@@ -367,7 +388,7 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
 	for (auto column : rule.entry_oids) {
 		filter->entry_oids.push_back(argument(column));
 	}
-	filter->internal = optional_argument(rule.internal);
+	filter->internal = optional_argument(rule.built_in_types ? rule.built_in_types->internal : nullptr);
 	for (auto &names : rule.names) {
 		NameColumns columns;
 		columns.catalog = optional_argument(names.catalog);
@@ -375,17 +396,10 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
 		columns.name = optional_argument(names.name);
 		filter->names.push_back(columns);
 	}
-	optional_idx internal_position;
-	optional_idx logical_type_position;
-	if (type_oid.IsValid()) {
-		internal_position = ProjectColumn(get, function, rule.internal);
-		logical_type_position = ProjectColumn(get, function, rule.logical_type);
-	}
 	auto visible = FilterScan(get, std::move(slot), projected, "access_policies_visible", VisibleRows,
 	                          make_uniq<ListingFilterData>(std::move(filter)));
-	if (type_oid.IsValid()) {
-		visible = TypeOids::GiveAgain(get, std::move(visible), scan_index, visible_columns, type_oid.GetIndex(),
-		                              internal_position.GetIndex(), logical_type_position.GetIndex());
+	if (type_oids) {
+		visible = GiveTypeOids(get, function, *rule.built_in_types, *type_oids, std::move(visible));
 	}
 	SecureView(slot, function, std::move(visible));
 }
@@ -395,15 +409,18 @@ void ProtectObjectListing(Binder &binder, Visibility &visibility, LogicalGet &ge
 namespace VisibilityRules {
 
 void CheckArguments(Visibility &visibility, const VisibleRule &rule, const string &what, const vector<Value> &inputs) {
+	if (!visibility.Restricts()) {
+		return;
+	}
 	switch (rule.kind) {
 	case VisibleRuleKind::UNAFFECTED:
 	case VisibleRuleKind::LISTING:
 	case VisibleRuleKind::OWN_SETTING:
 	case VisibleRuleKind::TYPE_ARGUMENT:
 	case VisibleRuleKind::SEQUENCE_ARGUMENT:
-		return;
 	case VisibleRuleKind::REFUSED:
-		PolicyError::Refuse(what, rule.refusal);
+		// nothing of a table function to look up (a refused one was refused already)
+		return;
 	case VisibleRuleKind::NAME_ARGUMENT:
 		if (!inputs.empty()) {
 			CheckNameArgument(visibility, inputs[0]);
@@ -418,7 +435,8 @@ void CheckArguments(Visibility &visibility, const VisibleRule &rule, const strin
 }
 
 void ResolveArguments(Visibility &visibility, const VisibleRule &rule, vector<Value> &inputs) {
-	if (rule.kind != VisibleRuleKind::NAME_ARGUMENT || inputs.empty() || inputs[0].IsNull()) {
+	if (!visibility.Restricts() || rule.kind != VisibleRuleKind::NAME_ARGUMENT || inputs.empty() ||
+	    inputs[0].IsNull()) {
 		return;
 	}
 	auto resolved = HiddenRenames::ResolveAmbiguous(visibility, inputs[0].ToString(), CatalogType::TABLE_ENTRY);
@@ -463,51 +481,40 @@ optional<string> ResolvedNameArgument(Visibility &visibility, BindScalarFunction
 //! visible fails with DuckDB's error for the name with its hidden part missing, and a missing one without the
 //! suggestions that may name hidden sequences (the errors of the arguments of PRAGMA are raised as they are)
 void FailOnHiddenSequence(Visibility &visibility, Binder &binder, const string &written) {
-	QualifiedName name;
-	string parse_error;
-	if (!QualifiedName::TryParse(written, name, parse_error)) {
+	auto name = HiddenLookups::ParseName(written);
+	if (!name) {
 		// DuckDB raises its own error for a string that isn't a name
 		return;
 	}
-	ErrorData error;
-	try {
-		if (visibility.IsVisible(UpstreamCompat::LookupSequence(binder, name))) {
-			return;
-		}
-	} catch (std::exception &ex) {
-		error = ErrorData(ex);
-		if (PolicyError::IsUnrecoverable(error)) {
-			throw;
-		}
+	bool visible = false;
+	auto error =
+	    PolicyError::Catch([&]() { visible = visibility.IsVisible(UpstreamCompat::LookupSequence(binder, *name)); });
+	if (visible) {
+		return;
 	}
+	ErrorData missing_error(UpstreamCompat::MissingEntry(CatalogType::SEQUENCE_ENTRY, name->Name()));
 	RenamedNames renamed;
-	auto missing = name;
-	StatementName missing_name {CatalogType::SEQUENCE_ENTRY, missing, QueryLocation(), true};
+	auto missing = *name;
+	StatementName missing_name(CatalogType::SEQUENCE_ENTRY, missing);
 	HiddenRenames::Rename(visibility, missing_name, renamed);
 	if (!renamed.empty()) {
 		// a name that no entry has always fails to look up: fail closed if it didn't
-		error = ErrorData(
-		    CatalogException::MissingEntry(CatalogType::SEQUENCE_ENTRY, name.Name(), string(), QueryErrorContext()));
-		try {
-			UpstreamCompat::LookupSequence(binder, missing);
-		} catch (std::exception &ex) {
-			error = ErrorData(ex);
-			if (PolicyError::IsUnrecoverable(error)) {
-				throw;
-			}
-			error = HiddenRenames::Restore(error, renamed);
-		}
+		auto lookup_error = PolicyError::Catch([&]() { UpstreamCompat::LookupSequence(binder, missing); });
+		error = lookup_error.HasError() ? HiddenRenames::Restore(lookup_error, renamed) : missing_error;
 	} else if (!error.HasError() || HiddenLookups::IsHiddenEntryError(error)) {
 		// hidden where the binder looks it up, which isn't where the session does (a definition bound in its schema)
-		error = ErrorData(
-		    CatalogException::MissingEntry(CatalogType::SEQUENCE_ENTRY, name.Name(), string(), QueryErrorContext()));
+		error = missing_error;
 	}
-	HiddenRenames::WithoutSuggestions(error).Throw();
+	auto without_suggestions = UpstreamCompat::WithoutSuggestions(error);
+	(without_suggestions ? *without_suggestions : error).Throw();
 }
 
 } // namespace
 
 void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunctionInput &input) {
+	if (!visibility.Restricts()) {
+		return;
+	}
 	switch (rule.kind) {
 	case VisibleRuleKind::OWN_SETTING:
 		OwnSetting::CheckCurrentSetting(input);
@@ -528,13 +535,21 @@ void CheckScalar(Visibility &visibility, const VisibleRule &rule, BindScalarFunc
 		}
 		return;
 	}
-	default:
+	case VisibleRuleKind::UNAFFECTED:
+	case VisibleRuleKind::LISTING:
+	case VisibleRuleKind::NAME_ARGUMENT:
+	case VisibleRuleKind::CATALOG_ARGUMENT:
+	case VisibleRuleKind::REFUSED:
+		// not rules of scalar functions (a refused one was refused already)
 		return;
 	}
 }
 
 void ProtectListing(Binder &binder, Visibility &visibility, const VisibleRule &rule,
                     unique_ptr<LogicalOperator> &slot) {
+	if (!visibility.Restricts()) {
+		return;
+	}
 	auto &get = slot->Cast<LogicalGet>();
 	auto function = get.function.GetName().GetIdentifierName();
 	switch (rule.kind) {
@@ -548,7 +563,13 @@ void ProtectListing(Binder &binder, Visibility &visibility, const VisibleRule &r
 		SecureView(slot, function, std::move(visible));
 		return;
 	}
-	default:
+	case VisibleRuleKind::UNAFFECTED:
+	case VisibleRuleKind::NAME_ARGUMENT:
+	case VisibleRuleKind::CATALOG_ARGUMENT:
+	case VisibleRuleKind::TYPE_ARGUMENT:
+	case VisibleRuleKind::SEQUENCE_ARGUMENT:
+	case VisibleRuleKind::REFUSED:
+		// not listings
 		return;
 	}
 }

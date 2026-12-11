@@ -5,13 +5,14 @@
 #include "duckdb/parser/expression/type_expression.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/parser/parser.hpp"
-#include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "enforcement_context.hpp"
-#include "hidden_names.hpp"
+#include "hidden_lookups.hpp"
+#include "hidden_renames.hpp"
 #include "policy_errors.hpp"
 #include "session_state.hpp"
 #include "statement_names.hpp"
+#include "upstream_compat.hpp"
 #include "visibility.hpp"
 
 namespace duckdb {
@@ -50,9 +51,9 @@ optional<LogicalType> FailOnHiddenTypeString(Visibility &visibility, const strin
 		return optional<LogicalType>();
 	}
 	LogicalType parsed;
-	try {
-		parsed = Parser(context).ParseColumnList("dummy " + type).GetColumn(LogicalIndex(0)).Type();
-	} catch (std::exception &) {
+	auto error = PolicyError::Catch(
+	    [&]() { parsed = Parser(context).ParseColumnList("dummy " + type).GetColumn(LogicalIndex(0)).Type(); });
+	if (error.HasError()) {
 		return optional<LogicalType>();
 	}
 	return TypeStrings::FailOnHiddenTypes(visibility, std::move(parsed));
@@ -70,7 +71,7 @@ optional<LogicalType> FailOnHiddenTypes(Visibility &visibility, LogicalType pars
 	RenamedNames renamed;
 	bool changed = false;
 	StatementNames::Visit(parsed, [&](StatementName &name) {
-		bool name_changed = HiddenRenames::Rename(visibility, name, renamed);
+		bool name_changed = HiddenRenames::Rename(visibility, name, renamed).changed;
 		changed = changed || name_changed;
 		return name_changed;
 	});
@@ -85,34 +86,26 @@ optional<LogicalType> FailOnHiddenTypes(Visibility &visibility, LogicalType pars
 	}
 	// mirrors DuckDB: how the parsed type is bound (ParseLogicalTypeInternal, type_manager.cpp), which fails on the
 	// first name that is missing, in its order, at its location in the parsed string
-	try {
-		Binder::CreateBinder(context, nullptr)->BindLogicalType(parsed);
-	} catch (std::exception &ex) {
-		ErrorData error(ex);
-		if (PolicyError::IsUnrecoverable(error)) {
-			throw;
-		}
+	auto error = PolicyError::Catch([&]() { Binder::CreateBinder(context, nullptr)->BindLogicalType(parsed); });
+	if (error.HasError()) {
 		HiddenRenames::Restore(error, renamed).Throw();
 	}
 	// a name that no entry has always fails to bind: fail closed if it didn't
-	throw CatalogException::MissingEntry(CatalogType::TYPE_ENTRY, Identifier(renamed.front().second), string(),
-	                                     QueryErrorContext());
+	throw UpstreamCompat::MissingEntry(CatalogType::TYPE_ENTRY, Identifier(renamed.front().second));
 }
 
 void FailOnHiddenTypeName(Visibility &visibility, const string &name) {
-	QualifiedName qualified_name;
-	string error;
-	if (!QualifiedName::TryParse(name, qualified_name, error)) {
+	auto qualified_name = HiddenLookups::ParseName(name);
+	if (!qualified_name) {
 		// DuckDB raises its own error for a string that isn't a name
 		return;
 	}
-	auto type_name = qualified_name.Name();
 	auto bound = FailOnHiddenTypes(visibility, LogicalType::UNBOUND(make_uniq<TypeExpression>(
-	                                               std::move(qualified_name), vector<unique_ptr<ParsedExpression>>())));
+	                                               *qualified_name, vector<unique_ptr<ParsedExpression>>())));
 	if (bound) {
 		// the function binds the name as written, which DuckDB finds ambiguous with a hidden catalog or schema: it
 		// fails closed, as for a missing type
-		throw CatalogException::MissingEntry(CatalogType::TYPE_ENTRY, type_name, string(), QueryErrorContext());
+		throw UpstreamCompat::MissingEntry(CatalogType::TYPE_ENTRY, qualified_name->Name());
 	}
 }
 

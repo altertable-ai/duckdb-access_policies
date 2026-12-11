@@ -497,6 +497,62 @@ SHOW TABLES FROM hid
 ----
 <REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "memory\.hid" found\.\n?(\nLINE 1: .*)?
 
+# so does the name of a schema that DuckDB checks the same way: the qualifier of DROP SCHEMA x.s, and the x of CREATE
+# SCHEMA x and ALTER SCHEMA x. A name of one part always names a schema there, never the catalog of that name
+statement error con_v
+DROP SCHEMA vis.nosuch
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+DROP SCHEMA hid.vis
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+DROP SCHEMA hid
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement ok con_v
+DROP SCHEMA IF EXISTS hid
+
+statement error con_v
+ALTER SCHEMA vis SET (a = 1)
+----
+<REGEX>:Not implemented Error: SET \(<options>\) is not supported for DuckDB schemas.*
+
+statement error con_v
+ALTER SCHEMA hid SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA nosuchschema SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name nosuchschema does not exist!\n?
+
+# memory is only partly visible, so nothing is created in it: the refusal is the same for any name
+statement error con_v
+CREATE SCHEMA vis
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+CREATE SCHEMA hid
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+CREATE SCHEMA nosuchschema
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'memory' AND schema_name IN ('hid', 'vis')
+----
+3
+
 # the rewritten name is nowhere to be seen
 statement error con_v
 EXPLAIN SELECT * FROM hid.inside
@@ -580,6 +636,35 @@ DROP VIEW memory.vis.made_view
 
 statement ok con_v
 DROP TABLE memory.vis.made
+
+# the schema is not dropped by the name of its catalog, nor altered, and doesn't make a qualifier ambiguous
+statement error con_v
+DROP SCHEMA memory
+----
+<REGEX>:Catalog Error: Schema with name memory does not exist!\n?
+
+statement ok con_v
+DROP SCHEMA IF EXISTS memory
+
+statement error con_v
+ALTER SCHEMA memory SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name memory does not exist!\n?
+
+statement error con_v
+DROP SCHEMA memory.nosuch
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+DROP SCHEMA memory.hid
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'memory' AND schema_name IN ('memory', 'hid')
+----
+2
 
 statement ok
 DROP SCHEMA memory CASCADE

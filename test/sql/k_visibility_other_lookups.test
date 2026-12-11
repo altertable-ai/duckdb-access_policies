@@ -243,14 +243,21 @@ ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.hid.inside
 ----
 <REGEX>:Catalog Error: CatalogElement "hid\.inside" does not exist!\n?
 
-# planned without running: a missing owner and a hidden one fail alike
-statement error con_v
+# DuckDB looks the owner up only when it runs the statement: planned without running, a missing owner and a hidden one
+# are planned alike, and fail alike once EXPLAIN ANALYZE runs the statement
+statement ok con_v
 EXPLAIN ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.nosuch
+
+statement ok con_v
+EXPLAIN ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret
+
+statement error con_v
+EXPLAIN ANALYZE ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.nosuch
 ----
 <REGEX>:Catalog Error: CatalogElement "main\.nosuch" does not exist!\n?
 
 statement error con_v
-EXPLAIN ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret
+EXPLAIN ANALYZE ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret
 ----
 <REGEX>:Catalog Error: CatalogElement "main\.secret" does not exist!\n?
 

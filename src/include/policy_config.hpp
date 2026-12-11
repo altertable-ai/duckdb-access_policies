@@ -86,17 +86,11 @@ struct VisibleObjects {
 	unordered_set<string> schema_parents;
 	//! The tag selectors: DuckLake tables and views with a matching tag are visible
 	vector<TagSelector> tags;
-	//! Keys of DuckLake tables and views listed by the name the transaction sees, which are not visible for what they
-	//! are: their name and tags at the latest snapshot (another connection renamed them since). Per statement
-	unordered_set<string> hidden_entries;
-	//! Keys of the DuckLake catalogs whose tables and views can't be told apart (their metadata can't be read): what
-	//! they list by name is hidden, except in fully listed schemas. Per statement
-	unordered_set<string> unresolved_catalogs;
 
 	//! Lists a catalog (1 part), schema (2 parts) or entry (3 parts)
 	void Add(const vector<string> &parts);
 
-	//! Whether the names listed make it visible (and, for an entry, nothing hides it for what it is)
+	//! Whether the names listed make it visible
 	bool CatalogListed(const string &catalog) const;
 	bool SchemaListed(const string &catalog, const string &schema) const;
 	bool EntryListed(const string &catalog, const string &schema, const string &name) const;

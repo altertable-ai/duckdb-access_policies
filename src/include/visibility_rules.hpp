@@ -5,7 +5,7 @@
 //
 // How `visible` applies to functions, as their rules say (function_rules.hpp): a catalog listing keeps the rows of
 // visible objects, a function given the name of a hidden table or catalog fails as for a missing one, and functions
-// that would tell about hidden objects are refused.
+// that would tell about hidden objects are refused. Each step does nothing without `visible`.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -21,8 +21,8 @@ struct VisibleRule;
 
 namespace VisibilityRules {
 
-//! Before an allowed table function `what` binds: refuses it if `visible` does, and fails on a hidden table or catalog
-//! argument as the function does on a missing one
+//! Before an allowed table function `what` binds: fails on a hidden table or catalog argument as the function does on a
+//! missing one
 void CheckArguments(Visibility &visibility, const VisibleRule &rule, const string &what, const vector<Value> &inputs);
 //! Before an allowed table function binds: a table name it is given that DuckDB finds ambiguous with a hidden catalog
 //! or schema is rewritten into the name the session resolves it to

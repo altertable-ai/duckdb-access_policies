@@ -428,14 +428,7 @@ bool VisibleObjects::SchemaListed(const string &catalog, const string &schema) c
 }
 
 bool VisibleObjects::EntryListed(const string &catalog, const string &schema, const string &name) const {
-	if (SchemaFullyListed(catalog, schema)) {
-		return true;
-	}
-	if (unresolved_catalogs.count(QualifiedObjectName::Key({catalog}))) {
-		return false;
-	}
-	auto key = QualifiedObjectName::Key({catalog, schema, name});
-	return entries.count(key) && !hidden_entries.count(key);
+	return SchemaFullyListed(catalog, schema) || entries.count(QualifiedObjectName::Key({catalog, schema, name}));
 }
 
 bool VisibleObjects::CatalogFullyListed(const string &catalog) const {

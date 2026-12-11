@@ -16,19 +16,17 @@ bool IsOwnSetting(const string &name) {
 	return StringUtil::CIEquals(name, ACCESS_POLICIES_SETTING);
 }
 
-void HideInShow(ClientContext &context, const vector<reference<ShowRef>> &shows) {
-	for (auto &show_ref : shows) {
-		auto &show = show_ref.get();
-		if (show.show_type != ShowType::SHOW || show.query || show.qualified_name.Path().size() != 1 ||
-		    !IsOwnSetting(show.GetTableName().GetIdentifierName())) {
-			continue;
-		}
-		if (Settings::Get<ShowBehaviorSetting>(context) == ShowBehaviorType::SETTING) {
-			throw UpstreamCompat::MissingShowSetting(show.qualified_name.ToString());
-		}
-		// describes a table of that name, without falling back to the setting
-		show.show_type = ShowType::DESCRIBE;
+bool HideInShow(ClientContext &context, ShowRef &show) {
+	if (show.show_type != ShowType::SHOW || show.query || show.qualified_name.Path().size() != 1 ||
+	    !IsOwnSetting(show.GetTableName().GetIdentifierName())) {
+		return false;
 	}
+	if (Settings::Get<ShowBehaviorSetting>(context) == ShowBehaviorType::SETTING) {
+		throw UpstreamCompat::MissingShowSetting(show.qualified_name.ToString());
+	}
+	// describes a table of that name, without falling back to the setting
+	show.show_type = ShowType::DESCRIBE;
+	return true;
 }
 
 void CheckCurrentSetting(BindScalarFunctionInput &input) {

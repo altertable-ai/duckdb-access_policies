@@ -458,6 +458,86 @@ DROP SCHEMA hiddendb.s
 ----
 <REGEX>:Catalog Error: Schema with name hiddendb does not exist!\n?
 
+# a schema nested in a hidden one fails on the hidden one, as DuckDB fails on the first schema that is missing
+statement error con_v
+DROP SCHEMA memory.nos.vis
+----
+<REGEX>:Catalog Error: Schema with name nos does not exist!\n?
+
+statement error con_v
+DROP SCHEMA memory.hid.vis
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+# ALTER SCHEMA looks its schema up when it runs, as DROP SCHEMA does
+statement error con_v
+ALTER SCHEMA memory.nos SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name nos does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA memory.hid SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA nos RESET (a)
+----
+<REGEX>:Catalog Error: Schema with name nos does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA hid RESET (a)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA nosuchdb.s SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name nosuchdb does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA hiddendb.s SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name hiddendb does not exist!\n?
+
+statement error con_v
+ALTER SCHEMA memory.vis SET (a = 1)
+----
+<REGEX>:Not implemented Error: SET \(<options>\) is not supported for DuckDB schemas.*
+
+statement ok con_v
+ALTER SCHEMA IF EXISTS memory.nos SET (a = 1)
+
+statement ok con_v
+ALTER SCHEMA IF EXISTS memory.hid SET (a = 1)
+
+statement ok con_v
+EXPLAIN ALTER SCHEMA memory.nos SET (a = 1)
+
+statement ok con_v
+EXPLAIN ALTER SCHEMA memory.hid SET (a = 1)
+
+# an index of a hidden schema or catalog, as one of a missing schema
+statement error con_v
+COMMENT ON INDEX memory.nos.an_index IS 'x'
+----
+<REGEX>:Catalog Error: Index with name an_index does not exist!\n?
+
+statement error con_v
+COMMENT ON INDEX memory.hid.an_index IS 'x'
+----
+<REGEX>:Catalog Error: Index with name an_index does not exist!\n?
+
+statement error con_v
+COMMENT ON INDEX nosuchdb.main.an_index IS 'x'
+----
+<REGEX>:Catalog Error: Index with name "nosuchdb\.main\.an_index" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+COMMENT ON INDEX hiddendb.main.an_index IS 'x'
+----
+<REGEX>:Catalog Error: Index with name "hiddendb\.main\.an_index" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
 statement error con_v
 DROP MACRO memory.main.nosuch_macro
 ----

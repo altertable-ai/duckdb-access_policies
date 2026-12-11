@@ -26,8 +26,6 @@ namespace UpstreamCompat {
 enum class CatalogFunctionError : uint8_t;
 } // namespace UpstreamCompat
 
-enum class FunctionKind : uint8_t { TABLE, PRAGMA, SCALAR };
-
 enum class FunctionAccess : uint8_t {
 	//! Refused, with a reason
 	REFUSED,
@@ -44,6 +42,16 @@ struct ListingNames {
 	const char *name;
 };
 
+//! The columns of duckdb_types() that tell its built-in types, which it lists in every catalog
+struct BuiltInTypeColumns {
+	//! True for a built-in type: its rows are kept in visible catalogs
+	const char *internal;
+	//! The oid of the type, which the function gives to a built-in type in the first catalog that lists it: the oids
+	//! are given again over the visible rows, from the type of each row in `logical_type`
+	const char *oid;
+	const char *logical_type;
+};
+
 //! How a catalog listing keeps the rows of visible objects
 struct ListingRule {
 	//! The objects that a row names; it is kept when all of them are visible. A NULL schema or name is the absence of
@@ -52,14 +60,10 @@ struct ListingRule {
 	//! The column with the oid of the schema of the row. A schema nested in another one is listed with its own name
 	//! only, so its oid is what tells it apart from a top-level schema of the same name
 	const char *schema_oid = nullptr;
-	//! Columns with the oids of the entries a row names, when it names them by oid only
+	//! duckdb_dependencies(): the columns with the oids of the entries a row names, which it names by oid only
 	vector<const char *> entry_oids;
-	//! A column that is true for built-in entries, listed in every catalog: they are kept in visible catalogs
-	const char *internal = nullptr;
-	//! A column with the oids of the types, which duckdb_types() gives to a built-in type in the first catalog that
-	//! lists it: they are given again over the visible rows, from the type of each row in `logical_type`
-	const char *type_oid = nullptr;
-	const char *logical_type = nullptr;
+	//! duckdb_types(): the columns of its built-in types
+	optional<BuiltInTypeColumns> built_in_types;
 };
 
 enum class VisibleRuleKind : uint8_t {
@@ -73,12 +77,13 @@ enum class VisibleRuleKind : uint8_t {
 	NAME_ARGUMENT,
 	//! Its first argument is the name of a catalog
 	CATALOG_ARGUMENT,
-	//! Its first argument is the name of a type, which the function looks up outside the binder of the statement
+	//! Mirrors DuckDB (make_type, type_functions.cpp): its first argument, a constant string, is the name of a type,
+	//! which the function looks up outside the binder of the statement
 	TYPE_ARGUMENT,
-	//! Its first argument is the name of a sequence, which the function resolves from a string, with the binder that
-	//! binds it: not always the one of the statement
+	//! Mirrors DuckDB (nextval, currval, setval, nextval.cpp): its first argument, a constant string, is the name of a
+	//! sequence, which the function resolves with the binder that binds it: not always the one of the statement
 	SEQUENCE_ARGUMENT,
-	//! Refused when `visible` is set: a table function, or a scalar one (before it resolves its types and binds)
+	//! Refused when `visible` is set
 	REFUSED
 };
 
@@ -104,28 +109,29 @@ struct FunctionRule {
 	VisibleRule visible;
 };
 
+//! The checks of a function, by where DuckDB calls them. Each one throws when a call to the function is refused (a
+//! table or pragma function without a rule is; a scalar function without one is allowed, as scalar functions compute
+//! from their arguments, except the few that have a rule), or is given a closed path
 class FunctionRules {
 public:
-	//! The rule of a function. A table or pragma function without one is refused; a scalar function without one is
-	//! allowed, as scalar functions compute from their arguments, except the few that have a rule
-	static const FunctionRule &RuleFor(FunctionKind kind, const string &name);
-	//! Throws when a call to the function is refused, is given a closed path, or (with `visible`) is given a hidden
-	//! table or catalog. Table functions are checked before they bind, because file readers read the file while they
-	//! bind, and their errors may quote what they read. Pragmas that expand to SQL never get here: their SQL is
-	//! checked like any statement
-	static void Check(EnforcementContext &enforcement, FunctionKind kind, const string &name,
-	                  const vector<Value> &inputs, const named_argument_map_t &named_parameters);
-	//! Before a scalar function with a rule resolves its types, which it does before it binds, and where it may
-	//! already look up what it is given (index_key): throws when a call to the function is refused
-	static void CheckScalarTypes(EnforcementContext &enforcement, const string &name);
-	//! Before a scalar function with a rule binds
-	static void CheckScalar(EnforcementContext &enforcement, BindScalarFunctionInput &input);
-	//! After the scan of a table function in `slot` binds: Check, then (with `visible`) a catalog listing keeps the
-	//! rows of visible objects only
+	//! Before a table function binds, because file readers read the file while they bind, and their errors may quote
+	//! what they read. With `visible`, a hidden table or catalog it is given fails as a missing one, and a table name
+	//! that DuckDB finds ambiguous with a hidden catalog or schema is rewritten, in `inputs`, into the name the
+	//! session resolves it to
+	static void CheckTableBind(EnforcementContext &enforcement, const string &name, vector<Value> &inputs,
+	                           const named_argument_map_t &named_parameters);
+	//! After the scan of a table function in `slot` binds: checked as before it binds, then (with `visible`) a
+	//! catalog listing keeps the rows of visible objects only
 	static void CheckScan(EnforcementContext &enforcement, Binder &binder, unique_ptr<LogicalOperator> &slot);
-	//! Before a table function binds, with `visible`: a table name it is given that DuckDB finds ambiguous with a
-	//! hidden catalog or schema is rewritten into the name the session resolves it to
-	static void ResolveArguments(EnforcementContext &enforcement, const string &name, vector<Value> &inputs);
+	//! A pragma function. Pragmas that expand to SQL never get here: their SQL is checked like any statement
+	static void CheckPragma(EnforcementContext &enforcement, const string &name, const vector<Value> &parameters,
+	                        const named_argument_map_t &named_parameters);
+	//! Before a scalar function with a rule resolves its types, which it does before it binds, and where it may
+	//! already look up what it is given (index_key)
+	static void CheckScalarTypes(EnforcementContext &enforcement, const string &name);
+	//! Before a scalar function with a rule binds. With `visible`, the name of a hidden object it is given fails as
+	//! the name of a missing one
+	static void CheckScalarBind(EnforcementContext &enforcement, BindScalarFunctionInput &input);
 	//! The names of the scalar functions that have a rule, whose binds are checked
 	static vector<string> ScalarFunctionsWithRules();
 	//! Registers access_policies_function_rules()

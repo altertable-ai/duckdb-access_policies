@@ -96,6 +96,28 @@ ALTER TABLE memory.vis.ok ADD COLUMN c memory.main.secret_type
 ----
 <REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.ok ADD COLUMN c memory\.main\.secret_type\n                                               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
 
+# the type of a field added to a struct column
+statement ok
+CREATE TABLE memory.vis.structured(s STRUCT(a INTEGER))
+
+statement error con_v
+ALTER TABLE memory.vis.structured ADD COLUMN s.f memory.main.nosuch_type
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.structured ADD COLUMN s\.f memory\.main\.nosuch_type\n                                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.structured ADD COLUMN s.f memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.structured ADD COLUMN s\.f memory\.main\.secret_type\n                                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.structured ADD COLUMN s.f secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.structured ADD COLUMN s\.f secret_type\n                                                         \^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement ok
+DROP TABLE memory.vis.structured
+
 statement error con_v
 ALTER TABLE memory.vis.ok ALTER a TYPE memory.main.secret_type
 ----

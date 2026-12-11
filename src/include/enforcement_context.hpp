@@ -26,6 +26,12 @@ struct EnforcementContext {
 	      hidden_names(visibility), paths(context, visibility), resolver(context, *policies) {
 	}
 
+	//! Whether errors and plans name the policies that apply. Not with `visible`, where the policies are not readable:
+	//! they would name what the session can't see
+	bool NamesPolicies() const {
+		return !visibility.Restricts();
+	}
+
 	ClientContext &context;
 	shared_ptr<const AccessPolicies> policies;
 	//! What the statement may see: everything without `visible`

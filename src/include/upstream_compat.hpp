@@ -34,6 +34,9 @@ namespace UpstreamCompat {
 //===--------------------------------------------------------------------===//
 // Messages
 //===--------------------------------------------------------------------===//
+//! A missing entry, without the suggestions DuckDB adds from the entries that exist (CatalogException::MissingEntry,
+//! catalog_exception.cpp)
+CatalogException MissingEntry(CatalogType type, const Identifier &name, QueryLocation location = QueryLocation());
 //! An entry whose schema doesn't exist (Catalog::LookupEntry, catalog.cpp): `schema` is the qualification as written,
 //! without the catalog
 CatalogException MissingSchemaOfEntry(CatalogType type, const vector<string> &schema, const string &name,
@@ -48,8 +51,9 @@ CatalogException MissingShowSetting(const string &name);
 //! and the DuckLake functions (base_metadata_function.cpp of DuckLake)
 enum class CatalogFunctionError : uint8_t { CATALOG, DUCKLAKE };
 BinderException MissingCatalog(CatalogFunctionError error, const string &name);
-//! The message of a catalog error without its suggestions ("\nDid you mean ...", StringUtil::CandidatesErrorMessage)
-string WithoutSuggestions(const string &message);
+//! The catalog error without its suggestions ("\nDid you mean ...", StringUtil::CandidatesErrorMessage, and the
+//! CANDIDATES of its extra info), which may name hidden objects. Nothing for an error that has none
+optional<ErrorData> WithoutSuggestions(const ErrorData &error);
 
 //===--------------------------------------------------------------------===//
 // Error metadata
@@ -70,17 +74,21 @@ static constexpr const char *MISSING_ENTRY = "MISSING_ENTRY";
 //! The type of entry, among those looked up by name, whose CatalogTypeToString is `type_name` ("Table", "Macro
 //! Function", ...): what the TYPE of a catalog error names
 optional<CatalogType> CatalogTypeOfName(const string &type_name);
+//! The POSITION of the error, if it has one
+optional_idx ErrorPosition(const ErrorData &error);
+//! The LOCATION of the error, as DuckDB sets it (Exception::SetQueryLocation, exception.cpp), or an invalid one
+QueryLocation ErrorLocation(const ErrorData &error);
 
 //===--------------------------------------------------------------------===//
 // Binder steps
 //===--------------------------------------------------------------------===//
 //! The search path that DuckDB binds the body of a view in a schema with (Binder::BindView, bind_create.cpp)
 vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema);
-//! Binds the definition of a table as Binder::BindCreateTableInfo does (bind_create_table.cpp), in the same order:
-//! column types, generated columns, CHECK constraints, defaults. Foreign keys are looked up outside of these
+//! Binds the definition of a table in `schema` as Binder::BindCreateTableInfo does (bind_create_table.cpp), in the same
+//! order: column types, generated columns, CHECK constraints, defaults. Foreign keys are looked up outside of these
 void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const CreateTableInfo &definition);
-//! Binds the types, defaults and USING conversion that ALTER TABLE adds to `table`, as DuckTableEntry::AddColumn,
-//! SetDefault and ChangeColumnType do (duck_table_entry.cpp) when DuckDB alters the table
+//! Binds the types, defaults and USING conversion that ALTER TABLE adds to `table`, in its schema, as
+//! DuckTableEntry::AddColumn, SetDefault and ChangeColumnType do (duck_table_entry.cpp) when DuckDB alters the table
 void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTableInfo &alter);
 //! The owner that ALTER SEQUENCE ... OWNED BY gives `sequence`, looked up as DuckDB does when it alters the sequence
 //! (CatalogSet::AlterOwnership, catalog_set.cpp): a table, then a sequence, of a schema of the catalog of the

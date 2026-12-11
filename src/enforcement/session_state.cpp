@@ -4,8 +4,7 @@
 #include "bind_wrappers.hpp"
 #include "enforcement_context.hpp"
 #include "policy_errors.hpp"
-#include "hidden_names.hpp"
-#include "visibility_guard.hpp"
+#include "session_path.hpp"
 
 namespace duckdb {
 
@@ -65,7 +64,7 @@ void AccessPoliciesState::Latch(ClientContext &context, const Value &value) {
 	auto parsed = AccessPolicies::Parse(context, StringValue::Get(value));
 	if (parsed->visible) {
 		Visibility visibility(context, parsed->visible);
-		VisibilityGuard::CheckSessionPath(visibility);
+		SessionPath::CheckSession(visibility);
 	}
 	policies = std::move(parsed);
 }

@@ -31,6 +31,7 @@ set(EXTENSION_SOURCES
     src/enforcement/session_state.cpp
     src/enforcement/hidden_lookups.cpp
     src/enforcement/hidden_names.cpp
+    src/enforcement/hidden_renames.cpp
     src/enforcement/own_setting.cpp
     src/enforcement/statement_names.cpp
     src/enforcement/type_oids.cpp
@@ -43,8 +44,10 @@ set(EXTENSION_SOURCES
     src/guards/function_rules.cpp
     src/guards/setting_rules.cpp
     src/guards/path_guard.cpp
+    src/guards/session_path.cpp
     src/guards/statement_guard.cpp
-    src/guards/visibility_rules.cpp)
+    src/guards/visibility_rules.cpp
+    src/guards/visible_ddl.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

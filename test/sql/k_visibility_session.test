@@ -79,6 +79,17 @@ SHOW access_policies
 ----
 <REGEX>:Catalog Error: Table with name access_policies does not exist!\n\nLINE 1: SHOW access_policies\n {22}\^+\n?
 
+# so does a SHOW where the statement keeps a copy of what it walks (a default of a column)
+statement error con_v
+CREATE TABLE show_in_default (a INTEGER DEFAULT (SELECT count(*) FROM (SHOW nosuch_setting)))
+----
+<REGEX>:Binder Error: DEFAULT value cannot contain subqueries.*
+
+statement error con_v
+CREATE TABLE show_in_default (a INTEGER DEFAULT (SELECT count(*) FROM (SHOW access_policies)))
+----
+<REGEX>:Binder Error: DEFAULT value cannot contain subqueries.*
+
 # with show_behavior = 'setting', SHOW only shows settings
 statement ok
 SET GLOBAL show_behavior = 'setting'

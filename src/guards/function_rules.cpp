@@ -14,6 +14,8 @@ namespace duckdb {
 
 namespace {
 
+enum class FunctionKind : uint8_t { TABLE, PRAGMA, SCALAR };
+
 constexpr const char *ROWS_REASON = "it returns rows of tables without applying the policies";
 constexpr const char *FILES_REASON = "it exposes the data files of tables, which bypass the policies";
 constexpr const char *MAINTENANCE_REASON = "it rewrites or removes the data of tables";
@@ -118,9 +120,7 @@ ListingRule TypesListing() {
 	ListingRule listing;
 	listing.names = {{"database_name", "schema_name", "type_name"}};
 	listing.schema_oid = "schema_oid";
-	listing.internal = "internal";
-	listing.type_oid = "type_oid";
-	listing.logical_type = "logical_type";
+	listing.built_in_types = BuiltInTypeColumns {"internal", "type_oid", "logical_type"};
 	return listing;
 }
 
@@ -372,9 +372,8 @@ const char *VisibleKindName(VisibleRuleKind kind) {
 	return "unknown";
 }
 
-} // namespace
-
-const FunctionRule &FunctionRules::RuleFor(FunctionKind kind, const string &name) {
+//! The rule of a function. A table or pragma function without one is refused; a scalar function without one is allowed
+const FunctionRule &RuleFor(FunctionKind kind, const string &name) {
 	static const FunctionRule UNKNOWN_TABLE_FUNCTION = Refused(UNKNOWN_REASON);
 	static const FunctionRule SCALAR_FUNCTION = Allowed();
 	bool scalar = kind == FunctionKind::SCALAR;
@@ -386,64 +385,71 @@ const FunctionRule &FunctionRules::RuleFor(FunctionKind kind, const string &name
 	return scalar ? SCALAR_FUNCTION : UNKNOWN_TABLE_FUNCTION;
 }
 
-void FunctionRules::Check(EnforcementContext &enforcement, FunctionKind kind, const string &name,
-                          const vector<Value> &inputs, const named_argument_map_t &named_parameters) {
-	auto &rule = RuleFor(kind, name);
-	auto what = StringUtil::Format("%s function %s", KindName(kind), name);
-	switch (rule.access) {
-	case FunctionAccess::REFUSED:
-		PolicyError::Refuse(what, rule.reason);
-	case FunctionAccess::ALLOWED:
-		break;
-	case FunctionAccess::CHECK_PATHS:
-		for (auto &input : inputs) {
-			enforcement.paths.CheckValue(input, what);
+//! A call to a function, and its rule
+struct FunctionCall {
+	FunctionCall(FunctionKind kind, const string &name)
+	    : rule(RuleFor(kind, name)), what(StringUtil::Format("%s function %s", KindName(kind), name)) {
+	}
+
+	const FunctionRule &rule;
+	string what;
+
+	//! Throws when the call is refused, by its rule or (when it is set) by `visible`, or is given a closed path
+	void CheckAccess(EnforcementContext &enforcement, const vector<Value> &inputs,
+	                 const named_argument_map_t &named_parameters) const {
+		switch (rule.access) {
+		case FunctionAccess::REFUSED:
+			PolicyError::Refuse(what, rule.reason);
+		case FunctionAccess::ALLOWED:
+			break;
+		case FunctionAccess::CHECK_PATHS:
+			for (auto &input : inputs) {
+				enforcement.paths.CheckValue(input, what);
+			}
+			for (auto &entry : named_parameters) {
+				enforcement.paths.CheckValue(entry.second, what);
+			}
+			break;
 		}
-		for (auto &entry : named_parameters) {
-			enforcement.paths.CheckValue(entry.second, what);
+		if (enforcement.visibility.Restricts() && rule.visible.kind == VisibleRuleKind::REFUSED) {
+			PolicyError::Refuse(what, rule.visible.refusal);
 		}
-		break;
 	}
-	if (!enforcement.visibility.Restricts()) {
-		return;
-	}
-	if (kind == FunctionKind::TABLE) {
-		VisibilityRules::CheckArguments(enforcement.visibility, rule.visible, what, inputs);
-	} else if (kind == FunctionKind::SCALAR && rule.visible.kind == VisibleRuleKind::REFUSED) {
-		PolicyError::Refuse(what, rule.visible.refusal);
-	}
-}
+};
 
-void FunctionRules::CheckScalarTypes(EnforcementContext &enforcement, const string &name) {
-	Check(enforcement, FunctionKind::SCALAR, name, {}, {});
-}
+} // namespace
 
-void FunctionRules::CheckScalar(EnforcementContext &enforcement, BindScalarFunctionInput &input) {
-	auto name = input.GetBoundFunction().GetName().GetIdentifierName();
-	Check(enforcement, FunctionKind::SCALAR, name, {}, {});
-	if (enforcement.visibility.Restricts()) {
-		VisibilityRules::CheckScalar(enforcement.visibility, RuleFor(FunctionKind::SCALAR, name).visible, input);
+void FunctionRules::CheckTableBind(EnforcementContext &enforcement, const string &name, vector<Value> &inputs,
+                                   const named_argument_map_t &named_parameters) {
+	FunctionCall call(FunctionKind::TABLE, name);
+	if (call.rule.access != FunctionAccess::REFUSED) {
+		VisibilityRules::ResolveArguments(enforcement.visibility, call.rule.visible, inputs);
 	}
-}
-
-void FunctionRules::ResolveArguments(EnforcementContext &enforcement, const string &name, vector<Value> &inputs) {
-	if (!enforcement.visibility.Restricts()) {
-		return;
-	}
-	auto &rule = RuleFor(FunctionKind::TABLE, name);
-	if (rule.access != FunctionAccess::REFUSED) {
-		VisibilityRules::ResolveArguments(enforcement.visibility, rule.visible, inputs);
-	}
+	call.CheckAccess(enforcement, inputs, named_parameters);
+	VisibilityRules::CheckArguments(enforcement.visibility, call.rule.visible, call.what, inputs);
 }
 
 void FunctionRules::CheckScan(EnforcementContext &enforcement, Binder &binder, unique_ptr<LogicalOperator> &slot) {
 	auto &get = slot->Cast<LogicalGet>();
-	auto name = get.function.GetName().GetIdentifierName();
-	Check(enforcement, FunctionKind::TABLE, name, get.parameters, get.named_parameters);
-	if (enforcement.visibility.Restricts()) {
-		VisibilityRules::ProtectListing(binder, enforcement.visibility, RuleFor(FunctionKind::TABLE, name).visible,
-		                                slot);
-	}
+	FunctionCall call(FunctionKind::TABLE, get.function.GetName().GetIdentifierName());
+	call.CheckAccess(enforcement, get.parameters, get.named_parameters);
+	VisibilityRules::CheckArguments(enforcement.visibility, call.rule.visible, call.what, get.parameters);
+	VisibilityRules::ProtectListing(binder, enforcement.visibility, call.rule.visible, slot);
+}
+
+void FunctionRules::CheckPragma(EnforcementContext &enforcement, const string &name, const vector<Value> &parameters,
+                                const named_argument_map_t &named_parameters) {
+	FunctionCall(FunctionKind::PRAGMA, name).CheckAccess(enforcement, parameters, named_parameters);
+}
+
+void FunctionRules::CheckScalarTypes(EnforcementContext &enforcement, const string &name) {
+	FunctionCall(FunctionKind::SCALAR, name).CheckAccess(enforcement, {}, {});
+}
+
+void FunctionRules::CheckScalarBind(EnforcementContext &enforcement, BindScalarFunctionInput &input) {
+	FunctionCall call(FunctionKind::SCALAR, input.GetBoundFunction().GetName().GetIdentifierName());
+	call.CheckAccess(enforcement, {}, {});
+	VisibilityRules::CheckScalar(enforcement.visibility, call.rule.visible, input);
 }
 
 vector<string> FunctionRules::ScalarFunctionsWithRules() {

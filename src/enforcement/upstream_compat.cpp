@@ -5,6 +5,8 @@
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/exception/binder_exception.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
+#include "duckdb/common/operator/cast_operators.hpp"
+#include "duckdb/parser/query_error_context.hpp"
 #include "duckdb/parser/constraint.hpp"
 #include "duckdb/parser/parsed_data/alter_info.hpp"
 #include "duckdb/parser/parsed_data/alter_table_info.hpp"
@@ -19,6 +21,10 @@
 namespace duckdb {
 
 namespace UpstreamCompat {
+
+CatalogException MissingEntry(CatalogType type, const Identifier &name, QueryLocation location) {
+	return CatalogException::MissingEntry(type, name, string(), QueryErrorContext(location));
+}
 
 CatalogException MissingSchemaOfEntry(CatalogType type, const vector<string> &schema, const string &name,
                                       QueryLocation location) {
@@ -52,9 +58,18 @@ BinderException MissingCatalog(CatalogFunctionError error, const string &name) {
 	return BinderException("Catalog %s does not exist!", Identifier(name));
 }
 
-string WithoutSuggestions(const string &message) {
+optional<ErrorData> WithoutSuggestions(const ErrorData &error) {
+	if (error.Type() != ExceptionType::CATALOG) {
+		return optional<ErrorData>();
+	}
+	auto &message = error.RawMessage();
 	auto suggestion = message.find("\nDid you mean");
-	return suggestion == string::npos ? message : message.substr(0, suggestion);
+	auto extra_info = error.ExtraInfo();
+	bool had_candidates = extra_info.erase(ErrorInfo::CANDIDATES) > 0;
+	if (suggestion == string::npos && !had_candidates) {
+		return optional<ErrorData>();
+	}
+	return ErrorData(CatalogException(extra_info, message.substr(0, suggestion)));
 }
 
 optional<CatalogType> CatalogTypeOfName(const string &type_name) {
@@ -74,6 +89,33 @@ optional<CatalogType> CatalogTypeOfName(const string &type_name) {
 		}
 	}
 	return optional<CatalogType>();
+}
+
+optional_idx ErrorPosition(const ErrorData &error) {
+	auto &extra_info = error.ExtraInfo();
+	auto position = extra_info.find(ErrorInfo::POSITION);
+	uint64_t result;
+	if (position == extra_info.end() || !TryCast::Operation(string_t(position->second), result, true)) {
+		return optional_idx();
+	}
+	return result;
+}
+
+QueryLocation ErrorLocation(const ErrorData &error) {
+	auto &extra_info = error.ExtraInfo();
+	auto location = extra_info.find(ErrorInfo::LOCATION);
+	if (location == extra_info.end()) {
+		return QueryLocation();
+	}
+	// "[offset, length]"
+	auto parts = StringUtil::Split(StringUtil::Replace(StringUtil::Replace(location->second, "[", ""), "]", ""), ",");
+	uint64_t offset;
+	uint64_t length;
+	if (parts.size() != 2 || !TryCast::Operation(string_t(parts[0]), offset, true) ||
+	    !TryCast::Operation(string_t(parts[1]), length, true)) {
+		return QueryLocation();
+	}
+	return QueryLocation(offset, length);
 }
 
 vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema) {
@@ -106,6 +148,7 @@ void BindDefault(Binder &binder, SchemaCatalogEntry &schema, const ColumnDefinit
 } // namespace
 
 void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const CreateTableInfo &definition) {
+	binder.SetSearchPath(schema.ParentCatalog(), schema.GetSchemaPath());
 	auto table = unique_ptr_cast<CreateInfo, CreateTableInfo>(definition.Copy());
 	auto &columns = table->columns;
 	for (auto &column : columns.Logical()) {
@@ -137,6 +180,7 @@ void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const Creat
 
 void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTableInfo &alter) {
 	auto &schema = table.ParentSchema();
+	binder.SetSearchPath(schema.ParentCatalog(), schema.GetSchemaPath());
 	switch (alter.alter_table_type) {
 	case AlterTableType::ADD_COLUMN: {
 		auto column = alter.Cast<AddColumnInfo>().new_column.Copy();
@@ -169,8 +213,24 @@ void BindAlterDefinition(Binder &binder, TableCatalogEntry &table, const AlterTa
 		}
 		return;
 	}
-	default:
-		// the other alterations add no type, default or conversion
+	case AlterTableType::ADD_FIELD:
+		// the type of the field is bound with the statement (Binder::BindAlterTypes), and a field has no default
+	case AlterTableType::RENAME_COLUMN:
+	case AlterTableType::RENAME_TABLE:
+	case AlterTableType::REMOVE_COLUMN:
+	case AlterTableType::FOREIGN_KEY_CONSTRAINT:
+	case AlterTableType::SET_NOT_NULL:
+	case AlterTableType::DROP_NOT_NULL:
+	case AlterTableType::SET_COLUMN_COMMENT:
+	case AlterTableType::ADD_CONSTRAINT:
+	case AlterTableType::SET_PARTITIONED_BY:
+	case AlterTableType::SET_SORTED_BY:
+	case AlterTableType::REMOVE_FIELD:
+	case AlterTableType::RENAME_FIELD:
+	case AlterTableType::SET_TABLE_OPTIONS:
+	case AlterTableType::RESET_TABLE_OPTIONS:
+	case AlterTableType::INVALID:
+		// DuckDB binds no type, default or conversion when it alters the table
 		return;
 	}
 }

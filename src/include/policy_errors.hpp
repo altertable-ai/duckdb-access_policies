@@ -32,6 +32,21 @@ struct PolicyError {
 	//! Whether an error must reach the user as it is, wherever it is raised: an interruption, an exhausted memory, an
 	//! internal error (which invalidates the transaction), or a fatal one (which invalidates the database)
 	static bool IsUnrecoverable(const ErrorData &error);
+	//! Runs `run`, and returns the error it raised: one that HasError() is false of when it raised none. An
+	//! unrecoverable error is not caught
+	template <class RUN>
+	static ErrorData Catch(RUN &&run) {
+		try {
+			run();
+		} catch (std::exception &ex) {
+			ErrorData error(ex);
+			if (IsUnrecoverable(error)) {
+				throw;
+			}
+			return error;
+		}
+		return ErrorData();
+	}
 	//! Policy names for messages: "a", "b"
 	static string Names(const vector<string> &names);
 	//! A table by its full name for messages: catalog.schema.table
