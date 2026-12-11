@@ -1,0 +1,132 @@
+# name: test/sql/e_closed_path_aliases.test
+# description: E. Other names of a closed path are closed too: file URLs, links under a glob, paths as DuckDB reads them
+# group: [sql]
+
+include test/sql/setup/ducklake_users.test_template
+
+statement ok
+CALL ducklake_flush_inlined_data('lake')
+
+# test/links/tempdir is a symbolic link to the directory that holds the test directories
+statement ok
+SET VARIABLE linked = replace('{TEMP_DIR_ABSOLUTE}', '{WORKING_DIR}/duckdb_unittest_tempdir', 'test/links/tempdir')
+
+statement ok
+SET VARIABLE globbed = replace(getvariable('linked'), 'test/links/tempdir', 'test/links/tempdi?')
+
+query I
+SELECT getvariable('linked') LIKE 'test/links/tempdir%'
+----
+true
+
+query I
+SELECT count(*) > 0 FROM glob(getvariable('globbed') || '/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+true
+
+statement ok
+SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
+  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
+             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}]}$$
+
+# every form of file URL that DuckDB opens as a local file
+statement error
+SELECT * FROM read_parquet('file://localhost{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+<REGEX>:.*access_policies.*data of DuckLake catalog "lake".*
+
+statement error
+SELECT * FROM read_blob('file://localhost{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.db')
+----
+<REGEX>:.*access_policies.*attached database.*
+
+statement error
+COPY (SELECT 1 AS i) TO 'file://localhost{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}/main/users/extra.parquet'
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet('file:{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+access_policies
+
+statement error
+SELECT * FROM read_parquet('file://{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+access_policies
+
+# a glob in a component that is a symbolic link: what the glob matches is checked, not only its text
+statement error
+SELECT * FROM read_parquet(getvariable('globbed') || '/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+<REGEX>:.*access_policies.*data of DuckLake catalog "lake".*
+
+statement error
+SELECT * FROM read_blob(replace(getvariable('linked'), 'tempdir', '[t]empdir') || '/{BASE_TEST_NAME}.db')
+----
+<REGEX>:.*access_policies.*attached database.*
+
+statement error
+SELECT * FROM glob(replace(getvariable('linked'), 'tempdir', '*') || '/{BASE_TEST_NAME}/main/users/*')
+----
+access_policies
+
+# the link itself, without a glob, was closed already
+statement error
+SELECT * FROM read_parquet(getvariable('linked') || '/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+access_policies
+
+# a path is checked as DuckDB reads it: leading whitespace is part of a file name, not trimmed
+statement ok con2
+SET GLOBAL file_search_path = '{TEMP_DIR_ABSOLUTE}'
+
+statement error
+SELECT * FROM read_blob(' /../{BASE_TEST_NAME}.db')
+----
+<REGEX>:.*access_policies.*attached database.*
+
+statement ok con2
+RESET GLOBAL file_search_path
+
+# macOS gives a file other names that are not symbolic links, such as the firmlink of its volume: closed there, and
+# not found elsewhere
+statement error
+SELECT * FROM read_blob('/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}.db')
+----
+<REGEX>:.*(access_policies.*attached database|No files found).*
+
+statement error
+SELECT * FROM read_parquet('/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}/main/users/*.parquet')
+----
+<REGEX>:.*(access_policies.*data of DuckLake catalog "lake"|No files found).*
+
+statement error
+COPY (SELECT 1 AS i) TO '/System/Volumes/Data{TEMP_DIR_ABSOLUTE}/{BASE_TEST_NAME}/main/users/extra.parquet'
+----
+<REGEX>:.*(access_policies|Cannot open file).*
+
+# globs and file URLs that reach nothing closed are still allowed
+statement ok
+COPY (SELECT 1 AS i) TO '{TEST_DIR}/e_closed_path_aliases_ok.parquet'
+
+query I
+SELECT i FROM read_parquet('{TEST_DIR}/e_closed_path_aliases_o?.parquet')
+----
+1
+
+query I
+SELECT i FROM read_parquet(getvariable('globbed') || '/e_closed_path_aliases_ok.parquet')
+----
+1
+
+query I
+SELECT i FROM read_parquet('file://localhost{TEMP_DIR_ABSOLUTE}/e_closed_path_aliases_ok.parquet')
+----
+1
+
+# the table itself still reads
+query I
+SELECT count(*) FROM lake.users
+----
+3

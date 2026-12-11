@@ -386,6 +386,10 @@ with `enable_external_access`, `allowed_directories` and `lock_configuration`. T
 
 Names in `columns` and `tables` are quoted like SQL identifiers when needed.
 
+A selector that matches nothing is not an error, since what it names can be created later: a mask or a row filter
+whose `columns` or `tables` name a view, or a table or a column that doesn't exist (a misspelled one too), protects
+nothing. A view is protected through the tables it reads. `EXPLAIN` on a table shows the policies that apply to it.
+
 - **Session only.** `SET access_policies = '<json>'` (or `SET SESSION`). `SET GLOBAL access_policies` is refused.
 - **Validated at `SET` time.** Invalid JSON, unknown or missing fields, fields of the wrong type, duplicate policy names
   and a policy with zero or several selectors are errors, and the setting stays unset. So is SQL in a policy that
@@ -656,6 +660,12 @@ What `visible` doesn't hide:
   `mood`). PRAGMA values can't contain subqueries, so no table is read this way, and sequences are checked there
   (see above). Don't rely on `visible` to keep the names and definitions of macros and types secret from a session
   that can run a PRAGMA with arguments that aren't constants; a host can refuse those.
+- **A visible macro of the host that calls a hidden one, in the parameters of `EXECUTE` and the expressions of an
+  index**: DuckDB binds both with a binder of its own. The names that the statement writes there are checked, but
+  the body of a visible macro is not, so `EXECUTE p(visible_macro(1))` and `CREATE INDEX ... ((visible_macro(x)))`
+  run a hidden macro that the body calls, where `SELECT visible_macro(1)` fails as for a missing one, and an error
+  can print the expanded body. Neither can contain a subquery, so no table is read this way. List only macros whose
+  bodies name visible objects (see the first point).
 - **A catalog and a schema of the same name, in two places**: DuckDB resolves `x.t`, where `x` can be a schema or a
   catalog, with a lookup of attached databases that no extension can intercept (`Binder::BindSchemaOrCatalog`), and
   fails with `Ambiguous reference to catalog or schema "x"` when both exist. The extension rewrites such names before
@@ -744,8 +754,14 @@ In a session with at least one policy (a session with `{}` is not restricted):
   tables, data files and delete files that its metadata records at absolute paths elsewhere (such as files registered
   with `ducklake_add_data_files`). They are refused on the file (and WAL) of any attached database too. So is a
   directory above a closed path, since directories are read and written recursively.
-  - Paths are normalized before the check: `file://`, relative paths (also against `file_search_path`), `./`, `..`,
-    doubled slashes, case and symbolic links. A glob is refused when it could match a closed path.
+  - Paths are normalized before the check: file URLs (`file:/`, `file://`, `file://localhost/`), relative paths (also
+    against `file_search_path`), `./`, `..`, doubled slashes, case and symbolic links. A path is checked as DuckDB
+    opens it, and as read more loosely (surrounding whitespace, backslashes, a scheme that no file system is loaded
+    for).
+  - A glob is refused when it could match a closed path, and when a file it matches is one: the glob is expanded for
+    the check, so symbolic links in the components it matches are followed.
+  - On macOS, the path that the system gives for a file is checked too, since a file has names there that are not
+    symbolic links: the firmlink of its volume (`/System/Volumes/Data/...`), an open descriptor (`/dev/fd/3`).
   - A path computed at run time (not a constant) is refused for `COPY`; for table functions DuckDB folds it before the
     bind.
   - Paths must be given as `VARCHAR` (or lists, structs and maps of them): an argument of a type that the check can't
@@ -972,7 +988,16 @@ The query fails rather than returning unprotected data when:
   an extension registers more, connections with policies refuse every statement.
 - **The number of rows of a table, hidden ones included, can be estimated**: `duckdb_tables().estimated_size` and the
   cardinality estimates of `EXPLAIN` come from the table's storage, not from what the filters let through (the
-  `~4 rows` above).
+  `~4 rows` above). The virtual columns of a table (`rowid`; `file_row_number`, `filename` and `snapshot_id` in
+  DuckLake) are returned as they are for the rows that the filters let through, so the gaps between them tell where
+  the other rows are.
+- **What a query costs depends on the rows that row filters hide.** The filters of the query that can't throw are
+  pushed to the scan (see [performance](#performance)), where zone maps and file statistics skip data that can't
+  match them. So the time a query takes, and the totals of a profile (`total_bytes_read` and the other `io` counters
+  of `EXPLAIN (ANALYZE, FORMAT JSON)` and of `enable_profiling = 'json'`), tell whether a file or a row group has
+  rows that could match, hidden ones included: a session can find the range of the values of a column that way, not
+  the rows. A mask is not affected: the query's filters see masked values. Don't rely on row filters to keep the
+  range of a column secret from a session that can time its queries.
 - **Prepared statements** are bound again on every `EXECUTE` while policies are set, so that tag changes apply.
 - **Views and view columns have no tags of their own**: a view is protected through the tables it reads.
 
@@ -1010,6 +1035,7 @@ columns by writing to its metadata tables.
 | `c_row_filters.test`, `c_row_filters_policies.test` | row filters: tags, selectors, AND, filter before mask, hidden rows, subqueries, refusals |
 | `d_writes.test` | writes and DDL on protected and unprotected tables |
 | `e_closed_paths.test` | DuckLake functions, metadata catalogs, data files, statements, optimizer settings |
+| `e_closed_path_aliases.test` | other names of a closed path: file URLs, symbolic links under a glob (through `test/links/tempdir`), paths as DuckDB reads them, firmlinks on macOS |
 | `f_performance.test` | plain plans when nothing matches, EXPLAIN, pushdown |
 | `g_concurrency.test` | connections with different policies (masked, filtered, unrestricted), and tag changes, at the same time |
 | `h_snapshots.test` | tables resolved at the snapshot the transaction reads, renames, time zones of `AT (TIMESTAMP)` |

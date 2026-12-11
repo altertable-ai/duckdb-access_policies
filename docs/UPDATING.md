@@ -93,6 +93,15 @@ Other code follows how DuckDB resolves names, or relies on how it behaves. It is
 The `test/sql/k_visibility*.test` files compare each of these errors with the one DuckDB raises for a missing object: a
 difference after a bump fails there.
 
+## How DuckDB opens a path
+The check of closed paths (`src/guards/path_guard.cpp`) has to read a path as DuckDB opens it. `PathReadings` takes
+what `FileSystem::ExpandPath` gives (`file_system.cpp`: `~`, and the file URLs of `GetFileUrlOffset`) rather than
+copying it, and `PathGuard::Check` expands a glob with `FileSystem::Glob`, the expansion that file functions use
+(`LocalGlobResult` in `local_file_system.cpp`). After a bump, check that local paths are still opened through both: a
+form of path that DuckDB expands somewhere else is a way around the check. `Normalize` treats a path with a scheme as
+a local one too, unless `FileSystem::IsRemoteFile` knows the scheme, since DuckDB opens a scheme that no file system
+handles as a relative path. The cases are in `test/sql/e_closed_path_aliases.test`.
+
 ## Lookups that DuckDB replaces
 `visible` installs a lookup callback on the binder of each statement (`VisibilityGuard::HideEntries`, with
 `Binder::SetCatalogLookupCallback`), which fails on a hidden entry as on a missing one. A few binds of DuckDB replace
