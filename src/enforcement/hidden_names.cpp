@@ -3,38 +3,93 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
-#include "duckdb/parser/tableref/at_clause.hpp"
+#include "duckdb/parser/parsed_data/create_info.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "own_setting.hpp"
 #include "policy_errors.hpp"
-#include "statement_names.hpp"
 #include "upstream_compat.hpp"
 #include "visibility.hpp"
 
 namespace duckdb {
 
-RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
-	RenamedStatement result;
+template <class VISIT>
+void HiddenNames::RenameIn(NameScope scope, CatalogEntryRetriever &retriever, bool in_replacement,
+                           RenamedStatement &result, VISIT visit) {
 	auto rename = [&](StatementName &name) {
-		auto name_result = HiddenRenames::Rename(visibility, name, renamed);
+		if (name.scope != scope) {
+			return false;
+		}
+		auto name_result = HiddenRenames::Rename(visibility, retriever, name, renamed);
 		if (name_result.replaced) {
 			result.renamed.push_back(renamed.back());
-		} else if (name.at_clause && name_result.hidden) {
-			result.hidden_at_snapshot.insert(StringUtil::Lower(name.name.Name().GetIdentifierName()));
+			bool defines_schema =
+			    name.schema_form == SchemaNameForm::DROPPED || name.schema_form == SchemaNameForm::DEFINED;
+			if (name.type == CatalogType::SCHEMA_ENTRY && defines_schema) {
+				result.replaced_schema = renamed.back().second;
+			}
+		} else if (name_result.hidden) {
+			if (name.at_clause) {
+				result.hidden_at_snapshot.insert(StringUtil::Lower(name.name.Name().GetIdentifierName()));
+			}
+			unrenamed.push_back({name.type, name.name, name.location, *name_result.hidden,
+			                     name.at_clause ? name.at_clause->Copy() : nullptr, in_replacement});
 		}
 		return name_result.changed;
 	};
-	StatementNames::Visit(statement, rename,
-	                      [&](ShowRef &show) { return OwnSetting::HideInShow(visibility.GetContext(), show); });
+	visit(rename, [&](ShowRef &show) { return OwnSetting::HideInShow(visibility.GetContext(), show); });
+}
+
+RenamedStatement HiddenNames::Rename(SQLStatement &statement) {
+	RenamedStatement result;
+	unrenamed.clear();
+	CatalogEntryRetriever session(visibility.GetContext());
+	RenameIn(NameScope::SESSION, session, false, result,
+	         [&](const StatementNameVisitor &rename, const ShowVisitor &hide_setting) {
+		         StatementNames::Visit(statement, rename, hide_setting);
+	         });
 	return result;
 }
 
-void HiddenNames::AddReplacement(TableRef &replacement) {
-	if (visibility.Restricts()) {
-		StatementNames::Visit(replacement,
-		                      [&](StatementName &name) { return HiddenRenames::Disambiguate(visibility, name); });
-		replacements.push_back(replacement.Copy());
+void HiddenNames::RenameDefinition(SQLStatement &statement, CatalogEntryRetriever &definition,
+                                   RenamedStatement &result) {
+	// Rename hid the setting from the SHOW references
+	RenameIn(
+	    NameScope::DEFINITION, definition, false, result,
+	    [&](const StatementNameVisitor &rename, const ShowVisitor &) { StatementNames::Visit(statement, rename); });
+}
+
+void HiddenNames::RenameReplacement(TableRef &replacement) {
+	if (!visibility.Restricts()) {
+		return;
 	}
+	RenamedStatement result;
+	CatalogEntryRetriever session(visibility.GetContext());
+	RenameIn(NameScope::SESSION, session, true, result,
+	         [&](const StatementNameVisitor &rename, const ShowVisitor &hide_setting) {
+		         StatementNames::Visit(replacement, rename, hide_setting);
+	         });
+}
+
+void HiddenNames::RestoreStored(CreateInfo &info) const {
+	if (renamed.empty()) {
+		return;
+	}
+	StatementNames::VisitStored(info, [&](StatementName &name) {
+		auto path = name.name.Path();
+		bool restored = false;
+		for (auto &part : path) {
+			for (auto &names : renamed) {
+				if (part.GetIdentifierName() == names.first) {
+					part = Identifier(names.second);
+					restored = true;
+				}
+			}
+		}
+		if (restored) {
+			name.name = QualifiedName::FromPath(std::move(path));
+		}
+		return restored;
+	});
 }
 
 bool HiddenNames::NamesRenamed(const ErrorData &error) const {
@@ -66,91 +121,6 @@ CatalogType ReferenceKind(CatalogType type) {
 	}
 }
 
-//! A catalog error that a lookup raised
-struct LookupError {
-	//! The kind of name that looked the entry up
-	CatalogType kind;
-	//! The last part of the name
-	string name;
-	//! Whether the lookups that hide entries raised it (it has no position), or else DuckDB, for a missing entry
-	bool hidden;
-	optional_idx position;
-};
-
-//! The error as a lookup error, or nothing for another error
-optional<LookupError> ReadLookupError(const ErrorData &error) {
-	namespace ErrorInfo = UpstreamCompat::ErrorInfo;
-	auto &extra_info = error.ExtraInfo();
-	auto subtype = extra_info.find(ErrorInfo::SUBTYPE);
-	auto name = extra_info.find(ErrorInfo::NAME);
-	auto type = extra_info.find(ErrorInfo::TYPE);
-	if (subtype == extra_info.end() || name == extra_info.end() || type == extra_info.end()) {
-		return optional<LookupError>();
-	}
-	bool hidden = HiddenLookups::IsHiddenEntryError(error);
-	if (!hidden && subtype->second != ErrorInfo::MISSING_ENTRY) {
-		return optional<LookupError>();
-	}
-	auto entry_type = UpstreamCompat::CatalogTypeOfName(type->second);
-	if (!entry_type) {
-		return optional<LookupError>();
-	}
-	return LookupError {ReferenceKind(*entry_type), name->second, hidden, UpstreamCompat::ErrorPosition(error)};
-}
-
-//! Whether the lookup of the name may be the one that raised the error: one of its kind, at its position, or with its
-//! last name when it has no position (an error of the lookups that hide entries)
-bool MayHaveRaised(const StatementName &reference, const LookupError &lookup) {
-	if (ReferenceKind(reference.type) != lookup.kind) {
-		return false;
-	}
-	return !lookup.hidden && lookup.position.IsValid()
-	           ? reference.location.offset == lookup.position.GetIndex()
-	           : StringUtil::CIEquals(reference.name.Name().GetIdentifierName(), lookup.name);
-}
-
-//! A name, in the statement or in a table reference that a table function replaced itself with, that hides something
-struct HiddenReference {
-	QualifiedName name;
-	QueryLocation location;
-	HiddenName hidden;
-	//! Whether it is in a replacement
-	bool in_replacement;
-	optional_ptr<AtClause> at_clause;
-};
-
-//! The first name, in the statement and then in its replacements, that the error of the lookup is about, and that
-//! hides something the statement didn't rename
-optional<HiddenReference> FindHiddenReference(Visibility &visibility, SQLStatement &statement,
-                                              const vector<unique_ptr<TableRef>> &replacements,
-                                              const unordered_set<idx_t> &renamed_at, const LookupError &lookup) {
-	optional<HiddenReference> result;
-	auto match = [&](StatementName &reference, bool in_replacement) {
-		// once found, the rest of the statement is only walked through
-		if (result || !MayHaveRaised(reference, lookup)) {
-			return false;
-		}
-		ClassifiedName classified;
-		auto unresolved = PolicyError::Catch([&]() { classified = HiddenRenames::Classify(visibility, reference); });
-		auto &found = classified.hidden;
-		// a name that can't be resolved is not the one whose lookup failed. The error of a renamed name is already
-		// the error of a missing one (the replacements are bound as they are: none was renamed; the statement is
-		// the one written, where RenameHidden left no trace), and a missing entry of a visible schema is missing
-		bool was_renamed =
-		    !in_replacement && (classified.replaced_part.IsValid() || renamed_at.count(reference.location.offset));
-		if (unresolved.HasError() || !found || was_renamed || (!lookup.hidden && found->part == HiddenPart::ENTRY)) {
-			return false;
-		}
-		result = HiddenReference {reference.name, reference.location, *found, in_replacement, reference.at_clause};
-		return false;
-	};
-	StatementNames::Visit(statement, [&](StatementName &reference) { return match(reference, false); });
-	for (auto &replacement : replacements) {
-		StatementNames::Visit(*replacement, [&](StatementName &reference) { return match(reference, true); });
-	}
-	return result;
-}
-
 //! Whether `position` is where the statement calls a table macro. Mirrors DuckDB (Binder::Bind(TableFunctionRef &),
 //! bind_table_function.cpp), which gives every error raised while it binds the body of a table macro the location of
 //! the call
@@ -174,61 +144,134 @@ bool CallsTableMacroAt(ClientContext &context, SQLStatement &statement, idx_t po
 	return found;
 }
 
-//! The error of a name that the statement doesn't rename, for an error that its lookup raised: the lookups that hide
-//! entries raise a marked error, and a lookup in a hidden schema raises the error of a missing entry. Nothing for
-//! another error. A marked error has no position, so its reference is the first, in the order of the statement, with
-//! its kind and last name
-optional<ErrorData> RebuildHidden(Visibility &visibility, SQLStatement &statement,
-                                  const vector<unique_ptr<TableRef>> &replacements,
-                                  const unordered_set<idx_t> &renamed_at, const ErrorData &error) {
-	auto lookup = ReadLookupError(error);
-	if (!lookup) {
-		if (!HiddenLookups::IsHiddenEntryError(error)) {
-			return optional<ErrorData>();
+//! Finds the name of something hidden, of a kind and a name, in what the statement doesn't write: the query of a view
+//! and the body of a macro that it names, and those that they name in turn. DuckDB binds them as they are stored, and
+//! locates the error of a missing name where the name is in what it stored
+class StoredReference {
+public:
+	StoredReference(Visibility &visibility, CatalogType kind, const string &name)
+	    : visibility(visibility), kind(kind), name(name) {
+	}
+
+	QueryLocation Find(SQLStatement &statement) {
+		CatalogEntryRetriever session(visibility.GetContext());
+		StatementNames::Visit(statement, [&](StatementName &written) {
+			SearchStored(session, written);
+			return false;
+		});
+		return location;
+	}
+
+private:
+	optional_ptr<CatalogEntry> Lookup(CatalogEntryRetriever &retriever, const StatementName &named) {
+		auto &context = visibility.GetContext();
+		optional_ptr<CatalogEntry> entry;
+		PolicyError::Catch([&]() {
+			auto bound = Binder::BindTableName(retriever, named.name);
+			if (bound.Catalog().empty() || Catalog::GetCatalogEntry(context, bound.Catalog())) {
+				entry = retriever.GetEntry(EntryLookupInfo(HiddenLookups::LookupType(named.type), bound),
+				                           OnEntryNotFound::RETURN_NULL);
+			}
+		});
+		return entry;
+	}
+
+	bool IsHidden(CatalogEntryRetriever &retriever, const StatementName &named) {
+		bool hidden = false;
+		PolicyError::Catch(
+		    [&]() { hidden = HiddenRenames::Classify(visibility, retriever, named).hidden.has_value(); });
+		return hidden;
+	}
+
+	//! Searches what the entry of a name stores
+	void SearchStored(CatalogEntryRetriever &retriever, const StatementName &named) {
+		if (found) {
+			return;
 		}
-		// the marked error of an entry of a kind that isn't looked up by name: the error of a missing entry
-		return ErrorData(HiddenLookups::Unmarked(error));
-	}
-	auto reference = FindHiddenReference(visibility, statement, replacements, renamed_at, *lookup);
-	if (reference) {
-		auto location = reference->location;
-		if (reference->in_replacement && lookup->position.IsValid() &&
-		    CallsTableMacroAt(visibility.GetContext(), statement, lookup->position.GetIndex())) {
-			// the replacement was bound in the body of a table macro: the error has the location of its call
-			location = UpstreamCompat::ErrorLocation(error);
+		auto entry = Lookup(retriever, named);
+		if (!entry || !visited.insert(*entry).second) {
+			return;
 		}
-		return ErrorData(HiddenLookups::MissingEntry(visibility, lookup->kind, reference->name, reference->hidden,
-		                                             location, reference->at_clause));
+		bool is_view = entry->type == CatalogType::VIEW_ENTRY;
+		if (!is_view && entry->type != CatalogType::MACRO_ENTRY && entry->type != CatalogType::TABLE_MACRO_ENTRY) {
+			return;
+		}
+		// the query of a view resolves its names with the search path of the view, the body of a macro with that
+		// of the statement that calls it
+		CatalogEntryRetriever stored_names(visibility.GetContext());
+		if (is_view) {
+			stored_names.SetSearchPath(UpstreamCompat::ViewSearchPath(entry->ParentSchema()));
+		}
+		auto info = entry->GetInfo();
+		StatementNames::VisitStored(*info, [&](StatementName &stored) {
+			if (found) {
+				return false;
+			}
+			if (ReferenceKind(stored.type) == kind &&
+			    StringUtil::CIEquals(stored.name.Name().GetIdentifierName(), name) && IsHidden(stored_names, stored)) {
+				found = true;
+				location = stored.location;
+			} else {
+				SearchStored(stored_names, stored);
+			}
+			return false;
+		});
 	}
-	if (lookup->hidden) {
-		// not named in the statement (the body of a view, nextval): the error of a missing entry, without a position
-		return ErrorData(HiddenLookups::MissingUnwritten(error, lookup->kind, lookup->name));
-	}
-	return optional<ErrorData>();
-}
+
+	Visibility &visibility;
+	CatalogType kind;
+	const string &name;
+	reference_set_t<CatalogEntry> visited;
+	bool found = false;
+	QueryLocation location;
+};
 
 } // namespace
 
-bool HiddenNames::RenameHidden(SQLStatement &statement, const ErrorData &error) {
-	auto lookup = ReadLookupError(error);
-	if (!lookup) {
-		return false;
+optional<ErrorData> HiddenNames::RebuildHidden(SQLStatement &statement, const ErrorData &error) const {
+	namespace ErrorInfo = UpstreamCompat::ErrorInfo;
+	if (!HiddenLookups::IsHiddenEntryError(error)) {
+		return optional<ErrorData>();
 	}
-	bool replaced = false;
-	StatementNames::Visit(statement, [&](StatementName &reference) {
-		if (replaced || !MayHaveRaised(reference, *lookup)) {
-			return false;
+	auto &extra_info = error.ExtraInfo();
+	auto name = extra_info.find(ErrorInfo::NAME);
+	auto type = extra_info.find(ErrorInfo::TYPE);
+	auto entry_type = name == extra_info.end() || type == extra_info.end()
+	                      ? optional<CatalogType>()
+	                      : UpstreamCompat::CatalogTypeOfName(type->second);
+	if (!entry_type) {
+		// an entry of a kind that isn't looked up by name: the error of a missing entry
+		return ErrorData(HiddenLookups::Unmarked(error));
+	}
+	// the lookups have no position: the name is the first, in the order of the statement, that names something hidden
+	// of that kind and name
+	auto kind = ReferenceKind(*entry_type);
+	for (auto &reference : unrenamed) {
+		if (ReferenceKind(reference.type) != kind ||
+		    !StringUtil::CIEquals(reference.name.Name().GetIdentifierName(), name->second)) {
+			continue;
 		}
-		// DuckDB binds the name, so it is replaced whatever its scope: the statement fails on it, and stores nothing
-		reference.replaceable = true;
-		// a name that can't be resolved is not the one whose lookup failed
-		PolicyError::Catch([&]() { replaced = HiddenRenames::Rename(visibility, reference, renamed).replaced; });
-		if (replaced && reference.location.IsValid()) {
-			renamed_at.insert(reference.location.offset);
+		auto position = UpstreamCompat::ErrorPosition(error);
+		bool in_table_macro = reference.in_replacement && position.IsValid() &&
+		                      CallsTableMacroAt(visibility.GetContext(), statement, position.GetIndex());
+		auto location = reference.location;
+		if (!location.IsValid() || in_table_macro) {
+			// DuckDB gave the error a location, as it gives one to the error of a missing entry: that of the table
+			// function that binds a name without a location (DESCRIBE in query()), or of the call of the table macro
+			// whose body binds the replacement
+			location = UpstreamCompat::ErrorLocation(error);
 		}
-		return replaced;
-	});
-	return replaced;
+		return ErrorData(HiddenLookups::MissingEntry(visibility, HiddenLookups::LookupType(reference.type),
+		                                             reference.name, reference.hidden, location,
+		                                             reference.at_clause.get()));
+	}
+	// not written in the statement (the query of a view, the body of a macro, nextval): the error has the location
+	// that DuckDB gave it (that of the call of a table macro), or the name has one in what stores it
+	auto location = UpstreamCompat::ErrorLocation(error);
+	if (!location.IsValid()) {
+		location = StoredReference(visibility, kind, name->second).Find(statement);
+	}
+	return ErrorData(HiddenLookups::MissingUnwritten(error, kind, name->second, location));
 }
 
 optional<ErrorData> HiddenNames::Rewrite(SQLStatement &statement, const ErrorData &error) const {
@@ -236,11 +279,9 @@ optional<ErrorData> HiddenNames::Rewrite(SQLStatement &statement, const ErrorDat
 		return optional<ErrorData>();
 	}
 	auto restored = HiddenRenames::Restore(error, renamed);
-	if (restored.Type() == ExceptionType::CATALOG) {
-		auto rebuilt = RebuildHidden(visibility, statement, replacements, renamed_at, restored);
-		if (rebuilt) {
-			return rebuilt;
-		}
+	auto rebuilt = RebuildHidden(statement, restored);
+	if (rebuilt) {
+		return rebuilt;
 	}
 	auto without_suggestions = UpstreamCompat::WithoutSuggestions(restored);
 	if (without_suggestions) {

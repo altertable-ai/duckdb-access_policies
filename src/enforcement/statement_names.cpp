@@ -1,5 +1,7 @@
 #include "statement_names.hpp"
 
+#include <algorithm>
+
 #include "duckdb/function/scalar_macro_function.hpp"
 #include "duckdb/function/table_macro_function.hpp"
 #include "duckdb/parser/constraints/check_constraint.hpp"
@@ -19,7 +21,14 @@
 #include "duckdb/parser/parsed_data/create_view_info.hpp"
 #include "duckdb/parser/parsed_data/drop_info.hpp"
 #include "duckdb/parser/parsed_expression_iterator.hpp"
+#include "duckdb/parser/query_node/copy_query_node.hpp"
+#include "duckdb/parser/query_node/delete_query_node.hpp"
+#include "duckdb/parser/query_node/insert_query_node.hpp"
 #include "duckdb/parser/query_node/merge_query_node.hpp"
+#include "duckdb/parser/query_node/recursive_cte_node.hpp"
+#include "duckdb/parser/query_node/select_node.hpp"
+#include "duckdb/parser/query_node/set_operation_node.hpp"
+#include "duckdb/parser/query_node/statement_node.hpp"
 #include "duckdb/parser/query_node/update_query_node.hpp"
 #include "duckdb/parser/statement/alter_statement.hpp"
 #include "duckdb/parser/statement/call_statement.hpp"
@@ -36,22 +45,16 @@
 #include "duckdb/parser/statement/set_statement.hpp"
 #include "duckdb/parser/statement/update_statement.hpp"
 #include "duckdb/parser/tableref/basetableref.hpp"
+#include "duckdb/parser/tableref/expressionlistref.hpp"
+#include "duckdb/parser/tableref/joinref.hpp"
 #include "duckdb/parser/tableref/pivotref.hpp"
+#include "duckdb/parser/tableref/showref.hpp"
+#include "duckdb/parser/tableref/subqueryref.hpp"
 #include "duckdb/parser/tableref/table_function_ref.hpp"
 
 namespace duckdb {
 
 namespace {
-
-//! Mirrors DuckDB: how the names of a part of a statement resolve, as DuckDB binds each part (Binder::BindView,
-//! Binder::BindCreateTableInfo, DuckTableEntry::AddColumn, ... with a search path of their own)
-enum class NameScope : uint8_t {
-	//! As the session resolves them: the statement itself
-	SESSION,
-	//! In a definition: one that DuckDB binds in the schema of what it defines (a view, the columns of a table, ALTER
-	//! TABLE), or stores as written (a macro body). What is stored keeps its names
-	DEFINITION
-};
 
 class NameWalker {
 public:
@@ -78,12 +81,7 @@ public:
 			Drop(*statement.Cast<DropStatement>().info);
 			break;
 		case StatementType::COPY_STATEMENT: {
-			auto &info = *statement.Cast<CopyStatement>().info;
-			if (info.select_statement) {
-				Node(*info.select_statement, scope);
-			} else {
-				Target(info.GetQualifiedNameMutable(), CatalogType::TABLE_ENTRY);
-			}
+			Copy(*statement.Cast<CopyStatement>().info, scope);
 			break;
 		}
 		case StatementType::UPDATE_STATEMENT:
@@ -114,9 +112,8 @@ public:
 			break;
 		case StatementType::CALL_STATEMENT: {
 			// DuckDB binds CALL f() as SELECT * FROM f()
-			auto &function = statement.Cast<CallStatement>().function;
-			table_functions[function.get()] = function->GetQueryLocation();
-			Expression(*function, scope);
+			auto &function = *statement.Cast<CallStatement>().function;
+			TableFunction(function, function.GetQueryLocation(), scope);
 			break;
 		}
 		case StatementType::EXECUTE_STATEMENT:
@@ -153,14 +150,73 @@ public:
 		}
 	}
 
+	//! Mirrors DuckDB (ParsedExpressionIterator::EnumerateTableRefChildren): the names of what a table reference
+	//! holds, then its own
 	void Ref(TableRef &ref, NameScope scope) {
-		MarkTableFunctions([&](const std::function<void(TableRef &)> &on_ref) {
-			ParsedExpressionIterator::EnumerateTableRefChildren(
-			    ref, [](unique_ptr<ParsedExpression> &) {}, on_ref);
-		});
-		ParsedExpressionIterator::EnumerateTableRefChildren(
-		    ref, [&](unique_ptr<ParsedExpression> &child) { Expression(*child, scope); },
-		    [&](TableRef &child) { RefFound(child, scope); });
+		switch (ref.type) {
+		case TableReferenceType::EXPRESSION_LIST:
+			for (auto &row : ref.Cast<ExpressionListRef>().values) {
+				Expressions(row, scope);
+			}
+			break;
+		case TableReferenceType::JOIN: {
+			auto &join = ref.Cast<JoinRef>();
+			Ref(*join.left, scope);
+			Ref(*join.right, scope);
+			OptionalExpression(join.condition, scope);
+			break;
+		}
+		case TableReferenceType::PIVOT: {
+			auto &pivot = ref.Cast<PivotRef>();
+			Ref(*pivot.source, scope);
+			Expressions(pivot.aggregates, scope);
+			break;
+		}
+		case TableReferenceType::SUBQUERY:
+			Node(*ref.Cast<SubqueryRef>().subquery->node, scope);
+			break;
+		case TableReferenceType::TABLE_FUNCTION:
+			TableFunction(*ref.Cast<TableFunctionRef>().function, ref.query_location, scope);
+			break;
+		case TableReferenceType::SHOW_REF: {
+			auto &show = ref.Cast<ShowRef>();
+			if (show.query) {
+				Node(*show.query, scope);
+			}
+			break;
+		}
+		case TableReferenceType::BASE_TABLE:
+		case TableReferenceType::EMPTY_FROM:
+		case TableReferenceType::COLUMN_DATA:
+		case TableReferenceType::DELIM_GET:
+			// hold nothing
+			break;
+		case TableReferenceType::INVALID:
+		case TableReferenceType::CTE:
+		case TableReferenceType::BOUND_TABLE_REF:
+			// not the type of a parsed reference
+			break;
+		}
+		RefFound(ref, scope);
+	}
+
+	//! A table reference that DuckDB binds within the CTEs of another statement (the one whose table function replaced
+	//! itself with it): any of its tables without a schema may be a CTE
+	void ReplacementRef(TableRef &ref) {
+		unknown_ctes++;
+		Ref(ref, NameScope::SESSION);
+		unknown_ctes--;
+	}
+
+	//! What a CREATE stores as it is written
+	void Stored(CreateInfo &info) {
+		if (info.type == CatalogType::VIEW_ENTRY) {
+			ViewQuery(info.Cast<CreateViewInfo>());
+		} else if (info.type == CatalogType::MACRO_ENTRY || info.type == CatalogType::TABLE_MACRO_ENTRY) {
+			for (auto &macro : info.Cast<CreateMacroInfo>().macros) {
+				MacroBody(*macro);
+			}
+		}
 	}
 
 	void ParsedType(LogicalType &type) {
@@ -171,20 +227,64 @@ private:
 	StatementNameVisitor visit;
 	//! May be empty
 	ShowVisitor visit_show;
-	//! The function expressions of the table function references of the node being walked, and where DuckDB locates
-	//! their errors (on the reference)
-	unordered_map<const ParsedExpression *, QueryLocation> table_functions;
+	//! The names (lowercased) of the CTEs of the nodes being walked, which are in scope
+	vector<string> ctes;
+	//! How many parts being walked DuckDB binds within CTEs that the statement doesn't show
+	idx_t unknown_ctes = 0;
+	//! How many names the visitor has only qualified further (see SelectList)
+	idx_t qualified_names = 0;
 
-	void Name(CatalogType type, QualifiedName &name, QueryLocation location, bool replaceable) {
+	void Name(CatalogType type, QualifiedName &name, QueryLocation location, NameScope scope) {
+		auto written = name.Path();
 		StatementName statement_name(type, name);
 		statement_name.location = location;
-		statement_name.replaceable = replaceable;
-		visit(statement_name);
+		statement_name.scope = scope;
+		if (!visit(statement_name)) {
+			return;
+		}
+		auto &path = name.Path();
+		if (path.size() > written.size() && std::equal(written.rbegin(), written.rend(), path.rbegin())) {
+			qualified_names++;
+		}
 	}
 
-	//! Whether a name in `scope` resolves as the session resolves names. A table named without its schema may be a CTE
-	static bool Replaceable(const QualifiedName &name, NameScope scope, bool may_be_cte) {
-		return scope == NameScope::SESSION && (!may_be_cte || name.Path().size() >= 2);
+	static bool ContainsStar(const ParsedExpression &expression) {
+		if (expression.GetExpressionClass() == ExpressionClass::STAR) {
+			return true;
+		}
+		bool found = false;
+		ParsedExpressionIterator::EnumerateChildren(
+		    expression, [&](const ParsedExpression &child) { found = found || ContainsStar(child); });
+		return found;
+	}
+
+	//! DuckDB names the column of an expression without an alias with its text. An expression whose names the visitor
+	//! qualified further (a name that a hidden catalog or schema makes ambiguous) keeps the name that it had as it
+	//! was written. Not one with a star, whose columns DuckDB names after what the star expands to
+	void SelectList(vector<unique_ptr<ParsedExpression>> &select_list, NameScope scope) {
+		for (auto &expression : select_list) {
+			auto written = expression->HasAlias() ? Identifier() : expression->GetName();
+			auto qualified = qualified_names;
+			Expression(*expression, scope);
+			if (qualified_names != qualified && !expression->HasAlias() && !ContainsStar(*expression)) {
+				expression->SetAlias(std::move(written));
+			}
+		}
+	}
+
+	//! Mirrors DuckDB (Binder::Bind(BaseTableRef &), bind_basetableref.cpp): whether the name of a table may be that
+	//! of a CTE, which a table without a schema is when one is in scope (or "recurring", for the recurring table of
+	//! a recursive CTE)
+	bool MayBeCTE(const QualifiedName &name) const {
+		auto &path = name.Path();
+		if (path.size() > 2 || (path.size() == 2 && !StringUtil::CIEquals(path[0].GetIdentifierName(), "recurring"))) {
+			return false;
+		}
+		if (unknown_ctes > 0) {
+			return true;
+		}
+		auto table = StringUtil::Lower(name.Name().GetIdentifierName());
+		return std::find(ctes.begin(), ctes.end(), table) != ctes.end();
 	}
 
 	//! An entry that a statement names outside of its table references: DuckDB locates no error on it
@@ -378,13 +478,9 @@ private:
 			CreateTarget(info);
 		}
 		switch (info.type) {
-		case CatalogType::VIEW_ENTRY: {
-			auto &view = info.Cast<CreateViewInfo>();
-			if (view.query) {
-				Statement(*view.query, NameScope::DEFINITION);
-			}
+		case CatalogType::VIEW_ENTRY:
+			ViewQuery(info.Cast<CreateViewInfo>());
 			break;
-		}
 		case CatalogType::TABLE_ENTRY: {
 			auto &table = info.Cast<CreateTableInfo>();
 			if (table.query) {
@@ -448,8 +544,8 @@ private:
 	}
 
 	//! Mirrors DuckDB (Binder::BindCreateFunctionInfo, bind_create.cpp): the types and the defaults of the parameters
-	//! are bound when the macro is created, as the session resolves names (the defaults are stored as their values);
-	//! the body is stored as written
+	//! are bound when the macro is created (the defaults are stored as their values), and so is its body, which is
+	//! stored as written. All as the session resolves names
 	void Macro(MacroFunction &macro) {
 		for (auto &type : macro.types) {
 			Type(type, NameScope::SESSION);
@@ -457,10 +553,33 @@ private:
 		for (auto &parameter : macro.default_parameters) {
 			Expression(*parameter.second, NameScope::SESSION);
 		}
+		MacroBody(macro);
+	}
+
+	void MacroBody(MacroFunction &macro) {
 		if (macro.type == MacroType::SCALAR_MACRO) {
-			Expression(*macro.Cast<ScalarMacroFunction>().expression, NameScope::DEFINITION);
+			Expression(*macro.Cast<ScalarMacroFunction>().expression, NameScope::SESSION);
 		} else if (macro.type == MacroType::TABLE_MACRO) {
-			Node(*macro.Cast<TableMacroFunction>().query_node, NameScope::DEFINITION);
+			Node(*macro.Cast<TableMacroFunction>().query_node, NameScope::SESSION);
+		}
+	}
+
+	void ViewQuery(CreateViewInfo &view) {
+		if (view.query) {
+			Statement(*view.query, NameScope::DEFINITION);
+		}
+	}
+
+	//! The table that COPY reads or writes, or its query, and the expressions of its file and of its options
+	void Copy(CopyInfo &info, NameScope scope) {
+		if (info.select_statement) {
+			Node(*info.select_statement, scope);
+		} else {
+			Target(info.GetQualifiedNameMutable(), CatalogType::TABLE_ENTRY);
+		}
+		OptionalExpression(info.file_path_expression, scope);
+		for (auto &option : info.parsed_options) {
+			OptionalExpression(option.second, scope);
 		}
 	}
 
@@ -524,36 +643,162 @@ private:
 		}
 	}
 
-	//! Records the table function references that `enumerate` reaches, before their expressions are walked
-	template <class ENUMERATE>
-	void MarkTableFunctions(ENUMERATE enumerate) {
-		enumerate([&](TableRef &ref) {
-			if (ref.type == TableReferenceType::TABLE_FUNCTION) {
-				table_functions[ref.Cast<TableFunctionRef>().function.get()] = ref.query_location;
-			}
-		});
+	void Expressions(vector<unique_ptr<ParsedExpression>> &expressions, NameScope scope) {
+		for (auto &expression : expressions) {
+			Expression(*expression, scope);
+		}
 	}
 
+	void OptionalExpression(unique_ptr<ParsedExpression> &expression, NameScope scope) {
+		if (expression) {
+			Expression(*expression, scope);
+		}
+	}
+
+	void OptionalRef(unique_ptr<TableRef> &ref, NameScope scope) {
+		if (ref) {
+			Ref(*ref, scope);
+		}
+	}
+
+	void SetInfo(unique_ptr<UpdateSetInfo> &set_info, NameScope scope) {
+		if (set_info) {
+			Expressions(set_info->expressions, scope);
+			OptionalExpression(set_info->condition, scope);
+		}
+	}
+
+	//! Mirrors DuckDB (Binder::BindNode, bind_cte_node.cpp): the CTEs of a node are in scope in the node and in the
+	//! CTEs that follow each, and nowhere else (every node is bound with a binder of its own). Here in all the CTEs
+	//! of the node: a table that may be a CTE is left to the lookups
 	void Node(QueryNode &node, NameScope scope) {
-		MarkTableFunctions([&](const std::function<void(TableRef &)> &on_ref) {
-			ParsedExpressionIterator::EnumerateQueryNodeChildren(
-			    node, [](unique_ptr<ParsedExpression> &) {}, on_ref);
-		});
-		ParsedExpressionIterator::EnumerateQueryNodeChildren(
-		    node, [&](unique_ptr<ParsedExpression> &child) { Expression(*child, scope); },
-		    [&](TableRef &ref) { RefFound(ref, scope); });
+		auto &node_ctes = node.cte_map.map;
+		for (auto &cte : node_ctes) {
+			ctes.push_back(StringUtil::Lower(cte.first.GetIdentifierName()));
+		}
+		NodeFound(node, scope);
+		ParsedExpressionIterator::EnumerateQueryNodeModifiers(
+		    node, [&](unique_ptr<ParsedExpression> &child) { Expression(*child, scope); });
+		for (auto &cte : node_ctes) {
+			if (cte.second->query_node) {
+				Node(*cte.second->query_node, scope);
+			}
+		}
+		ctes.resize(ctes.size() - node_ctes.size());
+	}
+
+	//! Mirrors DuckDB (ParsedExpressionIterator::EnumerateQueryNodeChildren): what a node holds, but for its modifiers
+	//! and its CTEs
+	void NodeFound(QueryNode &node, NameScope scope) {
+		switch (node.type) {
+		case QueryNodeType::SELECT_NODE: {
+			auto &select = node.Cast<SelectNode>();
+			OptionalRef(select.from_table, scope);
+			SelectList(select.select_list, scope);
+			Expressions(select.groups.group_expressions, scope);
+			OptionalExpression(select.where_clause, scope);
+			OptionalExpression(select.having, scope);
+			OptionalExpression(select.qualify, scope);
+			break;
+		}
+		case QueryNodeType::SET_OPERATION_NODE:
+			for (auto &child : node.Cast<SetOperationNode>().children) {
+				Node(*child, scope);
+			}
+			break;
+		case QueryNodeType::RECURSIVE_CTE_NODE: {
+			auto &recursive = node.Cast<RecursiveCTENode>();
+			Node(*recursive.left, scope);
+			Node(*recursive.right, scope);
+			break;
+		}
+		case QueryNodeType::STATEMENT_NODE:
+			Statement(node.Cast<StatementNode>().stmt, scope);
+			break;
+		case QueryNodeType::UPDATE_QUERY_NODE: {
+			auto &update = node.Cast<UpdateQueryNode>();
+			OptionalRef(update.table, scope);
+			OptionalRef(update.from_table, scope);
+			SetInfo(update.set_info, scope);
+			SelectList(update.returning_list, scope);
+			break;
+		}
+		case QueryNodeType::DELETE_QUERY_NODE: {
+			auto &deletion = node.Cast<DeleteQueryNode>();
+			OptionalRef(deletion.table, scope);
+			for (auto &using_clause : deletion.using_clauses) {
+				Ref(*using_clause, scope);
+			}
+			OptionalExpression(deletion.condition, scope);
+			SelectList(deletion.returning_list, scope);
+			break;
+		}
+		case QueryNodeType::INSERT_QUERY_NODE: {
+			auto &insert = node.Cast<InsertQueryNode>();
+			if (insert.select_statement) {
+				Node(*insert.select_statement->node, scope);
+			}
+			OptionalRef(insert.table_ref, scope);
+			SelectList(insert.returning_list, scope);
+			if (insert.on_conflict_info) {
+				SetInfo(insert.on_conflict_info->set_info, scope);
+				OptionalExpression(insert.on_conflict_info->condition, scope);
+			}
+			break;
+		}
+		case QueryNodeType::MERGE_QUERY_NODE: {
+			auto &merge = node.Cast<MergeQueryNode>();
+			OptionalRef(merge.target, scope);
+			OptionalRef(merge.source, scope);
+			OptionalExpression(merge.join_condition, scope);
+			for (auto &entry : merge.actions) {
+				for (auto &action : entry.second) {
+					OptionalExpression(action->condition, scope);
+					SetInfo(action->update_info, scope);
+					Expressions(action->expressions, scope);
+				}
+			}
+			SelectList(merge.returning_list, scope);
+			break;
+		}
+		case QueryNodeType::COPY_QUERY_NODE:
+			Copy(*node.Cast<CopyQueryNode>().info, scope);
+			break;
+		case QueryNodeType::BOUND_SUBQUERY_NODE:
+		case QueryNodeType::CTE_NODE:
+			// not the type of a parsed node
+			break;
+		}
+	}
+
+	//! The function of a table function reference, whose errors DuckDB locates on the reference
+	void TableFunction(ParsedExpression &function, QueryLocation location, NameScope scope) {
+		if (function.GetExpressionClass() != ExpressionClass::FUNCTION) {
+			Expression(function, scope);
+			return;
+		}
+		Name(CatalogType::TABLE_FUNCTION_ENTRY, function.Cast<FunctionExpression>().GetQualifiedNameMutable(), location,
+		     scope);
+		Arguments(function, scope);
+	}
+
+	//! The arguments of a function, which may be a macro: DuckDB binds them in its body, within the CTEs of the body
+	void Arguments(ParsedExpression &function, NameScope scope) {
+		unknown_ctes++;
+		ParsedExpressionIterator::EnumerateChildren(function,
+		                                            [&](ParsedExpression &child) { Expression(child, scope); });
+		unknown_ctes--;
 	}
 
 	void Expression(ParsedExpression &expression, NameScope scope) {
 		switch (expression.GetExpressionClass()) {
 		case ExpressionClass::FUNCTION: {
-			auto &name = expression.Cast<FunctionExpression>().GetQualifiedNameMutable();
-			auto table_function = table_functions.find(&expression);
-			if (table_function != table_functions.end()) {
-				Name(CatalogType::TABLE_FUNCTION_ENTRY, name, table_function->second, Replaceable(name, scope, false));
-			} else {
-				Name(CatalogType::SCALAR_FUNCTION_ENTRY, name, expression.GetQueryLocation(),
-				     Replaceable(name, scope, false));
+			auto &function = expression.Cast<FunctionExpression>();
+			Name(CatalogType::SCALAR_FUNCTION_ENTRY, function.GetQualifiedNameMutable(), expression.GetQueryLocation(),
+			     scope);
+			if (!function.IsOperator()) {
+				Arguments(expression, scope);
+				return;
 			}
 			break;
 		}
@@ -566,7 +811,7 @@ private:
 		}
 		case ExpressionClass::TYPE: {
 			auto &name = expression.Cast<TypeExpression>().GetQualifiedNameMutable();
-			Name(CatalogType::TYPE_ENTRY, name, expression.GetQueryLocation(), Replaceable(name, scope, false));
+			Name(CatalogType::TYPE_ENTRY, name, expression.GetQueryLocation(), scope);
 			break;
 		}
 		case ExpressionClass::SUBQUERY: {
@@ -577,11 +822,12 @@ private:
 			break;
 		}
 		case ExpressionClass::WINDOW: {
-			// an aggregate function or a macro, which share their names with the scalar functions
+			// mirrors DuckDB (BaseSelectBinder::BindWindowExpression, bind_window_expression.cpp): an
+			// aggregate function or a macro, looked up as an aggregate function
 			auto &name = expression.Cast<WindowExpression>().GetQualifiedNameMutable();
-			Name(CatalogType::SCALAR_FUNCTION_ENTRY, name, expression.GetQueryLocation(),
-			     Replaceable(name, scope, false));
-			break;
+			Name(CatalogType::AGGREGATE_FUNCTION_ENTRY, name, expression.GetQueryLocation(), scope);
+			Arguments(expression, scope);
+			return;
 		}
 		case ExpressionClass::CASE:
 		case ExpressionClass::COLUMN_REF:
@@ -634,7 +880,8 @@ private:
 			auto &name = table.GetQualifiedNameMutable();
 			StatementName statement_name(CatalogType::TABLE_ENTRY, name);
 			statement_name.location = ref.query_location;
-			statement_name.replaceable = Replaceable(name, scope, true);
+			statement_name.scope = scope;
+			statement_name.may_be_cte = MayBeCTE(name);
 			statement_name.at_clause = table.at_clause.get();
 			visit(statement_name);
 			break;
@@ -649,7 +896,7 @@ private:
 				auto schema = show.qualified_name.Parent();
 				StatementName name(CatalogType::SCHEMA_ENTRY, schema);
 				name.schema_form = SchemaNameForm::LISTED;
-				name.replaceable = Replaceable(schema, scope, false);
+				name.scope = scope;
 				// a qualifier rewritten into its catalog alone can't be written in SHOW TABLES FROM
 				if (visit(name) && !schema.Name().empty()) {
 					auto path = schema.Path();
@@ -665,14 +912,13 @@ private:
 			}
 			break;
 		case TableReferenceType::TABLE_FUNCTION:
-			// its function is an expression of the reference (MarkTableFunctions)
 		case TableReferenceType::SUBQUERY:
 		case TableReferenceType::JOIN:
 		case TableReferenceType::EXPRESSION_LIST:
 		case TableReferenceType::EMPTY_FROM:
 		case TableReferenceType::COLUMN_DATA:
 		case TableReferenceType::DELIM_GET:
-			// no name of their own: what they hold is enumerated
+			// no name of their own
 			break;
 		case TableReferenceType::INVALID:
 		case TableReferenceType::CTE:
@@ -721,9 +967,14 @@ void Visit(SQLStatement &statement, const StatementNameVisitor &visit, const Sho
 	walker.Statement(statement, NameScope::SESSION);
 }
 
-void Visit(TableRef &ref, const StatementNameVisitor &visit) {
+void Visit(TableRef &ref, const StatementNameVisitor &visit, const ShowVisitor &visit_show) {
+	NameWalker walker(visit, visit_show);
+	walker.ReplacementRef(ref);
+}
+
+void VisitStored(CreateInfo &info, const StatementNameVisitor &visit) {
 	NameWalker walker(visit, nullptr);
-	walker.Ref(ref, NameScope::SESSION);
+	walker.Stored(info);
 }
 
 void Visit(LogicalType &type, const StatementNameVisitor &visit) {

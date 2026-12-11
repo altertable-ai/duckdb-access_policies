@@ -126,6 +126,17 @@ vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema) {
 	return search_path;
 }
 
+vector<CatalogSearchEntry> DefaultValueSearchPath(SchemaCatalogEntry &schema) {
+	auto &catalog = schema.ParentCatalog();
+	auto schema_path = schema.GetSchemaPath();
+	vector<CatalogSearchEntry> search_path;
+	search_path.push_back(CatalogSearchEntry::FromSchemaPath(catalog.GetName(), schema_path));
+	if (schema_path.size() != 1 || schema_path[0] != DEFAULT_SCHEMA) {
+		search_path.emplace_back(catalog.GetName(), DEFAULT_SCHEMA);
+	}
+	return search_path;
+}
+
 namespace {
 
 //! Makes the columns referable by name, as the columns of the table named `table`

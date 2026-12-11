@@ -83,6 +83,8 @@ struct ListingFilter {
 	//! Keys of (catalog, schema name) that a hidden nested schema shares: without a schema oid, a row of a schema of
 	//! such a name may be one of the hidden schema
 	unordered_set<string> ambiguous_schemas;
+	//! Keys of (catalog, schema name, entry name) of the entries of those hidden schemas
+	unordered_set<string> ambiguous_entries;
 	//! Oids of the visible entries, for listings that name entries by oid
 	unordered_set<int64_t> visible_entries;
 
@@ -221,16 +223,23 @@ private:
 			return true;
 		}
 		auto schema_name = (*object.schema)[row].GetValue().GetString();
-		if (!filter.schema_oid.IsValid() &&
-		    filter.ambiguous_schemas.count(QualifiedObjectName::Key({catalog_name, schema_name}))) {
-			return false;
-		}
+		bool ambiguous = !filter.schema_oid.IsValid() &&
+		                 filter.ambiguous_schemas.count(QualifiedObjectName::Key({catalog_name, schema_name}));
 		if (!object.name) {
-			return SchemaListed(catalog_name, schema_name);
+			return !ambiguous && SchemaListed(catalog_name, schema_name);
 		}
 		auto name = (*object.name)[row];
-		// a row without the object (a constraint without a referenced table)
-		return !name.IsValid() || filter.visible->EntryListed(catalog_name, schema_name, name.GetValue().GetString());
+		if (!name.IsValid()) {
+			// a row without the object (a constraint without a referenced table)
+			return !ambiguous;
+		}
+		auto entry_name = name.GetValue().GetString();
+		if (ambiguous &&
+		    filter.ambiguous_entries.count(QualifiedObjectName::Key({catalog_name, schema_name, entry_name}))) {
+			// the hidden schema has an entry of that name: the row may be its own
+			return false;
+		}
+		return filter.visible->EntryListed(catalog_name, schema_name, entry_name);
 	}
 
 	const ListingFilter &filter;
@@ -284,6 +293,11 @@ idx_t ProjectColumn(LogicalGet &get, const string &function, const char *column_
 	return get.GetColumnIds().size() - 1;
 }
 
+//! The types of the entries that the listing without a schema oid names (duckdb_functions), as the sets that a schema
+//! keeps them in
+constexpr CatalogType LISTED_ENTRY_TYPES[] = {CatalogType::SCALAR_FUNCTION_ENTRY, CatalogType::TABLE_FUNCTION_ENTRY,
+                                              CatalogType::PRAGMA_FUNCTION_ENTRY};
+
 shared_ptr<ListingFilter> FreezeFilter(ClientContext &context, Visibility &visibility, const ListingRule &rule) {
 	auto filter = make_shared_ptr<ListingFilter>();
 	filter->visible = visibility.Freeze();
@@ -292,9 +306,16 @@ shared_ptr<ListingFilter> FreezeFilter(ClientContext &context, Visibility &visib
 			auto &schema = schema_ref.get();
 			if (visibility.IsVisible(schema)) {
 				filter->visible_schemas.insert(NumericCast<int64_t>(schema.oid));
-			} else if (schema.GetParentSchema()) {
-				filter->ambiguous_schemas.insert(QualifiedObjectName::Key(
-				    {schema.ParentCatalog().GetName().GetIdentifierName(), schema.name.GetIdentifierName()}));
+			} else if (schema.GetParentSchema() && !rule.schema_oid) {
+				auto catalog_name = schema.ParentCatalog().GetName().GetIdentifierName();
+				auto schema_name = schema.name.GetIdentifierName();
+				filter->ambiguous_schemas.insert(QualifiedObjectName::Key({catalog_name, schema_name}));
+				for (auto type : LISTED_ENTRY_TYPES) {
+					schema.Scan(context, type, [&](CatalogEntry &entry) {
+						filter->ambiguous_entries.insert(
+						    QualifiedObjectName::Key({catalog_name, schema_name, entry.name.GetIdentifierName()}));
+					});
+				}
 			}
 		}
 	}

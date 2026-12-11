@@ -49,6 +49,7 @@ source:
 | `WithoutSuggestions` | `StringUtil::CandidatesErrorMessage` (`string_util.cpp`) |
 | `ErrorPosition`, `ErrorLocation` | `Exception::SetQueryLocation` (`exception.cpp`) |
 | `ViewSearchPath` | `Binder::BindView` (`bind_create.cpp`) |
+| `DefaultValueSearchPath` | `Binder::CreateBinderWithSearchPath` (`binder.cpp`), which binds the default of a column |
 | `BindTableDefinition` | `Binder::BindCreateTableInfo` (`bind_create_table.cpp`) |
 | `BindAlterDefinition` | `DuckTableEntry::AddColumn`, `SetDefault`, `ChangeColumnType` (`duck_table_entry.cpp`): the alterations that bind a default or a conversion when they run. Check that no other does |
 | `BindAtClause` | `Binder::BindAtClause` (`bind_basetableref.cpp`), which is private |
@@ -61,7 +62,11 @@ Other code follows how DuckDB resolves names, or relies on how it behaves. It is
 
 | Code | DuckDB source |
 |------|---------------|
-| `NameScope` (`statement_names.cpp`) | the binds of view, table and ALTER definitions, with search paths of their own, and the bodies of macros, which are stored as written |
+| `NameScope` (`statement_names.hpp`) | the binds of view, table and ALTER definitions, with search paths of their own (`Binder::BindCreateViewInfo`, `Binder::BindCreateTableInfo`, `DuckTableEntry`). The body of a macro is bound when the macro is created, as the session resolves names (`Binder::BindCreateFunctionInfo`, which keeps a macro whose body fails on a missing function, but not one whose lookups throw) |
+| `NameWalker::Node`, `NodeFound`, `Ref` (`statement_names.cpp`) | `ParsedExpressionIterator::EnumerateQueryNodeChildren`, `EnumerateTableRefChildren` (`parsed_expression_iterator.cpp`): what a query node and a table reference hold. The switches are exhaustive: a new kind of node or reference breaks the build |
+| `NameWalker::ctes`, `MayBeCTE` (`statement_names.cpp`) | `Binder::BindNode` (`bind_cte_node.cpp`), `Binder::Bind(BaseTableRef &)` (`bind_basetableref.cpp`): a CTE is in scope in the node that declares it, after its declaration, and a table without a schema is first looked up among the CTEs |
+| `NameWalker::Arguments`, `ReplacementRef` (`statement_names.cpp`) | `Binder::BindTableFunction`, the binds of macros: the arguments of a call, and the SQL that `query()` parses, are bound within CTEs that the statement doesn't show (those of a macro's body, those of the caller) |
+| `NameWalker::SelectList` (`statement_names.cpp`) | `BaseExpression::GetName`: the column of an expression without an alias is named with its text |
 | `NameWalker::Macro` (`statement_names.cpp`) | `Binder::BindCreateFunctionInfo` (`bind_create.cpp`): the types and the defaults of the parameters of a macro are bound when it is created, as the session resolves names |
 | `NameWalker::PivotEnum` (`statement_names.cpp`) | `Binder::BindPivot` (`bind_pivot.cpp`): the type of `PIVOT ... IN <type>` is looked up by its name, outside the lookups of the binder |
 | `NameWalker::IndexTable` (`statement_names.cpp`) | `Binder::Bind(CreateStatement)` (`bind_create.cpp`) |
@@ -72,9 +77,11 @@ Other code follows how DuckDB resolves names, or relies on how it behaves. It is
 | `NameWalker::AlterTable` (`statement_names.cpp`) | `Binder::BindAlterTypes` (`bind_alter.cpp`), `DuckTableEntry::AlterEntry` and `AddConstraint` (`duck_table_entry.cpp`): the names of an ALTER TABLE that DuckDB binds. The others are not walked |
 | `TYPE_ARGUMENT`, `SEQUENCE_ARGUMENT` (`function_rules.hpp`) | `make_type` (`type_functions.cpp`), `nextval`, `currval`, `setval` (`nextval.cpp`): the name is their first argument, a constant string |
 | `FUNCTION_TYPES` (`hidden_lookups.cpp`) | the function lookups of `Catalog::GetEntry` |
-| `MissingName` (`hidden_renames.cpp`) | `KeywordHelper::WriteOptionallyQuoted` |
+| `MissingName`, `RestoreText` (`hidden_renames.cpp`) | `SQLIdentifier::ToString`, `KeywordHelper::WriteOptionallyQuoted`, `KeywordHelper::RequiresQuotes` (`keyword_helper.cpp`): which names DuckDB quotes in its messages, and how |
 | `SchemaLookedUpWhenRun` (`visibility_guard.cpp`), `VisibleDDL::CheckCreateSchema` (`visible_ddl.cpp`) | `DuckCatalog::DropSchema`, `DuckCatalog::CreateSchemaInternal` (`duck_catalog.cpp`), `Catalog::Alter` (`catalog.cpp`): the schema of DROP SCHEMA and ALTER SCHEMA, and the parents of a new schema, are looked up when the statement runs. The first parent that is missing is `not a catalog or schema`, a deeper one a missing schema |
-| `BindNewDefinition`, `BindAlteredDefinition` (`visibility_guard.cpp`) | `Binder::BindCreateViewInfo` (`bind_create.cpp`), `Binder::BindCreateTableInfo` (`bind_create_table.cpp`), `Binder::Bind(AlterStatement)` (`bind_alter.cpp`): which definitions DuckDB binds when it creates or alters, and in which schema. A view `WITH (defer_binding)` is not bound |
+| `DefinitionSchema`, `HideDefinition`, `BindNewDefinition` (`visibility_guard.cpp`) | `Binder::Bind(CreateStatement &)`, `Binder::BindCreateViewInfo` (`bind_create.cpp`), `Binder::BindCreateTableInfo` (`bind_create_table.cpp`), `Binder::Bind(AlterStatement)` (`bind_alter.cpp`): which definitions DuckDB binds when it creates or alters, in which schema, and that it removes the catalog of a view from the names of its query first (`RemotePushdownOptimizer::StripCatalogName`). A view `WITH (defer_binding)` is not bound |
+| `RestoreStored` (`visibility_guard.cpp`) | `Binder::Bind(CreateStatement &)`: the plan of CREATE VIEW and CREATE MACRO holds the statement's `CreateInfo`, which the catalog stores as it is |
+| `StoredReference` (`hidden_names.cpp`) | DuckDB binds the query of a view and the body of a macro as they are stored, and locates an error where the name is in what it stored |
 | `SCHEMA_CONTENT_TYPES` (`visible_ddl.cpp`) | `DuckSchemaEntry::GetCatalogSet` (`duck_schema_entry.cpp`): the sets of entries of a schema. DuckLake's `TryDropSchema` names what a schema holds too |
 | `GivenOids` (`type_oids.cpp`) | `DuckDBTypesFunction` (`duckdb_types.cpp`): `duckdb_types()` is scanned on one thread |
 | `OwnSetting::HideInShow` (`own_setting.cpp`) | `Binder::Bind(ShowRef)` (`bind_showref.cpp`) |
@@ -93,9 +100,9 @@ that callback with their own, to record dependencies. Each is checked again some
 
 | DuckDB call | What checks it |
 |-------------|----------------|
-| `bind_create_table.cpp`, `Binder::BindCreateTableInfo` (both calls) | `HideDefinition` (`visibility_guard.cpp`) binds the definition first, before DuckDB does, with the hiding lookups: the hidden name they fail on is replaced by a missing one in the statement (`HiddenNames::RenameHidden`), so that DuckDB raises its own error for it, in its own order |
+| `bind_create_table.cpp`, `Binder::BindCreateTableInfo` (both calls) | `HideDefinition` (`visibility_guard.cpp`) replaces the hidden names of the definition by missing ones before DuckDB binds it, as the search path of the definition resolves them (`HiddenNames::RenameDefinition`), so that DuckDB raises its own error for them, in its own order. It then binds the definition itself, with the hiding lookups, which fail on what the definition doesn't write (the query of a view that it reads) |
 | `bind_create.cpp`, `Binder::BindView` | the same, for views |
-| `duck_table_entry.cpp`, what ALTER TABLE binds when it runs | the same bind, before the statement is planned; `VisibleDDL::CheckAlterDefinition` raises the error of the missing name once the statement runs |
+| `duck_table_entry.cpp`, what ALTER TABLE binds when it runs | the same replacement; `VisibleDDL::CheckAlterDefinition` binds what it adds before the statement is planned, and raises the error of the missing name once the statement runs |
 | `bind_create.cpp`, the bodies of macros (both calls, only with `enable_macro_dependencies`) | refused with that setting |
 | `bind_create.cpp`, CREATE TRIGGER | triggers are refused |
 | `bind_create.cpp`, CREATE TYPE | the names of its types resolve as the session's, so they were renamed before the bind |

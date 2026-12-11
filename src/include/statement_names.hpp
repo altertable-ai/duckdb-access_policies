@@ -18,6 +18,7 @@
 namespace duckdb {
 
 class AtClause;
+struct CreateInfo;
 class SQLStatement;
 class TableRef;
 
@@ -40,13 +41,24 @@ enum class SchemaNameForm : uint8_t {
 	DEFINED
 };
 
+//! Mirrors DuckDB: where the names of a part of a statement are resolved, as DuckDB binds each part
+enum class NameScope : uint8_t {
+	//! As the session resolves them: the statement itself, and the body of a new macro (bound when the macro is
+	//! created, and stored as written)
+	SESSION,
+	//! In the schema of what the statement defines (Binder::BindView, Binder::BindCreateTableInfo,
+	//! DuckTableEntry::AddColumn, ... with a search path of their own): the query of a new view, the columns of a new
+	//! table, what ALTER TABLE adds
+	DEFINITION
+};
+
 //! A name of a catalog entry in a parsed statement, as written
 struct StatementName {
 	StatementName(CatalogType type_p, QualifiedName &name_p) : type(type_p), name(name_p) {
 	}
 	//! `other`, written as `name_p`
 	StatementName(const StatementName &other, QualifiedName &name_p)
-	    : type(other.type), name(name_p), location(other.location), replaceable(other.replaceable),
+	    : type(other.type), name(name_p), location(other.location), scope(other.scope), may_be_cte(other.may_be_cte),
 	      schema(other.schema), missing_ok(other.missing_ok), at_clause(other.at_clause),
 	      schema_form(other.schema_form) {
 	}
@@ -58,10 +70,11 @@ struct StatementName {
 	QualifiedName &name;
 	//! Where DuckDB locates the errors of the name, if it does
 	QueryLocation location;
-	//! Whether the name resolves as the session resolves names, and may be replaced by another one before the bind. It
-	//! doesn't when it may name a CTE (a table without its schema), nor in a definition, which DuckDB binds in another
-	//! schema (a view, the columns of a table, ALTER TABLE) or stores as written (a macro body)
-	bool replaceable = true;
+	NameScope scope = NameScope::SESSION;
+	//! Whether the name may be that of a CTE, which is no entry and can't be replaced by another name: a table
+	//! without its schema, where a CTE of its name is in scope or may be (in the arguments of a function, which a
+	//! macro binds within its own CTEs; in a table reference that a table function replaced itself with)
+	bool may_be_cte = false;
 	//! For a name without a schema that DuckDB looks up in a schema of its own (the table of a foreign key): that
 	//! schema
 	optional_ptr<const QualifiedName> schema;
@@ -88,8 +101,12 @@ bool IsEntryTarget(CatalogType type);
 //! Visits the names of catalog entries of the statement, and its SHOW and DESCRIBE references when `visit_show` is
 //! given
 void Visit(SQLStatement &statement, const StatementNameVisitor &visit, const ShowVisitor &visit_show = nullptr);
-//! Visits the names of catalog entries of a table reference (one that a table function replaced itself with)
-void Visit(TableRef &ref, const StatementNameVisitor &visit);
+//! Visits the names of catalog entries of a table reference (one that a table function replaced itself with), and
+//! its SHOW and DESCRIBE references when `visit_show` is given
+void Visit(TableRef &ref, const StatementNameVisitor &visit, const ShowVisitor &visit_show = nullptr);
+//! Visits the names of catalog entries of what a CREATE stores as it is written, to bind it when it is used: the
+//! query of a view, the bodies of macros
+void VisitStored(CreateInfo &info, const StatementNameVisitor &visit);
 //! Visits the names of types in a parsed type (one that DuckDB parses from a string, which resolves as the session
 //! resolves names)
 void Visit(LogicalType &type, const StatementNameVisitor &visit);

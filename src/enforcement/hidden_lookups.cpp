@@ -94,17 +94,16 @@ struct SnapshotLookup {
 //! The DuckLake table that `name` (as bound) names AT the snapshot of `at_clause`, and what is hidden of it: its schema
 //! or catalog, or the table itself when it isn't visible for what it is now. Not found when the name names no DuckLake
 //! table there: the lookup goes on as for any table (an error of the AT clause is DuckDB's to raise)
-SnapshotLookup FindAtSnapshot(Visibility &visibility, const QualifiedName &written, const QualifiedName &name,
-                              AtClause &at_clause, const WrittenParts &parts) {
+SnapshotLookup FindAtSnapshot(Visibility &visibility, CatalogEntryRetriever &retriever, const QualifiedName &written,
+                              const QualifiedName &name, AtClause &at_clause, const WrittenParts &parts) {
 	auto &context = visibility.GetContext();
 	SnapshotLookup result;
 	optional_ptr<CatalogEntry> entry;
 	unique_ptr<BoundAtClause> bound;
 	auto error = PolicyError::Catch([&]() {
 		bound = UpstreamCompat::BindAtClause(context, at_clause);
-		entry = Catalog::GetEntry(context,
-		                          EntryLookupInfo(CatalogType::TABLE_ENTRY, name, bound.get(), QueryErrorContext()),
-		                          OnEntryNotFound::RETURN_NULL);
+		entry = retriever.GetEntry(EntryLookupInfo(CatalogType::TABLE_ENTRY, name, bound.get(), QueryErrorContext()),
+		                           OnEntryNotFound::RETURN_NULL);
 	});
 	if (error.HasError() || !entry || entry->type != CatalogType::TABLE_ENTRY ||
 	    !DuckLakeMetadata::IsDuckLake(entry->ParentCatalog())) {
@@ -128,9 +127,10 @@ SnapshotLookup FindAtSnapshot(Visibility &visibility, const QualifiedName &writt
 }
 
 //! Mirrors DuckDB (Binder::ResolveCatalog, bind_create.cpp): the catalog of the name of a schema that names none
-Identifier ImpliedCatalog(ClientContext &context, const vector<Identifier> &path,
+Identifier ImpliedCatalog(CatalogEntryRetriever &retriever, const vector<Identifier> &path,
                           const HiddenLookups::SchemaNameReading &reading) {
-	auto &search_path = *ClientData::Get(context).catalog_search_path;
+	auto &context = retriever.GetContext();
+	auto &search_path = retriever.GetSearchPath();
 	if (reading.in_current_catalog) {
 		return search_path.ResolveCatalog(Identifier());
 	}
@@ -188,7 +188,8 @@ SchemaNameReading ReadSchemaName(SchemaNameForm form, idx_t parts) {
 	throw InternalException("access_policies: unknown form of schema name");
 }
 
-optional<HiddenName> FindSchema(Visibility &visibility, const QualifiedName &written, SchemaNameForm form) {
+optional<HiddenName> FindSchema(Visibility &visibility, CatalogEntryRetriever &retriever, const QualifiedName &written,
+                                SchemaNameForm form) {
 	auto &context = visibility.GetContext();
 	auto &path = written.Path();
 	if (path.empty()) {
@@ -196,7 +197,7 @@ optional<HiddenName> FindSchema(Visibility &visibility, const QualifiedName &wri
 	}
 	auto reading = ReadSchemaName(form, path.size());
 	bool names_catalog = reading.lead_is_catalog && Catalog::GetCatalogEntry(context, path[0]);
-	auto catalog = names_catalog ? path[0] : ImpliedCatalog(context, path, reading);
+	auto catalog = names_catalog ? path[0] : ImpliedCatalog(retriever, path, reading);
 	if (!Catalog::GetCatalogEntry(context, catalog)) {
 		return optional<HiddenName>();
 	}
@@ -223,13 +224,13 @@ optional<HiddenName> FindSchema(Visibility &visibility, const QualifiedName &wri
 	return optional<HiddenName>();
 }
 
-optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &written, CatalogType type,
-                               optional_ptr<const QualifiedName> schema, optional_ptr<AtClause> at_clause) {
+optional<HiddenName> FindEntry(Visibility &visibility, CatalogEntryRetriever &retriever, const QualifiedName &written,
+                               CatalogType type, optional_ptr<const QualifiedName> schema,
+                               optional_ptr<AtClause> at_clause) {
 	auto &context = visibility.GetContext();
 	if (written.Path().empty()) {
 		return optional<HiddenName>();
 	}
-	CatalogEntryRetriever retriever(context);
 	auto lookup_name = schema && written.Path().size() == 1 ? schema->WithName(written.Name()) : written;
 	auto name = Binder::BindTableName(retriever, lookup_name);
 	if (!name.Catalog().empty() && !Catalog::GetCatalogEntry(context, name.Catalog())) {
@@ -238,15 +239,15 @@ optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &writ
 	}
 	WrittenParts parts(written, name);
 	if (at_clause && LookupType(type) == CatalogType::TABLE_ENTRY) {
-		auto hidden_at = FindAtSnapshot(visibility, written, name, *at_clause, parts);
+		auto hidden_at = FindAtSnapshot(visibility, retriever, written, name, *at_clause, parts);
 		if (hidden_at.found) {
 			return hidden_at.hidden;
 		}
 	}
-	auto entry = Catalog::GetEntry(context, EntryLookupInfo(LookupType(type), name), OnEntryNotFound::RETURN_NULL);
+	auto entry = retriever.GetEntry(EntryLookupInfo(LookupType(type), name), OnEntryNotFound::RETURN_NULL);
 	if (!entry && IsFunction(type)) {
 		for (auto function_type : FUNCTION_TYPES) {
-			entry = Catalog::GetEntry(context, EntryLookupInfo(function_type, name), OnEntryNotFound::RETURN_NULL);
+			entry = retriever.GetEntry(EntryLookupInfo(function_type, name), OnEntryNotFound::RETURN_NULL);
 			if (entry) {
 				break;
 			}
@@ -280,16 +281,21 @@ optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &writ
 	if (written.Path().size() >= 2 && !written.Path()[written.Path().size() - 2].empty()) {
 		// a qualification that is no catalog was taken for one (s.t): it may name a hidden schema. Not one that names
 		// its catalog alone ([catalog, <no schema>, entry])
-		return FindSchema(visibility, written.Parent(), SchemaNameForm::QUALIFICATION);
+		return FindSchema(visibility, retriever, written.Parent(), SchemaNameForm::QUALIFICATION);
 	}
 	return optional<HiddenName>();
 }
 
-optional<HiddenName> Find(Visibility &visibility, const StatementName &name) {
+optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &written, CatalogType type) {
+	CatalogEntryRetriever retriever(visibility.GetContext());
+	return FindEntry(visibility, retriever, written, type);
+}
+
+optional<HiddenName> Find(Visibility &visibility, CatalogEntryRetriever &retriever, const StatementName &name) {
 	if (name.type == CatalogType::SCHEMA_ENTRY) {
-		return FindSchema(visibility, name.name, name.schema_form);
+		return FindSchema(visibility, retriever, name.name, name.schema_form);
 	}
-	return FindEntry(visibility, name.name, name.type, name.schema, name.at_clause);
+	return FindEntry(visibility, retriever, name.name, name.type, name.schema, name.at_clause);
 }
 
 CatalogException MissingEntry(Visibility &visibility, CatalogType type, const QualifiedName &written,
@@ -348,13 +354,14 @@ CatalogException HiddenEntryError(Visibility &visibility, CatalogEntry &entry) {
 	return CatalogException(extra_info, missing.RawMessage());
 }
 
-CatalogException MissingUnwritten(const ErrorData &hidden_entry_error, CatalogType type, const string &name) {
+CatalogException MissingUnwritten(const ErrorData &hidden_entry_error, CatalogType type, const string &name,
+                                  QueryLocation location) {
 	auto &extra_info = hidden_entry_error.ExtraInfo();
 	auto schema = extra_info.find(HIDDEN_SCHEMA_INFO);
 	if (schema == extra_info.end()) {
-		return UpstreamCompat::MissingEntry(type, Identifier(name));
+		return UpstreamCompat::MissingEntry(type, Identifier(name), location);
 	}
-	return UpstreamCompat::MissingSchemaOfEntry(type, {schema->second}, name, QueryLocation());
+	return UpstreamCompat::MissingSchemaOfEntry(type, {schema->second}, name, location);
 }
 
 CatalogException Unmarked(const ErrorData &hidden_entry_error) {

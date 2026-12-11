@@ -558,8 +558,10 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
 - **Listings list visible objects only**: `duckdb_databases`, `duckdb_schemas`, `duckdb_tables`, `duckdb_views`,
   `duckdb_columns`, `duckdb_indexes`, `duckdb_constraints`, `duckdb_sequences`, `duckdb_types`, `duckdb_functions`,
   `duckdb_triggers`, `duckdb_dependencies` and what is built on them (`information_schema`, `SHOW TABLES`,
-  `SHOW DATABASES`) keep a row only when every object it names is visible, inside a secure view. Table functions that
-  take a name (`pragma_table_info`, `pragma_show`) or a catalog (`ducklake_settings`, `pragma_metadata_info`, ...) fail
+  `SHOW DATABASES`) keep a row only when every object it names is visible, inside a secure view. `duckdb_functions`
+  names schemas without their parents: where a hidden schema nested in another has the name of a visible schema, the
+  functions of the visible one are listed but for those that have the name of a function of the hidden one. Table
+  functions that take a name (`pragma_table_info`, `pragma_show`) or a catalog (`ducklake_settings`, `pragma_metadata_info`, ...) fail
   on a hidden one as on a missing one; `ducklake_snapshots` and `ducklake_options` need the whole catalog to be
   visible, as they name schemas and tables; `duckdb_types` gives the oids of built-in types over the visible rows,
   as it would if the hidden catalogs didn't exist; those that would
@@ -574,7 +576,9 @@ behaves as if it didn't exist, with the errors DuckDB raises for missing objects
   the new object is visible. The definitions of views and tables (their queries, column types, defaults, checks,
   generated columns and foreign keys) fail on hidden names as on missing ones, whatever else is wrong in the
   definition; a hidden name in a part that DuckDB doesn't bind (a CTE that isn't used, a view `WITH (defer_binding)`)
-  is stored as it is written, as a missing one is. `DROP ... CASCADE` is refused unless
+  is stored as it is written, as a missing one is, and so is one in the body of a macro, which DuckDB keeps when a
+  function it calls is missing: the view or the macro fails when it is used, at the same position.
+  `DROP ... CASCADE` is refused unless
   the catalog is listed, as it could drop objects that are not visible. `CREATE MACRO` is refused when
   `enable_macro_dependencies` is on, as DuckDB then binds its body without the check. The types, defaults and `USING`
   conversions of `ALTER TABLE` fail on hidden names as on missing ones, and `ALTER ... IF EXISTS` of a hidden object
@@ -636,6 +640,9 @@ What `visible` doesn't hide:
   `PIVOT ... IN <enum>` up by its name, outside the lookups that the extension hides entries from. A statement of the
   session that names a hidden enum there fails as for a missing one, but a view or a table macro of the host that
   does so is bound by DuckDB on its own, and the labels of the enum are its columns.
+- **The order of the keys of some JSON errors**: with `errors_as_json`, the error of a hidden name that a table
+  function looks up and locates on its own call (`PRAGMA table_info('t')`, `query('DESCRIBE t')`) has the keys of
+  the error of a missing one, with the same values, but writes `location` before `position`.
 - **Estimates of visible tables** (`estimated_size`, the cardinalities of `EXPLAIN`) are unchanged.
 - **Oids**: the oids of visible objects (`database_oid`, `schema_oid`, `table_oid`, ...) are DuckDB's, so the gaps
   between them tell that objects were created that the connection doesn't see.
@@ -654,8 +661,9 @@ What `visible` doesn't hide:
   fails with `Ambiguous reference to catalog or schema "x"` when both exist. The extension rewrites such names before
   DuckDB binds them (see above), except where it can't: in the definition of a view, since DuckDB removes the catalog
   of the view from the names of its definition (`CREATE VIEW memory.s.v AS SELECT * FROM x.t`, and reading a view of
-  the host defined that way; with `x.s.t` there, the table is looked up in the hidden catalog `x` and fails as a
-  missing one), and in `SHOW TABLES FROM x` when the catalog `x` is visible and the schema `x` is hidden. There the
+  the host defined that way; with `x.s.t` there, the table is looked up in the hidden catalog `x` and fails as the
+  table of a missing schema, also where the visible schema `x.s` has a table `t`), and in `SHOW TABLES FROM x` when
+  the catalog `x` is visible and the schema `x` is hidden. There the
   error tells that a catalog or a schema `x` exists that the connection doesn't see (not what is in it). Don't give
   a hidden catalog the name of a schema, or a hidden schema the name of a catalog.
 - **What the connection handle does outside SQL**: the extension checks statements. The calls of DuckDB's client APIs

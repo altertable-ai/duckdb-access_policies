@@ -84,6 +84,10 @@ QueryLocation ErrorLocation(const ErrorData &error);
 //===--------------------------------------------------------------------===//
 //! The search path that DuckDB binds the body of a view in a schema with (Binder::BindView, bind_create.cpp)
 vector<CatalogSearchEntry> ViewSearchPath(SchemaCatalogEntry &schema);
+//! The search path that DuckDB binds the default of a column of a table of a schema with
+//! (Binder::CreateBinderWithSearchPath, binder.cpp). The other names of the definition of a table are bound with a
+//! search path that finds nothing more (Binder::SetSearchPath)
+vector<CatalogSearchEntry> DefaultValueSearchPath(SchemaCatalogEntry &schema);
 //! Binds the definition of a table in `schema` as Binder::BindCreateTableInfo does (bind_create_table.cpp), in the same
 //! order: column types, generated columns, CHECK constraints, defaults. Foreign keys are looked up outside of these
 void BindTableDefinition(Binder &binder, SchemaCatalogEntry &schema, const CreateTableInfo &definition);

@@ -46,13 +46,14 @@ struct BindState {
 	}
 };
 
-//! Before the statement binds: installs the lookups that hide entries, replaces the hidden names by missing ones (those
-//! that resolve as the session resolves them, HiddenNames::Rename; and the first that the definition of a new view or
-//! table binds), and hides the policies' own setting from SHOW
+//! Before the statement binds: installs the lookups that hide entries, replaces the hidden names by missing ones
+//! (HiddenNames), binds the definition of a new view or table with the lookups that hide entries, and hides the
+//! policies' own setting from SHOW
 void PreBind(EnforcementContext &enforcement, Binder &binder, SQLStatement &statement);
 //! Once the statement is bound and its plan checked: refuses a statement that DuckDB bound with lookups of its own
-//! where nothing hides entries, then raises the error that DuckDB raises only when it runs the statement, if the
-//! statement runs (EXPLAIN alone doesn't run it)
+//! where nothing hides entries, writes the hidden names back into what the statement stores as it is written, then
+//! raises the error that DuckDB raises only when it runs the statement, if the statement runs (EXPLAIN alone doesn't
+//! run it)
 void PostBind(EnforcementContext &enforcement, Binder &binder, LogicalOperator &root);
 //! Makes the binder, and the binders it creates, fail on the entries that are not visible for the statement being
 //! planned (HiddenLookups::HiddenEntryError)

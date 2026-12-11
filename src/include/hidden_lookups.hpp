@@ -19,6 +19,7 @@
 namespace duckdb {
 
 class AtClause;
+class CatalogEntryRetriever;
 class SchemaCatalogEntry;
 class Visibility;
 
@@ -73,15 +74,19 @@ SchemaNameReading ReadSchemaName(SchemaNameForm form, idx_t parts);
 
 //! What is hidden in the name, as written, of a schema that DuckDB reads as `form`. Nothing when everything it names
 //! is visible, or when it names nothing: DuckDB raises its own error. The errors of the lookups are raised
-optional<HiddenName> FindSchema(Visibility &visibility, const QualifiedName &written, SchemaNameForm form);
+//! The names are resolved with the search path of `retriever`: that of the session, or of the definition they are in
+optional<HiddenName> FindSchema(Visibility &visibility, CatalogEntryRetriever &retriever, const QualifiedName &written,
+                                SchemaNameForm form);
 //! What is hidden in the name, as written, of an entry of `type`. A name without a schema resolves in `schema` when it
 //! is given, and on the search path otherwise. A table read `at_clause` is the one that has the name at that snapshot:
 //! a DuckLake table there is visible for what it is now (Visibility::TableVisibleAt)
-optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &written, CatalogType type,
-                               optional_ptr<const QualifiedName> schema = nullptr,
+optional<HiddenName> FindEntry(Visibility &visibility, CatalogEntryRetriever &retriever, const QualifiedName &written,
+                               CatalogType type, optional_ptr<const QualifiedName> schema = nullptr,
                                optional_ptr<AtClause> at_clause = nullptr);
+//! FindEntry for a name that the session resolves
+optional<HiddenName> FindEntry(Visibility &visibility, const QualifiedName &written, CatalogType type);
 //! What is hidden in a name of a statement: FindSchema for a schema, FindEntry for another type
-optional<HiddenName> Find(Visibility &visibility, const StatementName &name);
+optional<HiddenName> Find(Visibility &visibility, CatalogEntryRetriever &retriever, const StatementName &name);
 //! DuckDB's error for `written`, a name of an entry of `type` whose `hidden` part is missing (read `at_clause`, for
 //! a table read at another snapshot)
 CatalogException MissingEntry(Visibility &visibility, CatalogType type, const QualifiedName &written,
@@ -96,7 +101,8 @@ bool IsHiddenEntryError(const ErrorData &error);
 //! the body of a view), so that what it hides is not known. A table of a hidden schema, and an entry of a hidden
 //! catalog, fail as those of a missing schema, named as such names are most often written: "schema.table",
 //! "catalog.schema.entry"
-CatalogException MissingUnwritten(const ErrorData &hidden_entry_error, CatalogType type, const string &name);
+CatalogException MissingUnwritten(const ErrorData &hidden_entry_error, CatalogType type, const string &name,
+                                  QueryLocation location);
 //! An error of HiddenEntryError without its mark: DuckDB's error for a missing entry
 CatalogException Unmarked(const ErrorData &hidden_entry_error);
 

@@ -348,3 +348,48 @@ statement error con_cat
 SHOW TABLES FROM viscat
 ----
 <REGEX>:Binder Error: Ambiguous reference to catalog or schema "viscat" - use a fully qualified path like 'memory\.viscat'.*
+
+# a foreign key references a table of the visible schema, whose name the hidden catalog makes ambiguous
+statement ok con_all
+CREATE TABLE vis.sub.fk_pk(x INTEGER PRIMARY KEY)
+
+statement ok con_all
+CREATE TABLE vis.sub.fk_ref(x INTEGER REFERENCES vis.sub.fk_pk(x))
+
+statement error con_all
+CREATE TABLE vis.sub.fk_none(x INTEGER REFERENCES vis.sub.nothere(x))
+----
+<REGEX>:Catalog Error: Table with name nothere does not exist!\n?.*
+
+statement error con_all
+CREATE TABLE vis.sub.fk_none(x INTEGER REFERENCES vis.sub.hidden_t(x))
+----
+<REGEX>:Catalog Error: Table with name hidden_t does not exist!\n?.*
+
+# the column of an expression without an alias keeps the name it has as it is written
+statement ok con_all
+CREATE MACRO vis.named_as_written(a) AS a + 1
+
+query I con_all
+SELECT column_name FROM (DESCRIBE SELECT vis.named_as_written(1), vis.named_as_written(2) AS y, * FROM (SELECT vis.named_as_written(3))) ORDER BY ALL
+----
+vis.named_as_written(1)
+vis.named_as_written(3)
+y
+
+# DuckDB removes the catalog of a view from the names of its query, so the table of a hidden catalog can't be told
+# from that of the schema there: the view is not created, and nothing of the hidden table shows
+statement error con_all
+CREATE VIEW vis.over_hidden AS SELECT * FROM vis.sub.hidden_t
+----
+<REGEX>:Catalog Error: Table with name "vis\.sub\.hidden_t" does not exist because schema "vis\.sub" does not exist\.\n?.*
+
+statement error con_all
+EXPLAIN CREATE VIEW memory.vis.over_hidden AS SELECT count(*) FROM memory.vis.sub.hidden_t
+----
+<REGEX>:Catalog Error: Table with name "vis\.sub\.hidden_t" does not exist because schema "vis\.sub" does not exist\.\n?.*
+
+query I con_all
+SELECT count(*) FROM duckdb_columns() WHERE table_name = 'over_hidden'
+----
+0

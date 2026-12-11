@@ -168,8 +168,8 @@ static unique_ptr<TableRef> GuardedBindReplace(ClientContext &context, TableFunc
 	auto result = GetGuards().bind_replaces.originals[SLOT](context, input);
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (result && input.binder && enforcement) {
-		// the errors of what the replacement names are located in its own SQL
-		enforcement->hidden_names.AddReplacement(*result);
+		// DuckDB binds the replacement next: its hidden names are replaced first
+		enforcement->hidden_names.RenameReplacement(*result);
 	}
 	return result;
 }

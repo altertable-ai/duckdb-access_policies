@@ -4,9 +4,11 @@
 #include "duckdb/catalog/catalog_entry_retriever.hpp"
 #include "duckdb/catalog/catalog_search_path.hpp"
 #include "duckdb/common/exception/catalog_exception.hpp"
-#include "duckdb/main/client_data.hpp"
+#include "duckdb/common/sql_identifier.hpp"
 #include "duckdb/main/database_manager.hpp"
+#include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/planner/binder.hpp"
+#include "policy_errors.hpp"
 #include "statement_names.hpp"
 #include "upstream_compat.hpp"
 #include "visibility.hpp"
@@ -19,9 +21,10 @@ namespace {
 
 //! A name that no entry has, for the hidden name `name`. It carries 128 random bits, drawn for each name: a session
 //! that could tell the name beforehand could create a temporary object with it, or write it in a statement and see it
-//! replaced in the error, which would tell a hidden name from a missing one. Mirrors DuckDB
-//! (KeywordHelper::WriteOptionallyQuoted), which quotes a name that has capitals in its messages: the name is in
-//! capitals when the hidden one has some, so that both are quoted alike
+//! replaced in the error, which would tell a hidden name from a missing one. Mirrors DuckDB (SQLIdentifier,
+//! KeywordHelper::WriteOptionallyQuoted), which quotes some names in its messages: the name is one that DuckDB quotes
+//! wherever it quotes the hidden one, which it does always (a keyword, a name with a space), only where it quotes
+//! capitals, or never
 string MissingName(const string &name) {
 	static constexpr const char *HEX_DIGITS = "0123456789abcdef";
 	std::random_device random;
@@ -32,26 +35,34 @@ string MissingName(const string &name) {
 			missing += HEX_DIGITS[(bits >> (digit * 4)) & 0xF];
 		}
 	}
-	missing += "_";
-	if (StringUtil::Lower(name) != name) {
-		missing = StringUtil::Upper(missing);
+	if (SQLIdentifier::ToString(name) != name) {
+		return missing + "-";
 	}
-	return missing;
+	missing += "_";
+	return KeywordHelper::RequiresQuotes(name, false) ? StringUtil::Upper(missing) : missing;
 }
 
+//! The text with the hidden names written back. Within quotes, a hidden name is written as DuckDB writes a quoted name
 string RestoreText(string text, const RenamedNames &renamed) {
 	for (auto &names : renamed) {
-		text = StringUtil::Replace(text, names.first, names.second);
+		auto &missing = names.first;
+		for (auto found = text.find(missing); found != string::npos; found = text.find(missing, found)) {
+			auto end = found + missing.size();
+			bool quoted = found > 0 && text[found - 1] == '"' && end < text.size() && text[end] == '"';
+			auto hidden = quoted ? StringUtil::Replace(names.second, "\"", "\"\"") : names.second;
+			text.replace(found, missing.size(), hidden);
+			found += hidden.size();
+		}
 	}
 	return text;
 }
 
 //! Mirrors DuckDB (Binder::BindSchemaOrCatalog, bind_create.cpp): the catalogs where `schema`, the qualifier of a
 //! name of two parts, is looked up as a schema
-vector<Identifier> CatalogsOfQualifier(ClientContext &context, const Identifier &schema) {
-	auto catalogs = ClientData::Get(context).catalog_search_path->GetCatalogsForSchema(schema);
+vector<Identifier> CatalogsOfQualifier(CatalogEntryRetriever &retriever, const Identifier &schema) {
+	auto catalogs = retriever.GetSearchPath().GetCatalogsForSchema(schema);
 	if (catalogs.empty()) {
-		auto default_database = DatabaseManager::TryGetDefaultDatabase(context);
+		auto default_database = DatabaseManager::TryGetDefaultDatabase(retriever.GetContext());
 		if (!IsInvalidCatalog(default_database)) {
 			catalogs.push_back(std::move(default_database));
 		}
@@ -81,12 +92,12 @@ enum class Disambiguated : uint8_t {
 //! first part DuckDB checks the same way) fails as ambiguous, with an error that names the schema: it is rewritten
 //! into what it resolves to. "x.s.t", where DuckDB takes x for the catalog by its position, is rewritten into the
 //! path of the schema x when the catalog is hidden
-Disambiguated DisambiguateQualifier(Visibility &visibility, StatementName &name) {
+Disambiguated DisambiguateQualifier(Visibility &visibility, CatalogEntryRetriever &retriever, StatementName &name) {
 	auto &context = visibility.GetContext();
 	auto &path = name.name.Path();
 	bool names_schema = name.type == CatalogType::SCHEMA_ENTRY;
-	if (!names_schema && (name.schema || path.size() < 2)) {
-		// resolved in a schema, or without a qualification
+	if (!names_schema && path.size() < 2) {
+		// without a qualification
 		return Disambiguated::NO;
 	}
 	// the qualification of an entry is read as the name of a schema of that form
@@ -101,7 +112,7 @@ Disambiguated DisambiguateQualifier(Visibility &visibility, StatementName &name)
 	}
 	optional<Identifier> schema_catalog;
 	optional<Identifier> visible_schema_catalog;
-	for (auto &catalog_name : CatalogsOfQualifier(context, qualifier)) {
+	for (auto &catalog_name : CatalogsOfQualifier(retriever, qualifier)) {
 		auto catalog = Catalog::GetCatalogEntry(context, catalog_name);
 		if (!catalog || !catalog->CheckAmbiguousCatalogOrSchema(context, qualifier)) {
 			continue;
@@ -163,11 +174,11 @@ Disambiguated DisambiguateQualifier(Visibility &visibility, StatementName &name)
 	return result;
 }
 
-//! The part of the name that a missing name can replace, in a name that resolves as the session resolves names: the
-//! one that names what is hidden. When that isn't written (the hidden schema of an entry found on the search path),
-//! the name of the entry: it is missing where its schema doesn't exist
+//! The part of the name that a missing name replaces: the one that names what is hidden. When that isn't written (the
+//! hidden schema of an entry found on the search path), the name of the entry: it is missing where its schema doesn't
+//! exist. None in a name that may be that of a CTE, which a missing name would not be
 optional_idx ReplacedPart(const StatementName &name, const optional<HiddenName> &hidden) {
-	if (!name.replaceable || !hidden) {
+	if (name.may_be_cte || !hidden) {
 		return optional_idx();
 	}
 	auto &path = name.name.Path();
@@ -185,31 +196,31 @@ optional_idx ReplacedPart(const StatementName &name, const optional<HiddenName> 
 
 namespace HiddenRenames {
 
-ClassifiedName Classify(Visibility &visibility, const StatementName &name) {
+ClassifiedName Classify(Visibility &visibility, CatalogEntryRetriever &retriever, const StatementName &name) {
 	ClassifiedName result;
 	auto rewritten = name.name;
 	StatementName resolved(name, rewritten);
-	auto disambiguation = DisambiguateQualifier(visibility, resolved);
+	auto disambiguation = DisambiguateQualifier(visibility, retriever, resolved);
 	if (disambiguation != Disambiguated::NO) {
 		result.rewritten = rewritten;
 	}
 	if (disambiguation != Disambiguated::TO_VISIBLE_ALONE) {
-		result.hidden = HiddenLookups::Find(visibility, resolved);
+		result.hidden = HiddenLookups::Find(visibility, retriever, resolved);
 		result.replaced_part = ReplacedPart(resolved, result.hidden);
 	}
 	return result;
 }
 
-RenamedName Rename(Visibility &visibility, StatementName &name, RenamedNames &renamed) {
+RenamedName Rename(Visibility &visibility, CatalogEntryRetriever &retriever, StatementName &name,
+                   RenamedNames &renamed) {
 	RenamedName result;
-	if (!name.replaceable && !name.at_clause) {
-		// a name of a definition (the body of a view or of a macro being created) isn't replaced, and still must not
-		// fail as ambiguous with what is hidden. What it names is not looked up: the lookups that hide entries fail
-		// on it
-		result.changed = Disambiguate(visibility, name);
-		return result;
+	ClassifiedName classified;
+	if (name.may_be_cte) {
+		// a CTE is no lookup: the lookup of its name must not fail the statement
+		PolicyError::Catch([&]() { classified = Classify(visibility, retriever, name); });
+	} else {
+		classified = Classify(visibility, retriever, name);
 	}
-	auto classified = Classify(visibility, name);
 	if (classified.rewritten) {
 		name.name = std::move(*classified.rewritten);
 		result.changed = true;
@@ -229,8 +240,9 @@ RenamedName Rename(Visibility &visibility, StatementName &name, RenamedNames &re
 	return result;
 }
 
-bool Disambiguate(Visibility &visibility, StatementName &name) {
-	return DisambiguateQualifier(visibility, name) != Disambiguated::NO;
+RenamedName Rename(Visibility &visibility, StatementName &name, RenamedNames &renamed) {
+	CatalogEntryRetriever retriever(visibility.GetContext());
+	return Rename(visibility, retriever, name, renamed);
 }
 
 optional<string> ResolveAmbiguous(Visibility &visibility, const string &written, CatalogType type) {
@@ -242,7 +254,8 @@ optional<string> ResolveAmbiguous(Visibility &visibility, const string &written,
 	auto lookup_type = HiddenLookups::LookupType(type);
 	auto name = *parsed;
 	StatementName statement_name(type, name);
-	switch (DisambiguateQualifier(visibility, statement_name)) {
+	CatalogEntryRetriever retriever(context);
+	switch (DisambiguateQualifier(visibility, retriever, statement_name)) {
 	case Disambiguated::NO:
 		return optional<string>();
 	case Disambiguated::TO_HIDDEN:
@@ -256,7 +269,6 @@ optional<string> ResolveAmbiguous(Visibility &visibility, const string &written,
 	case Disambiguated::TO_VISIBLE_ALONE:
 		break;
 	}
-	CatalogEntryRetriever retriever(context);
 	auto entry = Catalog::GetEntry(context, EntryLookupInfo(lookup_type, Binder::BindTableName(retriever, name)),
 	                               OnEntryNotFound::RETURN_NULL);
 	if (!entry) {
