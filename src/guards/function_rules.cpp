@@ -24,6 +24,7 @@ constexpr const char *SQL_REASON = "it runs SQL in a connection of its own, whic
 constexpr const char *LOGS_REASON = "the logs are shared by every connection of the database, and hold their queries";
 constexpr const char *SHARED_STATE_REASON = "it changes how every connection of the database works";
 constexpr const char *EXTERNAL_RESOURCE_REASON = "the policies cannot be checked against external resources";
+constexpr const char *SNAPSHOT_TAGS_REASON = "it changes the snapshot tags of a DuckLake catalog";
 constexpr const char *UNKNOWN_REASON = "it is not known to be safe";
 
 // why `visible` refuses a function
@@ -149,6 +150,10 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"force_checkpoint", Refused(MAINTENANCE_REASON)},
 	    {"ducklake_set_option", Refused("it changes the options of a DuckLake catalog, such as its data path")},
 	    {"ducklake_commit", Refused("it commits to the metadata of a DuckLake catalog directly")},
+	    // snapshot tags (Altertable's DuckLake fork)
+	    {"ducklake_create_tag", Refused(SNAPSHOT_TAGS_REASON)},
+	    {"ducklake_replace_tag", Refused(SNAPSHOT_TAGS_REASON)},
+	    {"ducklake_drop_tag", Refused(SNAPSHOT_TAGS_REASON)},
 	    // SQL that runs without the policies, and state shared with other connections
 	    {"json_execute_serialized_sql", Refused(SQL_REASON)},
 	    {"duckdb_logs", Refused(LOGS_REASON)},
@@ -210,6 +215,7 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"ducklake_settings", Allowed(DuckLakeCatalogArgument())},
 	    {"ducklake_options", Allowed(DuckLakeCatalogArgument(VISIBLE_OPTIONS_REASON))},
 	    {"ducklake_set_commit_message", Allowed(DuckLakeCatalogArgument())},
+	    {"ducklake_tags", Allowed(DuckLakeCatalogArgument())},
 	    // SQL that runs in the connection, with its policies
 	    {"query", Allowed()},
 	    {"query_table", Allowed()},

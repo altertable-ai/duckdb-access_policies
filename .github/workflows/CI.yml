@@ -2,7 +2,8 @@
 # Builds the extension against the pinned submodules (DuckDB, DuckLake, extension-ci-tools), runs the tests with the
 # optimizer on and off, and runs the format and tidy checks.
 #
-# The `duckdb` submodule pins stock DuckDB (a release tag of duckdb/duckdb) and `ducklake` a commit of duckdb/ducklake:
+# The `duckdb` submodule pins Altertable's DuckDB fork (altertable-ai/duckdb, on altertable-v2.0-cyanoptera, the
+# DuckDB this extension ships in) and `ducklake` a commit of duckdb/ducklake:
 # this workflow builds from the submodules, so that CI builds exactly the commits they pin.
 #
 name: Build, test and check
