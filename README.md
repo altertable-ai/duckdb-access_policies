@@ -1,8 +1,8 @@
 # access_policies
 
 [![CI](https://github.com/altertable-ai/duckdb-access_policies/actions/workflows/CI.yml/badge.svg)](https://github.com/altertable-ai/duckdb-access_policies/actions/workflows/CI.yml)
-[![DuckDB](https://img.shields.io/badge/DuckDB-v2.0-fff100?logo=duckdb)](https://github.com/altertable-ai/duckdb/tree/altertable-v2.0-cyanoptera)
-[![DuckLake](https://img.shields.io/badge/DuckLake-tags-fff100?logo=duckdb)](https://github.com/altertable-ai/ducklake)
+[![DuckDB](https://img.shields.io/badge/DuckDB-v2.0.1-fff100?logo=duckdb)](https://github.com/duckdb/duckdb/releases/tag/v2.0.1)
+[![DuckLake](https://img.shields.io/badge/DuckLake-v2.0-fff100?logo=duckdb)](https://github.com/duckdb/ducklake/tree/v2.0-cyanoptera)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
 **Column masks and row filters for DuckDB.** Hand a connection to an untrusted user, an agent or a BI tool, and it
@@ -14,7 +14,7 @@ read through its Parquet files, its change history or its statistics. `access_po
 DuckDB's planner, on every query of the connection, and closes the paths around them.
 
 - **Tag-driven or by name.** Select columns and tables by the tags stored in
-  [DuckLake](https://github.com/altertable-ai/ducklake)'s metadata (`pii = true`, `scope = country`), or by name in
+  [DuckLake](https://github.com/duckdb/ducklake)'s metadata (`pii = true`, `scope = country`), or by name in
   any catalog. Tag a new column and it is masked on the next query, on every connection.
 - **Masks that keep the schema.** A masked column keeps its name and type; the mask is any SQL expression over its
   value (`'***'`, `left(val, 2) || '***'`, `sha256(val)`, `round(val, -4)`), chosen per type.
@@ -44,6 +44,7 @@ DuckDB's planner, on every query of the connection, and closes the paths around 
 - [Selecting columns and tables](#selecting-columns-and-tables)
 - [Masks](#masks)
 - [Row filters](#row-filters)
+- [Hiding catalogs, schemas and tables](#hiding-catalogs-schemas-and-tables)
 - [Functions in policies](#functions-in-policies)
 - [Writes and DDL](#writes-and-ddl)
 - [Closing the other paths to the data](#closing-the-other-paths-to-the-data)
@@ -254,9 +255,9 @@ SELECT * FROM employees;
 
 ## Installation
 
-The extension builds against [altertable-ai/duckdb](https://github.com/altertable-ai/duckdb), a DuckDB v2.0 fork
-(branch `altertable-v2.0-cyanoptera`), and [altertable-ai/ducklake](https://github.com/altertable-ai/ducklake). It is
-not distributed as a community extension: build it from source.
+The extension builds against stock, unpatched [DuckDB v2.0.1](https://github.com/duckdb/duckdb/releases/tag/v2.0.1)
+and [DuckLake](https://github.com/duckdb/ducklake) (branch `v2.0-cyanoptera`), both from upstream: it needs no fork of
+either. It is not distributed as a community extension: build it from source.
 
 ### Building from source
 
@@ -285,8 +286,9 @@ LOAD './build/release/extension/ducklake/ducklake.duckdb_extension';
 LOAD './build/release/extension/access_policies/access_policies.duckdb_extension';
 ```
 
-The `duckdb` submodule is pinned to the `altertable-v2.0-cyanoptera` branch, `extension-ci-tools` to a commit that
-builds it, and `ducklake` to a commit that builds against it. `extension_config.cmake` builds DuckLake (and `parquet`,
+The `duckdb` submodule is pinned to the `v2.0.1` release tag of [duckdb/duckdb](https://github.com/duckdb/duckdb),
+`ducklake` to a commit of [duckdb/ducklake](https://github.com/duckdb/ducklake)'s `v2.0-cyanoptera` branch that builds
+against it, and `extension-ci-tools` to a commit that builds them. `extension_config.cmake` builds DuckLake (and `parquet`,
 `json`, `icu`) with the extension, so tests can `require ducklake`.
 
 ## How a host uses it
@@ -305,7 +307,16 @@ admin's, the one that writes the tags) keep working as usual in the same databas
 policies and isn't restricted either.
 
 The extension only closes the paths to data that it protects. Lock down the rest of the process on the host side,
-with `enable_external_access`, `allowed_directories` and `lock_configuration`.
+with `enable_external_access`, `allowed_directories` and `lock_configuration`. Two more things are the host's:
+
+- **Check that `SET access_policies` succeeded** before handing the connection over. A value that is refused (invalid
+  JSON, an unknown key, a `visible` that hides the current schema) leaves the connection without policies, which is a
+  connection that is not restricted at all.
+- **Turn off `autoinstall_known_extensions` and `autoload_known_extensions`** (before `lock_configuration`) unless
+  the principal may load extensions: `LOAD` is refused once policies are set, but DuckDB loads a known extension by
+  itself when a statement names one of its functions, settings or file types (`FROM 'https://...'`, `sqlite_scan`,
+  `start_ui()`), and installs it first when auto-install is on. The functions of an extension loaded that way are
+  refused like any table function the extension doesn't know, but its code runs in the process.
 
 ## The `access_policies` setting
 
@@ -363,12 +374,15 @@ with `enable_external_access`, `allowed_directories` and `lock_configuration`.
 | `attributes` | object of strings, optional | returned by `access_policies_attribute(name)` |
 | `masks` | list, optional | each with a `name`, one selector (`tag` or `columns`), and optional `by_type` (object of SQL expressions keyed by type id) and `default` (SQL expression, `NULL` when missing) |
 | `row_filters` | list, optional | each with a `name`, one selector (`tag` or `tables`), and a `filter` (SQL condition) |
+| `visible` | list, optional | the catalogs, schemas and tables the connection sees, each entry with one selector (`catalogs`, `schemas`, `tables` or `tag`); everything else behaves as if it didn't exist (see [hiding catalogs, schemas and tables](#hiding-catalogs-schemas-and-tables)) |
 
 | Selector | Form | Selects |
 |---|---|---|
 | `tag` | `{"name": n}` or `{"name": n, "value": v}` | DuckLake columns (masks) or tables (row filters) with that tag |
 | `columns` | `["catalog.schema.table.column", ...]` | columns by name, in any catalog (masks) |
-| `tables` | `["catalog.schema.table", ...]` | tables by name, in any catalog (row filters) |
+| `tables` | `["catalog.schema.table", ...]` | tables by name, in any catalog (row filters); any entry of a schema by name: table, view, macro, sequence, type (`visible`) |
+| `catalogs` | `["catalog", ...]` | catalogs by name, and everything in them (`visible`) |
+| `schemas` | `["catalog.schema", ...]` | schemas by name, and everything in them (`visible`) |
 
 Names in `columns` and `tables` are quoted like SQL identifiers when needed.
 
@@ -507,6 +521,164 @@ and types resolve to built-in ones only, so a macro the user creates can't stand
 `WITH`, table functions, sampling, parameters and the functions described in
 [functions in policies](#functions-in-policies) are refused, also in `AT (...)`.
 
+## Hiding catalogs, schemas and tables
+
+`visible` is an allow-list, as in Snowflake and Databricks: the connection sees what it lists, and everything else
+behaves as if it didn't exist, with the errors DuckDB raises for missing objects.
+
+```json
+{
+  "visible": [
+    {"catalogs": ["memory"]},
+    {"schemas": ["lake.sales"]},
+    {"tables": ["lake.main.customers", "lake.main.orders_view"]},
+    {"tag": {"name": "domain", "value": "sales"}}
+  ]
+}
+```
+
+- **What is visible**: a listed catalog and everything in it; a listed schema, everything in it, and its catalog (not
+  the catalog's other schemas); a listed or tagged table, and its schema and catalog (not their other entries). The
+  `system` and `temp` catalogs are always visible: built-in functions, and what the session creates in `temp`. A schema
+  is *fully visible* when it or its catalog is listed, and *partly visible* when it is only the parent of listed or
+  tagged tables. A schema nested in another one is visible only when its catalog is listed.
+- **`visible` alone is a policy**: the connection is restricted, as with masks or row filters. Without `visible`,
+  everything is visible.
+- **A DuckLake table is visible for what it is now**, as policies apply to it: by its name and its tags at the latest
+  snapshot, not by the name it has in the snapshot read. A read `AT (VERSION => n)` or `AT (TIMESTAMP => ...)`, or in a
+  transaction that started earlier, of a name that was then a table renamed since fails as for a missing table when
+  that table is not visible now (when another connection renamed a hidden table and gave its name to a visible one).
+  A visible table is still read at a snapshot where it has its name.
+- **Hidden objects fail as missing ones**: every name the connection resolves (tables, views, macros, functions of a
+  schema, sequences, types, schemas) is checked, and a hidden object raises exactly DuckDB's error for a missing one,
+  with the name as written and its position. A table in a hidden schema or catalog gets DuckDB's
+  `Table with name "x.y.t" does not exist because schema "x.y" does not exist.`
+- **No suggestions**: catalog errors carry no `Did you mean ...?` (DuckDB looks for similar names in every schema,
+  hidden ones included), whether the name is visible or not.
+- **Listings list visible objects only**: `duckdb_databases`, `duckdb_schemas`, `duckdb_tables`, `duckdb_views`,
+  `duckdb_columns`, `duckdb_indexes`, `duckdb_constraints`, `duckdb_sequences`, `duckdb_types`, `duckdb_functions`,
+  `duckdb_triggers`, `duckdb_dependencies` and what is built on them (`information_schema`, `SHOW TABLES`,
+  `SHOW DATABASES`) keep a row only when every object it names is visible, inside a secure view. `duckdb_functions`
+  names schemas without their parents: where a hidden schema nested in another has the name of a visible schema, the
+  functions of the visible one are listed but for those that have the name of a function of the hidden one. Table
+  functions that take a name (`pragma_table_info`, `pragma_show`) or a catalog (`ducklake_settings`, `pragma_metadata_info`, ...) fail
+  on a hidden one as on a missing one; `ducklake_snapshots` and `ducklake_options` need the whole catalog to be
+  visible, as they name schemas and tables; `duckdb_types` gives the oids of built-in types over the visible rows,
+  as it would if the hidden catalogs didn't exist; those that would
+  tell about hidden objects (`duckdb_approx_database_count`, `duckdb_temporary_files`, `duckdb_external_file_cache`,
+  `duckdb_secrets`) are refused. `access_policies_function_rules()` lists how `visible` applies to each table function
+  (`visible_rule`).
+- **Policies still read hidden tables**: masks and row filters are bound on their own, so a filter keeps reading a
+  hidden ACL table. A view of the host that reads a hidden table fails when used, as if the table had been dropped.
+- **DDL**: creating in a hidden schema or catalog fails as in a missing one. Creating (a table, view, macro, sequence,
+  type, index), and renaming, in a partly visible schema is refused, since the new object would be hidden from its own
+  creator; so is `CREATE SCHEMA` in a catalog that is not listed. In a fully visible schema and in `temp`, DDL works and
+  the new object is visible. The definitions of views and tables (their queries, column types, defaults, checks,
+  generated columns and foreign keys) fail on hidden names as on missing ones, whatever else is wrong in the
+  definition; a hidden name in a part that DuckDB doesn't bind (a CTE that isn't used, a view `WITH (defer_binding)`)
+  is stored as it is written, as a missing one is, and so is one in the body of a macro, which DuckDB keeps when a
+  function it calls is missing: the view or the macro fails when it is used, at the same position.
+  `DROP ... CASCADE` is refused unless
+  the catalog is listed, as it could drop objects that are not visible. `CREATE MACRO` is refused when
+  `enable_macro_dependencies` is on, as DuckDB then binds its body without the check. The types, defaults and `USING`
+  conversions of `ALTER TABLE` fail on hidden names as on missing ones, and `ALTER ... IF EXISTS` of a hidden object
+  does nothing, as for a missing one. What DuckDB looks up only when the statement runs fails then on a hidden name
+  as on a missing one (the owner of `ALTER SEQUENCE ... OWNED BY`, the schema of `DROP SCHEMA` and `ALTER SCHEMA`,
+  the parents of a new schema, what `ALTER TABLE` adds): `EXPLAIN` plans the statement, and `EXPLAIN ANALYZE` fails.
+  `DROP TRIGGER` is refused for any table, hidden or not.
+- **Dependencies on hidden objects are refused, not named**: DuckDB's error for a `DROP` or `ALTER` of an object that
+  another object depends on names that object, so a `DROP` or `ALTER` of a visible object that a hidden one depends on
+  (a sequence in the default of a hidden table, a type of its column, a table it references) is refused instead.
+  DuckDB's error for a `DROP SCHEMA` of a schema that isn't empty names an entry in it, so a `DROP SCHEMA` of a schema
+  with a hidden entry (a partly visible schema, or one with a nested schema) is refused too.
+  `DELETE` and `UPDATE` of a table that a foreign key links to a hidden table are refused too, since the foreign key
+  check would tell about its rows; `INSERT` into the referenced table is allowed. The refusal itself tells that some
+  hidden object depends on the visible one.
+- **The current schema stays visible**: `USE`, `SET schema` and `SET search_path` fail on a hidden catalog or schema
+  as on a missing one, and `SET access_policies` with a `visible` that hides the connection's current schema or an
+  entry of its search path is refused. A host that sets `visible` on a fresh connection whose current schema is
+  `memory.main` and doesn't list it runs `USE` first. `RESET schema` and `RESET search_path` are refused when the
+  default schema they would go back to is hidden.
+- **Types named in strings**: the types that functions take as strings (`columns`, `types` and `hive_types` of
+  `read_csv`, `columns` of `read_json`, the structure of `json_transform` and `from_json`, `schema` of
+  `read_parquet`, `SHREDDING` of `COPY`, `to_aggregate_state`, ...) fail on a hidden type as on a missing one, at the
+  same position, since every one of them goes through DuckDB's parser of type strings, which the extension wraps.
+  `make_type('name')`, which looks the type up by name on its own, is checked the same way.
+- **Sequences named in strings**: `nextval`, `currval` and `setval` check the sequence they are given wherever DuckDB
+  binds the call, also where it uses a binder of its own (a parameter of `EXECUTE`, an argument of a `PRAGMA`, the
+  expression of an index): a hidden sequence fails as a missing one there too, and is neither read nor advanced.
+- **A catalog and a schema of the same name**: DuckDB fails on `x.t` as ambiguous when `x` is both an attached catalog
+  and a schema, and takes `x` for the catalog in `x.s.t`. When only one of the two is visible the name resolves to it
+  (`x.s.t` is the table of the schema `s` nested in the schema `x` when the catalog `x` is hidden), and when neither
+  is it fails as for a missing schema, so the error doesn't tell that the hidden one exists. This holds for tables,
+  functions, types (also in strings and in `make_type`), the sequences of `nextval`, `currval` and `setval`, the
+  tables that `pragma_table_info`, `query` and `query_table` take as strings, the targets of `CREATE`, `ALTER`,
+  `DROP`, `INSERT`, `UPDATE`, `DELETE` and `COPY`, `USE`, `SET schema` and `SET search_path` (`USE x` is the
+  visible catalog `x` when the schema `x` is hidden), prepared statements and the bodies of macros. See below for
+  the two cases left.
+- **Hidden names are replaced by names that can't be guessed**: the name of a missing object that stands for a hidden
+  one while DuckDB binds the statement has 128 random bits, drawn for each name, so a statement can neither write
+  that name itself nor create a temporary object that has it.
+- **Refused writes don't name the policies**: a write to a protected table is refused with
+  `is refused: policies protect the table`, without the names of the masks and row filters.
+- **The policies are not readable**: `current_setting('access_policies')`, `SHOW access_policies` and
+  `duckdb_settings()` behave as for a setting that doesn't exist, since the policies name the objects that row filters
+  read and that `visible` lists. `EXPLAIN` shows which kinds of policies apply to a table, without their names. The
+  host reads the value from its own connection; `access_policies_principal()` and `access_policies_attribute()` keep
+  working.
+- **Errors of the extension don't name hidden catalogs**: a path in the data of a hidden DuckLake catalog is refused
+  as `in the data of an attached DuckLake catalog`.
+
+What `visible` doesn't hide:
+
+- **Definitions of visible objects show the names they use**: the SQL of a visible view (`duckdb_views().sql`), the
+  body of a macro, a `REFERENCES` clause, a default (`nextval('seq')`), a check, the type of a column. List only
+  objects whose definitions name visible objects.
+- **An unqualified name that resolves to a hidden object** earlier on the search path fails, instead of falling
+  through to a visible object of the same name later on the path.
+- **The labels of a hidden enum that a visible view or macro of the host pivots on**: DuckDB looks the enum of
+  `PIVOT ... IN <enum>` up by its name, outside the lookups that the extension hides entries from. A statement of the
+  session that names a hidden enum there fails as for a missing one, but a view or a table macro of the host that
+  does so is bound by DuckDB on its own, and the labels of the enum are its columns.
+- **The order of the keys of some JSON errors**: with `errors_as_json`, the error of a hidden name that a table
+  function looks up and locates on its own call (`PRAGMA table_info('t')`, `query('DESCRIBE t')`) has the keys of
+  the error of a missing one, with the same values, but writes `location` before `position`.
+- **Estimates of visible tables** (`estimated_size`, the cardinalities of `EXPLAIN`) are unchanged.
+- **Oids**: the oids of visible objects (`database_oid`, `schema_oid`, `table_oid`, ...) are DuckDB's, so the gaps
+  between them tell that objects were created that the connection doesn't see.
+- **Memory and storage of the process**: `duckdb_memory()` and the `memory_usage` of `pragma_database_size()` count
+  the memory of every catalog, hidden ones included.
+- **Timing**: a statement on hidden objects doesn't take the time it would take on missing ones.
+- **The arguments of a PRAGMA**: DuckDB binds and evaluates them before any extension sees the statement, so a hidden
+  scalar macro or type named there is found, and its value on constants can show in the result or the error
+  (`PRAGMA table_info(lake.private.m('x'))`). The error of a missing macro or type named there keeps DuckDB's
+  suggestions, which can name a hidden macro, type or catalog (`PRAGMA table_info(1::lake.private.moo)` suggests
+  `mood`). PRAGMA values can't contain subqueries, so no table is read this way, and sequences are checked there
+  (see above). Don't rely on `visible` to keep the names and definitions of macros and types secret from a session
+  that can run a PRAGMA with arguments that aren't constants; a host can refuse those.
+- **A catalog and a schema of the same name, in two places**: DuckDB resolves `x.t`, where `x` can be a schema or a
+  catalog, with a lookup of attached databases that no extension can intercept (`Binder::BindSchemaOrCatalog`), and
+  fails with `Ambiguous reference to catalog or schema "x"` when both exist. The extension rewrites such names before
+  DuckDB binds them (see above), except where it can't: in the definition of a view, since DuckDB removes the catalog
+  of the view from the names of its definition (`CREATE VIEW memory.s.v AS SELECT * FROM x.t`, and reading a view of
+  the host defined that way; with `x.s.t` there, the table is looked up in the hidden catalog `x` and fails as the
+  table of a missing schema, also where the visible schema `x.s` has a table `t`), and in `SHOW TABLES FROM x` when
+  the catalog `x` is visible and the schema `x` is hidden. There the
+  error tells that a catalog or a schema `x` exists that the connection doesn't see (not what is in it). Don't give
+  a hidden catalog the name of a schema, or a hidden schema the name of a catalog.
+- **What the connection handle does outside SQL**: the extension checks statements. The calls of DuckDB's client APIs
+  that read the catalog without a statement (`duckdb_table_description_create` and `duckdb_appender_create` of the C
+  API, `Connection::TableInfo` and `Appender` of the C++ API, and what client libraries build on them) find hidden
+  tables and give their columns; the rows an appender adds to a protected table are refused when it flushes. Hand the
+  principal a way to run SQL, never the connection handle itself.
+- **Side channels of DuckLake**: `ducklake_current_snapshot()` gives the id of the latest snapshot, which counts the
+  commits to hidden tables too. A path inside the file of a hidden attached database is refused (`in the file of an
+  attached database`), where a path that doesn't exist is just not found: it tells that the file is attached, which a
+  principal who can name the file's path mostly knows.
+- **Metadata that can't be read**: a transaction that changed the schema of a DuckLake catalog can't read its metadata
+  until it commits (see the limitations below), so in a catalog that is not listed whole, the tables and views that
+  `visible` selects by tag or by name are hidden until then, except in fully visible schemas.
+
 ## Functions in policies
 
 A policy must give the same result for the same row whatever the session does, so its SQL can't call a built-in
@@ -535,6 +707,9 @@ VALUES (5, 'Eve Moreau', 'eve@mail.fr', NULL, 'FR', 'free');
 -- Permission Error: access_policies: INSERT on table lake.main.customers is
 -- refused: the table is protected by "pii", "own_country"
 ```
+
+With `visible`, where the policies are not readable, the refusal doesn't name them
+(`is refused: policies protect the table`).
 
 Refused on it: `INSERT` (also `BY NAME` and `ON CONFLICT`), `UPDATE`, `DELETE`, `MERGE`, `TRUNCATE`, `COPY ... FROM`,
 every `ALTER TABLE` (renames included), `COMMENT ON` (also of its indexes), `CREATE INDEX`, `DROP` (also `IF EXISTS`,
@@ -579,8 +754,10 @@ In a session with at least one policy (a session with `{}` is not restricted):
   checked, or refused; a function the extension doesn't know (one that a later version of DuckDB or another extension
   adds) is refused. Scalar functions are allowed, except the ones listed as refused: `json_serialize_plan`, since with
   `optimize := true` it returns the optimized plan inside the boundary of protected tables, which statistics over every
-  row (hidden ones included) shape. `SELECT * FROM access_policies_function_rules()` lists the classification and the
-  reason for each refusal.
+  row (hidden ones included) shape; and, with `visible`, `index_key`, which looks up the table it is given on its own
+  and tells whether it exists, with the names of its indexes. `SELECT * FROM access_policies_function_rules()` lists
+  the classification and the reason for each refusal. The scalar functions of the build were each reviewed for such
+  lookups: the tests fail on one that wasn't (see [docs/UPDATING.md](docs/UPDATING.md)).
 - **Settings**: a session with policies can only change the settings known to leave the policies unchanged, and only
   for itself (`SET SESSION`, or settings that are per session by default): `schema` and `search_path` (`USE`),
   `enable_optimizer`, progress bar, profiling (`profiling_output` is checked like a file path), `errors_as_json` and
@@ -609,7 +786,7 @@ Every function that DuckLake registers, and how the extension handles it:
 | `ducklake_snapshots` | table | allowed: snapshot ids, times, authors and the names of changed objects |
 | `ducklake_current_snapshot`, `ducklake_last_committed_snapshot` | table | allowed: a snapshot id |
 | `ducklake_settings` | table | allowed: catalog type and data path (the data path itself stays closed) |
-| `ducklake_options` | table | allowed: the catalog's options |
+| `ducklake_options` | table | allowed: the catalog's options; with `visible`, only when the whole catalog is visible, as it names the schemas and tables that options are set for |
 | `ducklake_set_commit_message` | table | allowed: sets the message of the transaction's next commit |
 | `ducklake_scan` | table | refused: reads table rows without the policies |
 | `ducklake_table_insertions`, `ducklake_table_deletions` | table | refused: rows of the table's change history |
@@ -696,6 +873,9 @@ EXPLAIN SELECT name, email FROM lake.customers WHERE id = 3;
 ╰──────────────────────────────────────────────────────────────────────────────────────────╯
 ```
 
+With `visible`, the boundary names the table and the kinds of policies that apply, not their names
+(`access_policies: lake.main.customers (row filters; masks on email)`): the policies are not readable.
+
 ## Performance
 
 - **No overhead without policies.** A connection that hasn't set `access_policies`, or set it to `{}`, runs no extra
@@ -709,6 +889,9 @@ EXPLAIN SELECT name, email FROM lake.customers WHERE id = 3;
   the boundary, the pushed filters show on the boundary.
 - **Statistics of tables with row filters don't cross the boundary**, so they can't leak through `stats()` or through
   plans. For a table that only masks protect, only the statistics of the masked values do.
+- **`visible` costs a copy of each statement**, taken to locate the errors of hidden names, and reads the tags of each
+  DuckLake catalog at most once per statement, when a `tag` selector applies to it. A statement that fails on a
+  catalog name is bound a second time, to raise DuckDB's error without suggestions.
 - **Only the columns used are read.** A filtered table's scan is given every column, so that filters can use any of
   them; the optimizer removes the ones that neither the filters nor the query use (with the optimizer off, every
   column is read).
@@ -734,6 +917,12 @@ A connection with policies runs, for each statement:
 A policy can match a catalog when it has a `tag` selector (any DuckLake catalog), or when its `columns` or `tables`
 selector names that catalog. With only `columns` and `tables` selectors, catalogs they don't name are never queried.
 
+With `visible`, a statement also runs one **entries query** per DuckLake catalog that is partly visible or that a
+`tag` selector can select from, the first time it resolves a name or lists objects in it: the tables and views the
+transaction sees, with their names and tags at the latest snapshot. A read `AT (...)` of a table that is not in a fully
+visible schema runs one more tags query for it, when its name is resolved. Catalogs listed whole are never queried for
+`visible`.
+
 The tags query is one SQL statement over the metadata tables of the catalog (`ducklake_snapshot`, `ducklake_schema`,
 `ducklake_table`, `ducklake_column`, `ducklake_tag` and `ducklake_column_tag`). On a metadata catalog stored in a local
 DuckDB file, it adds about 13 ms to each statement that reads a DuckLake table, whether a tag matches or not. That
@@ -753,14 +942,15 @@ The query fails rather than returning unprotected data when:
 - a mask fails when it runs (without the message of the error either);
 - two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a
-  table or column that was dropped since), or the transaction changed the schema of the DuckLake catalog;
+  table or column that was dropped since), or the transaction changed the schema of the DuckLake catalog; with
+  `visible`, the tables and views that can't be told apart are hidden;
 - a query shape can't be checked (a `COPY` path that isn't constant, a `DROP` of an entry kind the extension doesn't
   know).
 
 ## Limitations
 
-- **The policies are visible to the session**: `current_setting('access_policies')` returns the JSON, including the
-  mask expressions. Don't put secrets in them.
+- **The policies are visible to the session** unless it has `visible`: `current_setting('access_policies')` returns
+  the JSON, including the mask expressions. Don't put secrets in them.
 - **Only the data files and database files are closed.** Other files stay readable and writable; use
   `enable_external_access`, `allowed_directories` and `lock_configuration` on the host side for those.
 - **Masks and filters can only call built-in functions**, not macros or functions of other catalogs, and not those
@@ -809,6 +999,7 @@ SDKROOT=$(xcrun --show-sdk-path) make tidy-check
 
 Tests are [sqllogictest](https://duckdb.org/dev/sqllogictest/intro.html) files in `test/sql/`. `make test` runs each
 of them twice: as is, then with `test/configs/optimizer_off.json`, which turns the optimizer off on every connection.
+`test/sql/setup/visibility.test_template` creates the objects and the connection of the `visible` tests.
 `test/sql/setup/ducklake_users.test_template` attaches a DuckLake catalog and prepares statements that tag and untag
 columns by writing to its metadata tables.
 
@@ -824,6 +1015,18 @@ columns by writing to its metadata tables.
 | `h_snapshots.test` | tables resolved at the snapshot the transaction reads, renames, time zones of `AT (TIMESTAMP)` |
 | `i_time_travel.test` | `AT (TIMESTAMP)` reads refused when the snapshot DuckLake reads can't be told |
 | `j_metadata_connection.test` | macros, global settings and secrets don't change how the metadata is read |
+| `k_visibility.test` | `visible`: validation, visible objects working, policies reading hidden tables |
+| `k_visibility_lookups.test` | `visible`: every way to name a hidden object fails as for a missing one (each hidden case next to the same missing case), without suggestions |
+| `k_visibility_listings.test` | `visible`: catalog listings, table functions, the policies' own setting |
+| `k_visibility_ddl.test` | `visible`: DDL in hidden, partly visible and visible schemas, view and table definitions, `ALTER` |
+| `k_visibility_session.test` | `visible`: `USE`, `SET schema`, `SET search_path`, `RESET` |
+| `k_visibility_paths.test` | `visible`: names resolved only once bound (computed strings, macro parameters, types in strings), objects of the host that use hidden ones, listings however reached, plans, profiles and JSON errors |
+| `k_visibility_names.test` | `visible`: what only looks like a hidden name keeps working (CTEs, aliases, fields, strings), no suggestions, statements on hidden catalogs, a catalog and a schema of the same name, replacement names that can't be guessed, `make_type` |
+| `k_visibility_selectors.test` | `visible`: `tables` selecting any kind of entry, objects created and renamed later, catalogs attached later, `system` and `temp` |
+| `k_visibility_errors.test` | `visible`: statements with other errors too fail as they would without the hidden objects |
+| `k_visibility_other_lookups.test` | `visible`: the lookups that the binder of the statement doesn't make: sequences in the parameters of `EXECUTE`, the arguments of `PRAGMA` and index expressions, `index_key`, the owner of `ALTER SEQUENCE ... OWNED BY`; every scalar function of the build is on the reviewed list |
+| `k_visibility_writes.test` | `visible`: writes and DDL whose policies or dependents are hidden, `DROP SCHEMA` of a schema with hidden entries |
+| `l_visibility_ducklake.test` | `visible` on DuckLake catalogs: tag selectors, DuckLake functions, transactions, data files, time travel and transactions to a table renamed since |
 
 ### Layout
 

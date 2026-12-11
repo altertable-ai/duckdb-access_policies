@@ -5,14 +5,20 @@
 #include "plan_protection.hpp"
 #include "session_state.hpp"
 #include "statement_guard.hpp"
+#include "visibility_guard.hpp"
 
 namespace duckdb {
 
 void PolicyEnforcement::PreBind(PlannerExtensionInput &input, SQLStatement &statement) {
+	// with `visible`, the rebind after an error raises the error kept for it
+	AccessPoliciesState::ThrowPendingError(input.context);
 	auto enforcement = AccessPoliciesState::Enforcement(input.context);
-	if (enforcement) {
-		StatementGuard::CheckStatement(*enforcement, statement);
+	if (!enforcement) {
+		return;
 	}
+	// first, so that the checks see the names of missing objects where the statement names hidden ones
+	VisibilityGuard::PreBind(*enforcement, input.binder, statement);
+	StatementGuard::CheckStatement(*enforcement, statement);
 }
 
 void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &statement) {
@@ -27,6 +33,7 @@ void PolicyEnforcement::PostBind(PlannerExtensionInput &input, BoundStatement &s
 		return;
 	}
 	PlanProtection(*enforcement, input.binder).Enforce(root);
+	VisibilityGuard::PostBind(*enforcement, input.binder, *root);
 
 	if (root->type == LogicalOperatorType::LOGICAL_EXPLAIN) {
 		auto &explain = root->Cast<LogicalExplain>();

@@ -29,12 +29,25 @@ set(EXTENSION_SOURCES
     src/enforcement/policy_guard.cpp
     src/enforcement/policy_resolver.cpp
     src/enforcement/session_state.cpp
+    src/enforcement/hidden_lookups.cpp
+    src/enforcement/hidden_names.cpp
+    src/enforcement/hidden_renames.cpp
+    src/enforcement/own_setting.cpp
+    src/enforcement/statement_names.cpp
+    src/enforcement/type_oids.cpp
+    src/enforcement/type_strings.cpp
+    src/enforcement/upstream_compat.cpp
+    src/enforcement/visibility.cpp
+    src/enforcement/visibility_guard.cpp
     src/extension/access_policies_extension.cpp
     src/functions/policy_functions.cpp
     src/guards/function_rules.cpp
     src/guards/setting_rules.cpp
     src/guards/path_guard.cpp
-    src/guards/statement_guard.cpp)
+    src/guards/session_path.cpp
+    src/guards/statement_guard.cpp
+    src/guards/visibility_rules.cpp
+    src/guards/visible_ddl.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

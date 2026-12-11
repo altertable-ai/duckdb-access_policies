@@ -7,6 +7,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/database_manager.hpp"
 #include "ducklake_metadata.hpp"
+#include "visibility.hpp"
 #include "policy_errors.hpp"
 
 #ifndef _WIN32
@@ -196,7 +197,7 @@ private:
 //===--------------------------------------------------------------------===//
 // Closed paths
 //===--------------------------------------------------------------------===//
-static vector<ClosedPath> GetClosedPaths(ClientContext &context) {
+static vector<ClosedPath> GetClosedPaths(ClientContext &context, Visibility &visibility) {
 	vector<ClosedPath> result;
 	auto &fs = FileSystem::GetFileSystem(context);
 	auto &db_manager = DatabaseManager::Get(context);
@@ -214,8 +215,11 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context) {
 		if (database->IsSystem() || !DuckLakeMetadata::IsDuckLake(database->GetCatalog())) {
 			continue;
 		}
-		auto description =
-		    StringUtil::Format("the data of DuckLake catalog \"%s\"", database->GetName().GetIdentifierName());
+		auto name = database->GetName().GetIdentifierName();
+		// a catalog that is not visible is not named
+		auto description = visibility.CatalogVisible(name)
+		                       ? StringUtil::Format("the data of DuckLake catalog \"%s\"", name)
+		                       : string("the data of an attached DuckLake catalog");
 		for (auto &data_path : DuckLakeMetadata::GetDataPaths(context, *database)) {
 			// a relative data path may be resolved against the directory of the metadata as well
 			for (auto &normalized : Normalize(context, data_path, database_directories)) {
@@ -232,12 +236,13 @@ static vector<ClosedPath> GetClosedPaths(ClientContext &context) {
 	return result;
 }
 
-PathGuard::PathGuard(ClientContext &context_p) : context(context_p) {
+PathGuard::PathGuard(ClientContext &context_p, Visibility &visibility_p)
+    : context(context_p), visibility(visibility_p) {
 }
 
 const vector<ClosedPath> &PathGuard::ClosedPaths() {
 	if (!closed) {
-		closed = GetClosedPaths(context);
+		closed = GetClosedPaths(context, visibility);
 	}
 	return *closed;
 }

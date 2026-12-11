@@ -2,8 +2,8 @@
 # Builds the extension against the pinned submodules (DuckDB, DuckLake, extension-ci-tools), runs the tests with the
 # optimizer on and off, and runs the format and tidy checks.
 #
-# The reusable workflows of extension-ci-tools build DuckDB from duckdb/duckdb at a release tag, so they can't build
-# against the DuckDB fork that the `duckdb` submodule pins: this workflow builds from the submodules instead.
+# The `duckdb` submodule pins stock DuckDB (a release tag of duckdb/duckdb) and `ducklake` a commit of duckdb/ducklake:
+# this workflow builds from the submodules, so that CI builds exactly the commits they pin.
 #
 name: Build, test and check
 on:

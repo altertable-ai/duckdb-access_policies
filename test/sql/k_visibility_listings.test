@@ -1,0 +1,192 @@
+# name: test/sql/k_visibility_listings.test
+# description: K. `visible`: catalog listings and table functions only show visible objects
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K4: catalog listings only show visible objects
+query III con_v
+SELECT database_name, schema_name, table_name FROM duckdb_tables() ORDER BY ALL
+----
+memory	main	customers
+memory	vis	ok
+
+query III con_v
+SELECT database_name, schema_name, view_name FROM duckdb_views() WHERE NOT internal ORDER BY ALL
+----
+memory	main	v_secret
+
+query II con_v
+SELECT database_name, schema_name FROM duckdb_schemas() WHERE NOT internal ORDER BY ALL
+----
+memory	vis
+
+query I con_v
+SELECT database_name FROM duckdb_databases() ORDER BY ALL
+----
+memory
+system
+temp
+
+query III con_v
+SELECT table_catalog, table_schema, table_name FROM information_schema.tables ORDER BY ALL
+----
+memory	main	customers
+memory	main	v_secret
+memory	vis	ok
+
+query I con_v
+SELECT DISTINCT table_name FROM duckdb_columns() WHERE database_name = 'memory' ORDER BY ALL
+----
+customers
+ok
+v_secret
+
+query III con_v
+SELECT database, schema, name FROM (SHOW ALL TABLES) ORDER BY ALL
+----
+memory	main	customers
+memory	main	v_secret
+memory	vis	ok
+
+query I con_v
+SELECT count(*) FROM duckdb_tables()
+----
+2
+
+query I con_v
+SELECT count(*) FROM duckdb_functions() WHERE function_name = 'm'
+----
+0
+
+# the expected rows are those of stock DuckDB where the hidden objects were never created
+query IIII con_v
+SELECT database_name, schema_name, index_name, table_name FROM duckdb_indexes() ORDER BY ALL
+----
+memory	vis	ok_a	ok
+
+query III con_v
+SELECT database_name, schema_name, sequence_name FROM duckdb_sequences() ORDER BY ALL
+----
+memory	vis	ok_seq
+
+query III con_v
+SELECT database_name, schema_name, type_name FROM duckdb_types() WHERE NOT internal ORDER BY ALL
+----
+memory	vis	color
+
+# built-in types are listed in each catalog, and only in visible ones
+query I con_v
+SELECT DISTINCT database_name FROM duckdb_types() WHERE internal ORDER BY ALL
+----
+memory
+system
+temp
+
+query I con_v
+SELECT count(*) FROM duckdb_types() WHERE type_name = 'integer' AND database_name = 'memory'
+----
+1
+
+# the dependency of the index of memory.vis.ok, not those of memory.main.secret and memory.hid.vis
+query I con_v
+SELECT count(*) FROM duckdb_dependencies()
+----
+1
+
+query I con_v
+SELECT name FROM (SHOW TABLES) ORDER BY ALL
+----
+customers
+v_secret
+
+query I con_v
+SELECT database_name FROM (SHOW DATABASES) ORDER BY ALL
+----
+memory
+
+query I con_v
+SELECT database_name FROM pragma_database_size() ORDER BY ALL
+----
+memory
+
+# a schema nested in a hidden schema, and its tables, are hidden, though a visible schema has its name
+query II con_v
+SELECT schema_name, table_name FROM duckdb_tables() WHERE schema_name = 'vis' ORDER BY ALL
+----
+vis	ok
+
+query II con_v
+SELECT schema_name, parent_schema FROM duckdb_schemas() WHERE schema_name = 'vis' ORDER BY ALL
+----
+vis	NULL
+
+# a constraint that names a hidden table is hidden: here, the foreign key of a visible table
+statement ok con_fk
+SET access_policies = '{"visible": [{"tables": ["memory.main.fk_child"]}]}'
+
+query II con_fk
+SELECT table_name, constraint_type FROM duckdb_constraints() ORDER BY ALL
+----
+fk_child	CHECK
+
+query II
+SELECT table_name, constraint_type FROM duckdb_constraints() WHERE table_name LIKE 'fk_%' ORDER BY ALL
+----
+fk_child	CHECK
+fk_child	FOREIGN KEY
+fk_parent	NOT NULL
+fk_parent	PRIMARY KEY
+
+# listings that would tell about hidden objects are refused
+statement error con_v
+SELECT count(*) FROM duckdb_approx_database_count()
+----
+<REGEX>:Permission Error: access_policies: .*duckdb_approx_database_count.*
+
+statement error con_v
+SELECT * FROM duckdb_temporary_files()
+----
+<REGEX>:Permission Error: access_policies: .*duckdb_temporary_files.*
+
+# every table function that a connection with policies can call says how `visible` applies to it
+query I
+SELECT count(*) FROM access_policies_function_rules() WHERE allowed AND visible_rule IS NULL
+----
+0
+
+query II
+SELECT function_name, visible_rule FROM access_policies_function_rules()
+WHERE function_name IN ('duckdb_tables', 'pragma_table_info', 'ducklake_settings', 'duckdb_secrets', 'range')
+ORDER BY ALL
+----
+duckdb_secrets	refused
+duckdb_tables	listing
+ducklake_settings	catalog argument
+pragma_table_info	name argument
+range	unaffected
+
+# the catalog listings: a new one needs a rule that names its columns
+query I
+SELECT string_agg(function_name, ' ' ORDER BY function_name) FROM access_policies_function_rules()
+WHERE visible_rule = 'listing'
+----
+duckdb_columns duckdb_constraints duckdb_databases duckdb_dependencies duckdb_functions duckdb_indexes duckdb_schemas duckdb_sequences duckdb_tables duckdb_triggers duckdb_types duckdb_views pragma_database_size
+
+# every listing has the columns that its rule filters on in this version of DuckDB (a missing one is refused)
+foreach listing duckdb_columns duckdb_constraints duckdb_databases duckdb_dependencies duckdb_functions duckdb_indexes duckdb_schemas duckdb_sequences duckdb_tables duckdb_triggers duckdb_types duckdb_views pragma_database_size
+
+statement ok con_v
+SELECT * FROM ${listing}()
+
+endloop
+
+# an expression of the query that raises an error never runs on the rows of hidden objects
+query I con_v
+SELECT table_name FROM duckdb_tables() WHERE CASE WHEN table_name = 'secret' THEN error('found it') ELSE true END
+ORDER BY ALL
+----
+customers
+ok

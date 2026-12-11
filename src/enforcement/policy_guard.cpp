@@ -57,14 +57,8 @@ void GuardFunction(DataChunk &args, ExpressionState &state, Vector &result) {
 		guard.executor.ExecuteExpression(args, result);
 	} catch (std::exception &ex) {
 		ErrorData error(ex);
-		switch (error.Type()) {
-		case ExceptionType::INTERRUPT:
-		case ExceptionType::OUT_OF_MEMORY:
-		case ExceptionType::FATAL:
-		case ExceptionType::INTERNAL:
+		if (PolicyError::IsUnrecoverable(error)) {
 			throw;
-		default:
-			break;
 		}
 		auto &data = state.expr.Cast<BoundFunctionExpression>().BindInfo()->Cast<GuardData>();
 		if (std::find(data.messages.begin(), data.messages.end(), error.RawMessage()) != data.messages.end()) {

@@ -1,0 +1,379 @@
+# name: test/sql/k_visibility_ddl.test
+# description: K. `visible`: DDL on hidden, partly visible and visible schemas
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K5: DDL. Creating in a hidden schema or catalog fails as in a missing one, and so does a view, a macro or a table
+# whose definition names a hidden object (each hidden case follows a missing case; the expected errors are those of
+# stock DuckDB where the hidden objects were never created)
+statement error con_v
+CREATE TABLE memory.nosuch.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.hid.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE VIEW memory.nosuch.v AS SELECT 1
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE VIEW memory.hid.v AS SELECT 1
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE SCHEMA nosuchdb.s
+----
+<REGEX>:Catalog Error: "nosuchdb" is not a catalog or schema\n?
+
+statement error con_v
+CREATE SCHEMA hiddendb.s
+----
+<REGEX>:Catalog Error: "hiddendb" is not a catalog or schema\n?
+
+statement error con_v
+CREATE VIEW memory.vis.v2 AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: CREATE VIEW memory\.vis\.v2 AS SELECT \* FROM memory\.main\.nosuch\n                                                   \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE VIEW memory.vis.v2 AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE VIEW memory\.vis\.v2 AS SELECT \* FROM memory\.main\.secret\n                                                   \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE MACRO memory.vis.mm() AS TABLE SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: CREATE MACRO memory\.vis\.mm\(\) AS TABLE SELECT \* FROM memory\.main\.nosuch\n                                                            \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE MACRO memory.vis.mm() AS TABLE SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE MACRO memory\.vis\.mm\(\) AS TABLE SELECT \* FROM memory\.main\.secret\n                                                            \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE MACRO memory.vis.mm(x) AS (SELECT count(*) FROM memory.main.nosuch)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: CREATE MACRO memory\.vis\.mm\(x\) AS \(SELECT count\(\*\) FROM memory\.main\.nosuch\)\n                                                               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE MACRO memory.vis.mm(x) AS (SELECT count(*) FROM memory.main.secret)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE MACRO memory\.vis\.mm\(x\) AS \(SELECT count\(\*\) FROM memory\.main\.secret\)\n                                                               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE MACRO memory.vis.mm(x) AS memory.main.nosuch_macro(x)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: CREATE MACRO memory\.vis\.mm\(x\) AS memory\.main\.nosuch_macro\(x\)\n                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE MACRO memory.vis.mm(x) AS memory.main.secret_macro(x)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: CREATE MACRO memory\.vis\.mm\(x\) AS memory\.main\.secret_macro\(x\)\n                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TEMP VIEW tv AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: CREATE TEMP VIEW tv AS SELECT \* FROM memory\.main\.nosuch\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TEMP VIEW tv AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE TEMP VIEW tv AS SELECT \* FROM memory\.main\.secret\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3 AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t3 AS SELECT \* FROM memory\.main\.nosuch\n                                                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3 AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t3 AS SELECT \* FROM memory\.main\.secret\n                                                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t4(x INTEGER DEFAULT nextval('memory.main.nosuch_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t4(x INTEGER DEFAULT nextval('memory.main.secret_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t5(x memory.main.nosuch_type)
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t5\(x memory\.main\.nosuch_type\)\n                                     \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t5(x memory.main.secret_type)
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t5\(x memory\.main\.secret_type\)\n                                     \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t6(x INTEGER CHECK (x < memory.main.nosuch_macro(1)))
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t6\(x INTEGER CHECK \(x < memory\.main\.nosuch_macro\(1\)\)\)\n                                                        \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t6(x INTEGER CHECK (x < memory.main.secret_macro(1)))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t6\(x INTEGER CHECK \(x < memory\.main\.secret_macro\(1\)\)\)\n                                                        \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE INDEX i ON memory.main.nosuch(id)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE INDEX i ON memory.main.secret(id)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+CREATE SCHEMA memory.nosuch.s
+----
+<REGEX>:Catalog Error: "nosuch" is not a catalog or schema\n?
+
+statement error con_v
+CREATE SCHEMA memory.hid.s
+----
+<REGEX>:Catalog Error: "hid" is not a catalog or schema\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t7(x INTEGER, y AS (memory.main.nosuch_macro(x)))
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t7\(x INTEGER, y AS \(memory\.main\.nosuch_macro\(x\)\)\)\n                                                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t7(x INTEGER, y AS (memory.main.secret_macro(x)))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: CREATE TABLE memory\.vis\.t7\(x INTEGER, y AS \(memory\.main\.secret_macro\(x\)\)\)\n                                                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER REFERENCES memory.main.nosuch(id))
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER REFERENCES memory.main.secret(id))
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+EXPLAIN CREATE VIEW memory.vis.v3 AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: EXPLAIN CREATE VIEW memory\.vis\.v3 AS SELECT \* FROM memory\.main\.nosuch\n                                                           \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+EXPLAIN CREATE VIEW memory.vis.v3 AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: EXPLAIN CREATE VIEW memory\.vis\.v3 AS SELECT \* FROM memory\.main\.secret\n                                                           \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER REFERENCES memory.nosuch.t(id))
+----
+<REGEX>:Catalog Error: Table with name "nosuch\.t" does not exist because schema "nosuch" does not exist\.\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER REFERENCES memory.hid.t(id))
+----
+<REGEX>:Catalog Error: Table with name "hid\.t" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER REFERENCES nosuchdb.main.t(id))
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER REFERENCES hiddendb.main.t(id))
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE TABLE memory.nosuch.t8(x INTEGER REFERENCES memory.main.nosuch(id))
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.nosuch.t8(x INTEGER REFERENCES memory.main.secret(id))
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.main.t8(x INTEGER REFERENCES nosuch(id))
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE memory.main.t8(x INTEGER REFERENCES secret(id))
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+# with enable_macro_dependencies, DuckDB binds the body of a macro with lookups of its own: CREATE MACRO is refused
+statement ok
+SET GLOBAL enable_macro_dependencies = true
+
+statement error con_v
+CREATE MACRO memory.vis.mm(x) AS x
+----
+<REGEX>:Permission Error: access_policies: CREATE MACRO is refused .*
+
+statement ok
+RESET GLOBAL enable_macro_dependencies
+
+statement ok con_v
+CREATE MACRO memory.vis.mm(x) AS x + 1
+
+query I con_v
+SELECT memory.vis.mm(1)
+----
+2
+
+# creating in a partly visible schema (one that is only visible as the parent of listed objects) is refused, since the
+# new object would be hidden from its own creator. The refusal comes after the names are looked up, so a name that a
+# hidden object takes isn't told apart
+statement error con_v
+CREATE TABLE memory.main.mine(x INTEGER)
+----
+<REGEX>:Permission Error: access_policies: CREATE in schema memory\.main is refused .*
+
+statement error con_v
+CREATE TABLE memory.main.secret(x INTEGER)
+----
+<REGEX>:Permission Error: access_policies: CREATE in schema memory\.main is refused .*
+
+statement error con_v
+CREATE SCHEMA memory.s2
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused .*
+
+statement error con_v
+ALTER VIEW memory.main.v_secret RENAME TO v2
+----
+<REGEX>:Permission Error: access_policies: .*memory\.main.* is refused .*
+
+# in a fully visible schema, creating, renaming and dropping work
+statement ok con_v
+CREATE TABLE memory.vis.mine(x INTEGER)
+
+query I con_v
+SELECT count(*) FROM memory.vis.mine
+----
+0
+
+statement ok con_v
+ALTER TABLE memory.vis.mine RENAME TO mine2
+
+statement ok con_v
+DROP TABLE memory.vis.mine2
+
+# a DROP ... CASCADE could drop objects that are not visible
+statement error con_v
+DROP SCHEMA memory.vis CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused .*
+
+# temporary objects are visible: a temporary table takes the name of a hidden table, and hides it as it would any
+statement ok con_v
+CREATE TEMP TABLE secret(x INTEGER)
+
+query I con_v
+SELECT count(*) FROM secret
+----
+0
+
+statement ok con_v
+DROP TABLE temp.main.secret
+
+# the plan of a visible table doesn't name the hidden tables that its policies read
+query II con_v
+EXPLAIN SELECT * FROM memory.main.customers
+----
+physical_plan	<!REGEX>:.*(secret|acl).*
+
+# it shows which policies apply, without their names: the policies are not readable
+query II con_v
+EXPLAIN SELECT * FROM memory.main.customers
+----
+physical_plan	<REGEX>:.*access_policies: memory\.main\.customers \(row filters\).*
+
+# K5: the schema or catalog that a CREATE creates in, and the table of an index, fail as missing ones when hidden
+statement error con_v
+CREATE INDEX i ON memory.nosuch.inside(a)
+----
+<REGEX>:Catalog Error: Table with name "nosuch\.inside" does not exist because schema "nosuch" does not exist\.\n?
+
+statement error con_v
+CREATE INDEX i ON memory.hid.inside(a)
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_v
+CREATE INDEX i ON nosuchdb.main.t(x)
+----
+<REGEX>:Catalog Error: Table with name "nosuchdb\.main\.t" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE INDEX i ON hiddendb.main.t(x)
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE SEQUENCE memory.nosuch.s
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE SEQUENCE memory.hid.s
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE MACRO memory.nosuch.m2(x) AS x
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE MACRO memory.hid.m2(x) AS x
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE TYPE memory.nosuch.ty AS INTEGER
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TYPE memory.hid.ty AS INTEGER
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE TABLE IF NOT EXISTS memory.nosuch.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name nosuch does not exist!\n?
+
+statement error con_v
+CREATE TABLE IF NOT EXISTS memory.hid.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+CREATE TABLE nosuchdb.main.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name nosuchdb does not exist!\n?
+
+statement error con_v
+CREATE TABLE hiddendb.main.t2(x INTEGER)
+----
+<REGEX>:Catalog Error: Schema with name hiddendb does not exist!\n?

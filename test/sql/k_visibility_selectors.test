@@ -1,0 +1,264 @@
+# name: test/sql/k_visibility_selectors.test
+# description: K. `visible`: what each selector makes visible, and objects created after the policies are set
+# group: [sql]
+
+require access_policies
+
+statement ok
+CREATE SCHEMA memory.vis
+
+statement ok
+CREATE TABLE memory.vis.ok(a INTEGER)
+
+statement ok
+CREATE SCHEMA memory.hid
+
+statement ok
+CREATE TABLE memory.hid.t(x INTEGER)
+
+statement ok
+CREATE TABLE memory.main.customers(id INTEGER)
+
+statement ok
+CREATE INDEX customers_id ON memory.main.customers(id)
+
+statement ok
+CREATE TABLE memory.main."hid.t"(y INTEGER)
+
+statement ok
+INSERT INTO memory.main."hid.t" VALUES (7)
+
+statement ok
+CREATE TABLE memory.main.secret(id INTEGER)
+
+statement ok
+CREATE INDEX secret_id ON memory.main.secret(id)
+
+statement ok
+CREATE SEQUENCE memory.main.listed_seq
+
+statement ok
+CREATE SEQUENCE memory.main.other_seq
+
+statement ok
+CREATE TYPE memory.main.listed_type AS ENUM ('k')
+
+statement ok
+CREATE TYPE memory.main.other_type AS ENUM ('k')
+
+statement ok
+CREATE MACRO memory.main.listed_macro(x) AS x + 1
+
+statement ok
+CREATE MACRO memory.main.other_macro(x) AS x + 1
+
+statement ok
+CREATE MACRO memory.main.listed_table_macro() AS TABLE SELECT 42 AS v
+
+# K17: `tables` lists any entry of a schema by name, compared like DuckDB names (case-insensitively); a quoted name
+# with a dot is one name, not a schema and a table
+statement ok con_s
+SET access_policies = $${"visible": [{"tables": ["MEMORY.Main.Customers", "memory.main.\"hid.t\"",
+  "memory.main.listed_seq", "memory.main.LISTED_TYPE", "memory.main.listed_macro", "memory.main.listed_table_macro"]},
+  {"schemas": ["memory.vis"]}]}$$
+
+query I con_s
+SELECT count(*) FROM memory.main.customers
+----
+0
+
+query I con_s
+SELECT y FROM memory.main."hid.t"
+----
+7
+
+statement error con_s
+SELECT * FROM memory.hid.t
+----
+<REGEX>:Catalog Error: Table with name "hid\.t" does not exist because schema "hid" does not exist\.\n\nLINE 1: .*
+
+query I con_s
+SELECT nextval('memory.main.listed_seq')
+----
+1
+
+statement error con_s
+SELECT nextval('memory.main.other_seq')
+----
+<REGEX>:Catalog Error: Sequence with name other_seq does not exist!\n?
+
+query I con_s
+SELECT 'k'::memory.main.listed_type
+----
+k
+
+statement error con_s
+SELECT 'k'::memory.main.other_type
+----
+<REGEX>:Catalog Error: Type with name other_type does not exist!\n\nLINE 1: .*
+
+query I con_s
+SELECT memory.main.listed_macro(1)
+----
+2
+
+statement error con_s
+SELECT memory.main.other_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name other_macro does not exist!\n\nLINE 1: .*
+
+query I con_s
+SELECT v FROM memory.main.listed_table_macro()
+----
+42
+
+statement error con_s
+SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+# the listings follow the same selection; the index of a visible table is listed, not the one of a hidden table
+query II con_s
+SELECT schema_name, table_name FROM duckdb_tables() ORDER BY ALL
+----
+main	customers
+main	hid.t
+vis	ok
+
+query I con_s
+SELECT sequence_name FROM duckdb_sequences() ORDER BY ALL
+----
+listed_seq
+
+query I con_s
+SELECT type_name FROM duckdb_types() WHERE NOT internal ORDER BY ALL
+----
+listed_type
+
+query I con_s
+SELECT DISTINCT function_name FROM duckdb_functions() WHERE schema_name = 'main' AND database_name = 'memory'
+ORDER BY ALL
+----
+listed_macro
+listed_table_macro
+
+query II con_s
+SELECT index_name, table_name FROM duckdb_indexes() ORDER BY ALL
+----
+customers_id	customers
+
+statement error con_s
+DROP INDEX memory.main.secret_id
+----
+<REGEX>:Catalog Error: Index with name secret_id does not exist!\n?
+
+statement error con_s
+DROP INDEX memory.main.nosuch_id
+----
+<REGEX>:Catalog Error: Index with name nosuch_id does not exist!\n?
+
+# K18: the allow-list applies to what is created after the policies are set: a new table of a partly visible schema,
+# a new schema and a new catalog are hidden; a new table of a fully visible schema is visible
+statement ok
+CREATE TABLE memory.main.late(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.late_schema
+
+statement ok
+CREATE TABLE memory.late_schema.t(x INTEGER)
+
+statement ok
+CREATE TABLE memory.vis.late_ok(x INTEGER)
+
+statement ok
+ATTACH ':memory:' AS late_db
+
+statement ok
+CREATE TABLE late_db.main.t(x INTEGER)
+
+statement error con_s
+SELECT * FROM memory.main.late
+----
+<REGEX>:Catalog Error: Table with name late does not exist!\n\nLINE 1: .*
+
+statement error con_s
+SELECT * FROM memory.late_schema.t
+----
+<REGEX>:Catalog Error: Table with name "late_schema\.t" does not exist because schema "late_schema" does not exist\.\n\nLINE 1: .*
+
+statement error con_s
+SELECT * FROM late_db.main.t
+----
+<REGEX>:Catalog Error: Table with name "late_db\.main\.t" does not exist because schema "late_db\.main" does not exist\.\n\nLINE 1: .*
+
+query I con_s
+SELECT count(*) FROM memory.vis.late_ok
+----
+0
+
+query I con_s
+SELECT database_name FROM duckdb_databases() ORDER BY ALL
+----
+memory
+system
+temp
+
+# a hidden table renamed to a listed name becomes visible, as the policies select by name; a listed table renamed away
+# is hidden
+statement ok
+DROP INDEX memory.main.customers_id
+
+statement ok
+DROP INDEX memory.main.secret_id
+
+statement ok
+ALTER TABLE memory.main.customers RENAME TO customers_old
+
+statement ok
+INSERT INTO memory.main.secret VALUES (99)
+
+statement ok
+ALTER TABLE memory.main.secret RENAME TO customers
+
+statement error con_s
+SELECT * FROM memory.main.customers_old
+----
+<REGEX>:Catalog Error: Table with name customers_old does not exist!\n\nLINE 1: .*
+
+query I con_s
+SELECT id FROM memory.main.customers
+----
+99
+
+# K19: a catalog listed before it is attached is visible once attached
+statement ok con_late
+SET access_policies = '{"visible": [{"catalogs": ["later_db"]}, {"schemas": ["memory.main"]}]}'
+
+statement ok
+ATTACH ':memory:' AS later_db
+
+statement ok
+CREATE TABLE later_db.main.t(x INTEGER)
+
+query I con_late
+SELECT count(*) FROM later_db.main.t
+----
+0
+
+# K20: `system` and `temp` are always visible, even when not listed
+statement ok con_sys
+SET access_policies = '{"visible": [{"schemas": ["memory.main"]}]}'
+
+query I con_sys
+SELECT count(*) > 0 FROM system.main.duckdb_functions()
+----
+true
+
+statement ok con_sys
+CREATE TEMP TABLE scratch(x INTEGER)
+
+query I con_sys
+SELECT count(*) FROM temp.main.scratch
+----
+0

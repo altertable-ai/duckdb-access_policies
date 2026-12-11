@@ -1,0 +1,92 @@
+# name: test/sql/k_visibility.test
+# description: K. The `visible` allow-list: validation, and visible objects working
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K0: `visible` is validated when it is set
+statement error con_k0_empty
+SET access_policies = '{"visible": []}'
+----
+Invalid Input Error: Invalid value for "access_policies": "visible" cannot be empty
+
+statement error con_k0_object
+SET access_policies = '{"visible": {}}'
+----
+Invalid Input Error: Invalid value for "access_policies": "visible" must be an array, not an object
+
+statement error con_k0_no_selector
+SET access_policies = '{"visible": [{}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible" has no selector: give one of "catalogs", "schemas", "tables" or "tag"
+
+statement error con_k0_two_selectors
+SET access_policies = '{"visible": [{"catalogs": ["a"], "schemas": ["a.b"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible" has more than one selector
+
+statement error con_k0_empty_list
+SET access_policies = '{"visible": [{"tables": []}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": "tables" of entry 1 of "visible" cannot be empty
+
+statement error con_k0_schema_form
+SET access_policies = '{"visible": [{"schemas": ["a"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a" must have the form catalog.schema
+
+statement error con_k0_table_form
+SET access_policies = '{"visible": [{"tables": ["a.b"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a.b" must have the form catalog.schema.table
+
+statement error con_k0_catalog_form
+SET access_policies = '{"visible": [{"catalogs": ["a.b"]}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": entry 1 of "visible": "a.b" must have the form catalog
+
+statement error con_k0_extra
+SET access_policies = '{"visible": [{"catalogs": ["a"], "extra": 1}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": unknown field "extra" in entry 1 of "visible"
+
+statement error con_k0_tag
+SET access_policies = '{"visible": [{"catalogs": ["a"]}, {"tag": {"name": ""}}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": the tag name of entry 2 of "visible" cannot be empty
+
+# masks and row filters keep their messages
+statement error con_k0_mask_form
+SET access_policies = '{"masks": [{"name": "m", "columns": ["a.b"], "default": "NULL"}]}'
+----
+Invalid Input Error: Invalid value for "access_policies": policy "m": "a.b" must have the form catalog.schema.table.column
+
+statement ok con_k0_catalog
+SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+
+query I con_k0_catalog
+SELECT count(*) FROM memory.main.customers
+----
+2
+
+
+# K1: visible objects work, and policies still read hidden tables
+query II con_v
+SELECT id, email FROM memory.main.customers
+----
+1	a@x.io
+
+query I con_v
+SELECT a FROM memory.vis.ok
+----
+1
+
+statement ok con_v
+PREPARE count_customers AS SELECT count(*) FROM memory.main.customers
+
+query I con_v
+EXECUTE count_customers
+----
+1

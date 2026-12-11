@@ -48,6 +48,9 @@ private:
 	//! Replaces the scan by a secure view that applies the policies of its table, if any applies to what it reads.
 	//! The scans that its row filters read are added to `next_level`
 	void ProtectScan(const PendingScan &pending, vector<PendingScan> &next_level);
+	//! What the plan says a protected scan of the table applies: its row filters and the masks of its columns, by the
+	//! names of the policies when they are named (EnforcementContext::NamesPolicies)
+	string Label(const ResolvedTable &table, const vector<ScanColumn> &columns) const;
 	//! Puts the row filters of the table on top of the scan. The result has the columns of the scan, in its order
 	unique_ptr<LogicalOperator> ApplyRowFilters(unique_ptr<LogicalOperator> scan, const PendingScan &pending,
 	                                            const ResolvedTable &table, vector<ScanColumn> &columns,

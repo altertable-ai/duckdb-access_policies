@@ -1,0 +1,256 @@
+# name: test/sql/k_visibility_errors.test
+# description: K. `visible`: the error of a statement is the one stock DuckDB raises without the hidden objects
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K7: whatever else is wrong with a statement, its error is the one stock DuckDB raises where the hidden objects were
+# never created: DuckDB keeps some errors pending and raises others at once, so the statement is bound again with the
+# hidden names replaced by missing ones. The names that DuckDB looks up with lookups of its own (the type of CREATE
+# TYPE, the expressions of an index, the defaults that ALTER TABLE adds) and SHOW TABLES FROM are hidden too
+
+statement error con_v
+SELECT nosuchcol, memory.main.secret_macro(1) FROM memory.vis.ok
+----
+<REGEX>:Binder Error: Referenced column "nosuchcol" not found in FROM clause!\nCandidate bindings: "a"\n\nLINE 1: SELECT nosuchcol, memory\.main\.secret_macro\(1\) FROM memory\.vis\.ok\n               \^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT lower(1, 2, 3), memory.main.secret_macro(1)
+----
+<REGEX>:Binder Error: No function matches the given name and argument types 'lower\(INTEGER_LITERAL, INTEGER_LITERAL, INTEGER_LITERAL\)'\. You might need to add explicit type casts\.\n\	Candidate functions:\n\	lower\(string VARCHAR\) \-> VARCHAR\n\n\nLINE 1: SELECT lower\(1, 2, 3\), memory\.main\.secret_macro\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT memory.main.nosuch_fn(1), memory.main.secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_fn does not exist!\n\nLINE 1: SELECT memory\.main\.nosuch_fn\(1\), memory\.main\.secret_macro\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hiddendb.nosuchschema.t
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.nosuchschema\.t" does not exist because schema "hiddendb\.nosuchschema" does not exist\.\n\nLINE 1: SELECT \* FROM hiddendb\.nosuchschema\.t\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hiddendb.mai.t
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.mai\.t" does not exist because schema "hiddendb\.mai" does not exist\.\n\nLINE 1: SELECT \* FROM hiddendb\.mai\.t\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT hiddendb.main.foo()
+----
+<REGEX>:Catalog Error: Scalar Function with name "hiddendb\.main\.foo" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: SELECT hiddendb\.main\.foo\(\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM hiddendb.main.t()
+----
+<REGEX>:Catalog Error: Table Function with name "hiddendb\.main\.t" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: SELECT \* FROM hiddendb\.main\.t\(\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 'a'::hiddendb.main.varchar
+----
+<REGEX>:Catalog Error: Type with name "hiddendb\.main\.varchar" does not exist because schema "hiddendb\.main" does not exist\.\n\nLINE 1: SELECT 'a'::hiddendb\.main\.varchar\n                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT count(*) FROM hiddendb.information_schema.tables
+----
+<REGEX>:Catalog Error: Table with name "hiddendb\.information_schema\.tables" does not exist because schema "hiddendb\.information_schema" does not exist\.\n\nLINE 1: SELECT count\(\*\) FROM hiddendb\.information_schema\.tables\n                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM pragma_table_info('hid.nosuch')
+----
+<REGEX>:Catalog Error: Table with name "hid\.nosuch" does not exist because schema "hid" does not exist\.\n\nLINE 1: SELECT \* FROM pragma_table_info\('hid\.nosuch'\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER VIEW memory.main.secret RENAME TO s2
+----
+<REGEX>:Catalog Error: View with name secret does not exist!\n?
+
+statement error con_v
+COMMENT ON VIEW memory.main.secret IS 'x'
+----
+<REGEX>:Catalog Error: View with name secret does not exist!\n?
+
+statement error con_v
+COMMENT ON MACRO memory.main.secret_macro IS 'x'
+----
+<REGEX>:Catalog Error: Macro Function with name secret_macro does not exist!\n?
+
+statement error con_v
+COMMENT ON MACRO TABLE memory.main.secret_table IS 'x'
+----
+<REGEX>:Catalog Error: Table Macro Function with name secret_table does not exist!\n?
+
+statement error con_v
+SELECT memory.main.secret_table()
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_table does not exist!\n\nLINE 1: SELECT memory\.main\.secret_table\(\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT secret_table()
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_table does not exist!\n\nLINE 1: SELECT secret_table\(\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN c memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.ok ADD COLUMN c memory\.main\.secret_type\n                                               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+# the type of a field added to a struct column
+statement ok
+CREATE TABLE memory.vis.structured(s STRUCT(a INTEGER))
+
+statement error con_v
+ALTER TABLE memory.vis.structured ADD COLUMN s.f memory.main.nosuch_type
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.structured ADD COLUMN s\.f memory\.main\.nosuch_type\n                                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.structured ADD COLUMN s.f memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.structured ADD COLUMN s\.f memory\.main\.secret_type\n                                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.structured ADD COLUMN s.f secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.structured ADD COLUMN s\.f secret_type\n                                                         \^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement ok
+DROP TABLE memory.vis.structured
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER a TYPE memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: ALTER TABLE memory\.vis\.ok ALTER a TYPE memory\.main\.secret_type\n                                               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+PIVOT memory.main.secret ON id
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: PIVOT memory\.main\.secret ON id\n              \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TYPE memory.vis.e2 AS ENUM (SELECT 'x' FROM memory.main.secret)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE TYPE memory\.vis\.e2 AS ENUM \(SELECT 'x' FROM memory\.main\.secret\)\n                                                           \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM memory.main.secret'), memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM query\('SELECT \* FROM memory\.main\.secret'\), memory\.main\.secr\.\.\.\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TYPE memory.vis.t1 AS memory.main.secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: CREATE TYPE memory\.vis\.t1 AS memory\.main\.secret_type\n                                     \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE TYPE memory.vis.t2 AS STRUCT(a memory.main.secret_type)
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: CREATE TYPE memory\.vis\.t2 AS STRUCT\(a memory\.main\.secret_type\)\n                                              \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE INDEX vi ON memory.vis.ok(memory.main.secret_macro(a))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: CREATE INDEX vi ON memory\.vis\.ok\(memory\.main\.secret_macro\(a\)\)\n                                         \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+CREATE INDEX vi ON memory.vis.ok((a::memory.main.secret_type))
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: CREATE INDEX vi ON memory\.vis\.ok\(\(a::memory\.main\.secret_type\)\)\n                                             \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER a SET DEFAULT nextval('memory.main.secret_seq')
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+# DuckDB binds SET DEFAULT when it alters the table: the error of a misspelled name doesn't suggest a hidden one
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER a SET DEFAULT memory.main.secret_macr(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macr does not exist!\n\nLINE 1: .*
+
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN d INTEGER DEFAULT nextval('memory.main.secret_seq')
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN e INTEGER DEFAULT memory.main.secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: UPDATE memory\.vis\.ok SET e = memory\.main\.secret_macro\(1\);\n                                                               \^\^\n?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER a SET DATA TYPE INTEGER USING memory.main.secret_macro(a)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: \.\.\. TABLE memory\.vis\.ok ALTER a SET DATA TYPE INTEGER USING memory\.main\.secret_macro\(a\)\n                                                                    \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SHOW TABLES FROM hiddendb
+----
+<REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "memory\.hiddendb" found\.\n?
+
+statement error con_v
+SHOW TABLES FROM memory.hid
+----
+<REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "memory\.hid" found\.\n?
+
+statement error con_v
+SHOW TABLES FROM hid
+----
+<REGEX>:Catalog Error: SHOW TABLES FROM: No catalog \+ schema named "memory\.hid" found\.\n?
+
+# a statement that does nothing for a missing name does nothing for a hidden one
+statement ok con_v
+ALTER TABLE IF EXISTS memory.main.secret RENAME TO s2
+
+statement ok con_v
+ALTER TABLE IF EXISTS hiddendb.main.t RENAME TO t2
+
+# DROP ... CASCADE outside a listed catalog is refused for a hidden entry as for a missing one, IF EXISTS included
+statement error con_v
+DROP SCHEMA memory.hid CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused while policies are set: it could drop or name objects that are not visible\n?
+
+statement error con_v
+DROP SCHEMA memory.nosuch CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused while policies are set: it could drop or name objects that are not visible\n?
+
+statement error con_v
+DROP SCHEMA IF EXISTS memory.hid CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused while policies are set: it could drop or name objects that are not visible\n?
+
+statement error con_v
+DROP SCHEMA IF EXISTS memory.nosuch CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused while policies are set: it could drop or name objects that are not visible\n?
+
+statement error con_v
+DROP TABLE IF EXISTS memory.main.secret CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused while policies are set: it could drop or name objects that are not visible\n?
+
+statement error con_v
+DROP TABLE IF EXISTS memory.main.nosuch CASCADE
+----
+<REGEX>:Permission Error: access_policies: DROP \.\.\. CASCADE is refused while policies are set: it could drop or name objects that are not visible\n?
+
+# the built-in types of the visible catalogs keep their OIDs (DuckDB numbers a built-in type in the first catalog it
+# lists, which may be hidden), so pg_catalog.pg_type lists them
+query I con_v
+SELECT count(*) FROM duckdb_types() WHERE internal AND type_oid IS NOT NULL
+----
+41
+
+query I con_v
+SELECT count(*) > 0 FROM pg_catalog.pg_type
+----
+true
+
+# a filter on the OID is not pushed below the numbering
+query II con_v
+SELECT database_name, type_name FROM duckdb_types() WHERE type_oid = 13
+----
+memory	int

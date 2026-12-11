@@ -1,0 +1,615 @@
+# name: test/sql/k_visibility_scopes.test
+# description: K. `visible`: hidden names by where they resolve: definitions, stored bodies, CTEs, the SQL of query()
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# a hidden schema whose name needs quotes, and a macro in the hidden schema memory.hid.vis, which has the name of the
+# visible schema memory.vis
+statement ok
+CREATE SCHEMA memory."Hid Den"
+
+statement ok
+CREATE TABLE memory."Hid Den".t(x INTEGER)
+
+statement ok
+CREATE MACRO memory.hid.vis.hm(x) AS x
+
+# Each hidden case follows a missing case, and fails as it does: the whole error is compared, with its position
+statement ok con_v
+SET errors_as_json = true
+
+# K16: DuckDB removes the catalog of a view from the names of its query before it binds it, so `memory.secret` there
+# is the table `secret` of the search path of the view, not the schema `secret`
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT * FROM memory.nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[43,13\]"|"position":"43"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[43,13\]"|"position":"43"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT * FROM memory.secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[43,13\]"|"position":"43"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[43,13\]"|"position":"43"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT 'a'::memory.nosuch_type AS x
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ nosuch_type\ does\ not\ exist!"|"name":"nosuch_type"|"location":"\[41,18\]"|"position":"41"|"type":"Type"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ nosuch_type\ does\ not\ exist!"|"name":"nosuch_type"|"location":"\[41,18\]"|"position":"41"|"type":"Type"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT 'a'::memory.secret_type AS x
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ secret_type\ does\ not\ exist!"|"name":"secret_type"|"location":"\[41,18\]"|"position":"41"|"type":"Type"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ secret_type\ does\ not\ exist!"|"name":"secret_type"|"location":"\[41,18\]"|"position":"41"|"type":"Type"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT memory.nosuch_macro(1) AS x
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[36,22\]"|"position":"36"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[36,22\]"|"position":"36"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT memory.secret_macro(1) AS x
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[36,22\]"|"position":"36"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[36,22\]"|"position":"36"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+query T con_v
+SELECT count(*) AS n FROM duckdb_views() WHERE view_name = 'w1'
+----
+0
+
+# K17: SHOW TABLES FROM a hidden schema or catalog, in a definition and in the SQL that query() parses; the policies'
+# own setting, a hidden enum of PIVOT, DESCRIBE and a window call there
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SHOW TABLES FROM nix
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\.")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SHOW TABLES FROM hid
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\.")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT * FROM (SHOW TABLES FROM memory.nix)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\.")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT * FROM (SHOW TABLES FROM memory.hid)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\.")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SHOW TABLES FROM nosuchdb
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nosuchdb\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nosuchdb\\"\ found\.")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SHOW TABLES FROM hiddendb
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hiddendb\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hiddendb\\"\ found\.")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW TABLES FROM nix')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."|"location":"\[14,29\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."|"location":"\[14,29\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW TABLES FROM hid')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."|"location":"\[14,29\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."|"location":"\[14,29\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW TABLES FROM memory.nix')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."|"location":"\[14,36\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."|"location":"\[14,36\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW TABLES FROM memory.hid')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."|"location":"\[14,36\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."|"location":"\[14,36\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW TABLES FROM nosuchdb')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nosuchdb\\"\ found\."|"location":"\[14,34\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nosuchdb\\"\ found\."|"location":"\[14,34\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW TABLES FROM hiddendb')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hiddendb\\"\ found\."|"location":"\[14,34\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hiddendb\\"\ found\."|"location":"\[14,34\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM (SHOW TABLES FROM nix)')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."|"location":"\[14,45\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.nix\\"\ found\."|"location":"\[14,45\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM (SHOW TABLES FROM hid)')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."|"location":"\[14,45\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.hid\\"\ found\."|"location":"\[14,45\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW nosuch_settings')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch_settings\ does\ not\ exist!"|"name":"nosuch_settings"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch_settings\ does\ not\ exist!"|"name":"nosuch_settings"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SHOW access_policies')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ access_policies\ does\ not\ exist!"|"name":"access_policies"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ access_policies\ does\ not\ exist!"|"name":"access_policies"|"position":"14"|"location":"\[14,30\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM (PIVOT memory.vis.ok ON a IN nosuch_type USING count(*))')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ nosuch_type\ does\ not\ exist!"|"name":"nosuch_type"|"position":"14"|"location":"\[14,79\]"|"type":"Type"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ nosuch_type\ does\ not\ exist!"|"name":"nosuch_type"|"position":"14"|"location":"\[14,79\]"|"type":"Type"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM (PIVOT memory.vis.ok ON a IN secret_type USING count(*))')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ secret_type\ does\ not\ exist!"|"name":"secret_type"|"position":"14"|"location":"\[14,79\]"|"type":"Type"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ secret_type\ does\ not\ exist!"|"name":"secret_type"|"position":"14"|"location":"\[14,79\]"|"type":"Type"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('DESCRIBE nosuch')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"position":"14"|"location":"\[14,24\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"position":"14"|"location":"\[14,24\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('DESCRIBE secret')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,24\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,24\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SUMMARIZE nosuch')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"position":"14"|"location":"\[14,25\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"position":"14"|"location":"\[14,25\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SUMMARIZE secret')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,25\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,25\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM nosuch')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[14,6\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[14,6\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM secret')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,6\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,6\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT nosuch_macro(1) OVER ()')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT secret_macro(1) OVER ()')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM nosuch_table()')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ Function\ with\ name\ nosuch_table\ does\ not\ exist!"|"name":"nosuch_table"|"location":"\[14,14\]"|"position":"14"|"type":"Table\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ Function\ with\ name\ nosuch_table\ does\ not\ exist!"|"name":"nosuch_table"|"location":"\[14,14\]"|"position":"14"|"type":"Table\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM secret_table()')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ Function\ with\ name\ secret_table\ does\ not\ exist!"|"name":"secret_table"|"location":"\[14,14\]"|"position":"14"|"type":"Table\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ Function\ with\ name\ secret_table\ does\ not\ exist!"|"name":"secret_table"|"location":"\[14,14\]"|"position":"14"|"type":"Table\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT nosuch_macro(a) OVER () FROM memory.vis.ok
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT secret_macro(a) OVER () FROM memory.vis.ok
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Aggregate\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[7,23\]"|"position":"7"|"type":"Aggregate\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+# K18: DuckDB binds the body of a macro when it creates it, and keeps the macro when the body fails on a missing
+# function: a hidden one is kept too, as it is written, and fails when it is called
+statement error con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS x + memory.nix.m(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[48,15\]"|"position":"48"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[48,15\]"|"position":"48"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS x + memory.hid.m(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[48,15\]"|"position":"48"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[48,15\]"|"position":"48"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+query T con_v
+SELECT macro_definition FROM duckdb_functions() WHERE function_name = 'p1'
+----
+
+statement error con_v
+SELECT memory.vis.p1(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ p1\ does\ not\ exist!"|"name":"p1"|"location":"\[7,16\]"|"position":"7"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ p1\ does\ not\ exist!"|"name":"p1"|"location":"\[7,16\]"|"position":"7"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS (x + 1) + nosuch_macro(x)
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS (x + 1) + secret_macro(x)
+
+statement error con_v
+SELECT memory.vis.p1(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[54,15\]"|"position":"54"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[54,15\]"|"position":"54"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS (x + 1) + (SELECT count(*) FROM nosuch)
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS (x + 1) + (SELECT count(*) FROM secret)
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS (x + 1) + 1::memory.nix.mood
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p1(x) AS (x + 1) + 1::memory.hid.mood
+
+statement error con_v
+CREATE OR REPLACE MACRO memory.vis.p2(x) AS TABLE SELECT * FROM memory.main.nosuch WHERE id = x + 1
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[64,18\]"|"position":"64"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[64,18\]"|"position":"64"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE OR REPLACE MACRO memory.vis.p2(x) AS TABLE SELECT * FROM memory.main.secret WHERE id = x + 1
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[64,18\]"|"position":"64"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[64,18\]"|"position":"64"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p2(x) AS TABLE SELECT x + 1 AS y, memory.nix.m(1)
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p2(x) AS TABLE SELECT x + 1 AS y, memory.hid.m(1)
+
+query T con_v
+SELECT macro_definition FROM duckdb_functions() WHERE function_name = 'p2'
+----
+SELECT (x + 1) AS y, memory.hid.m(1)
+
+statement error con_v
+SELECT * FROM memory.vis.p2(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[14,16\]"|"position":"14"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[14,16\]"|"position":"14"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement ok con_v
+CREATE OR REPLACE TEMP MACRO p3(x) AS (x + 1) + memory.nix.m(1)
+
+statement ok con_v
+CREATE OR REPLACE TEMP MACRO p3(x) AS (x + 1) + memory.hid.m(1)
+
+statement error con_v
+SELECT p3(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[48,15\]"|"position":"48"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[48,15\]"|"position":"48"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+# K19: a hidden name in what DuckDB stores without binding it is stored as it is written, as a missing one
+statement ok con_v
+CREATE OR REPLACE VIEW memory.vis.w2 AS WITH c AS (SELECT * FROM memory.nix.inside) SELECT 1 AS x
+
+statement ok con_v
+CREATE OR REPLACE VIEW memory.vis.w2 AS WITH c AS (SELECT * FROM memory.hid.inside) SELECT 1 AS x
+
+query T con_v
+SELECT sql FROM duckdb_views() WHERE view_name = 'w2'
+----
+CREATE VIEW vis.w2 AS WITH c AS (SELECT * FROM hid.inside) SELECT 1 AS x;
+
+query T con_v
+SELECT x FROM memory.vis.w2
+----
+1
+
+statement ok con_v
+CREATE OR REPLACE VIEW memory.vis.w2 AS WITH c AS (SELECT * FROM (PIVOT memory.vis.ok ON a IN nosuch_type USING count(*))) SELECT 1 AS x
+
+statement ok con_v
+CREATE OR REPLACE VIEW memory.vis.w2 AS WITH c AS (SELECT * FROM (PIVOT memory.vis.ok ON a IN secret_type USING count(*))) SELECT 1 AS x
+
+query T con_v
+SELECT sql FROM duckdb_views() WHERE view_name = 'w2'
+----
+CREATE VIEW vis.w2 AS WITH c AS (SELECT * FROM (SELECT * FROM memory.vis.ok PIVOT (count_star() FOR (a) IN secret_type))) SELECT 1 AS x;
+
+statement ok con_v
+CREATE OR REPLACE VIEW memory.vis.w2 WITH (defer_binding) AS SELECT memory.nix.m(1) AS y FROM memory.nix.inside
+
+statement ok con_v
+CREATE OR REPLACE VIEW memory.vis.w2 WITH (defer_binding) AS SELECT memory.hid.m(1) AS y FROM memory.hid.inside
+
+query T con_v
+SELECT sql FROM duckdb_views() WHERE view_name = 'w2'
+----
+CREATE VIEW vis.w2 AS SELECT hid.m(1) AS y FROM hid.inside;
+
+statement error con_v
+SELECT * FROM memory.vis.w2
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"hid\.inside\\"\ does\ not\ exist\ because\ schema\ \\"hid\\"\ does\ not\ exist\."|"location":"\[94,17\]"|"position":"94"),){3}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"hid\.inside\\"\ does\ not\ exist\ because\ schema\ \\"hid\\"\ does\ not\ exist\."|"location":"\[94,17\]"|"position":"94")\}\n?
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p4() AS TABLE WITH c AS (SELECT * FROM (PIVOT memory.vis.ok ON a IN nosuch_type USING count(*))) SELECT 1 AS x
+
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.p4() AS TABLE WITH c AS (SELECT * FROM (PIVOT memory.vis.ok ON a IN secret_type USING count(*))) SELECT 1 AS x
+
+query T con_v
+SELECT macro_definition FROM duckdb_functions() WHERE function_name = 'p4'
+----
+WITH c AS (SELECT * FROM (SELECT * FROM memory.vis.ok PIVOT (count_star() FOR (a) IN secret_type))) SELECT 1 AS x
+
+query T con_v
+SELECT * FROM memory.vis.p4()
+----
+1
+
+# K20: a CTE with the name of a hidden table is a CTE where it is in scope, and the hidden table elsewhere: the
+# error is located on the name that is the table
+query T con_v
+WITH nosuch AS (SELECT 1 AS x) SELECT * FROM nosuch
+----
+1
+
+query T con_v
+WITH secret AS (SELECT 1 AS x) SELECT * FROM secret
+----
+1
+
+statement error con_v
+WITH nosuch AS (SELECT 1 AS x) SELECT * FROM nosuch, main.nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[53,11\]"|"position":"53"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[53,11\]"|"position":"53"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+WITH secret AS (SELECT 1 AS x) SELECT * FROM secret, main.secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[53,11\]"|"position":"53"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[53,11\]"|"position":"53"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM (WITH nosuch AS (SELECT 2 AS y) SELECT * FROM nosuch), nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[69,6\]"|"position":"69"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[69,6\]"|"position":"69"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM (WITH secret AS (SELECT 2 AS y) SELECT * FROM secret), secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[69,6\]"|"position":"69"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[69,6\]"|"position":"69"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+WITH x AS (SELECT * FROM nosuch) SELECT * FROM x
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[25,6\]"|"position":"25"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[25,6\]"|"position":"25"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+WITH x AS (SELECT * FROM secret) SELECT * FROM x
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[25,6\]"|"position":"25"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[25,6\]"|"position":"25"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+query T con_v
+WITH RECURSIVE nosuch(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM nosuch WHERE n < 2) SELECT max(n) AS n FROM nosuch
+----
+2
+
+query T con_v
+WITH RECURSIVE secret(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM secret WHERE n < 2) SELECT max(n) AS n FROM secret
+----
+2
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS WITH nosuch AS (SELECT 1 AS x) SELECT * FROM nosuch, main.nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[82,11\]"|"position":"82"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[82,11\]"|"position":"82"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS WITH secret AS (SELECT 1 AS x) SELECT * FROM secret, main.secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[82,11\]"|"position":"82"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[82,11\]"|"position":"82"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT * FROM (WITH nosuch AS (SELECT 2 AS y) SELECT * FROM nosuch), nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[98,6\]"|"position":"98"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[98,6\]"|"position":"98"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE VIEW memory.vis.w1 AS SELECT * FROM (WITH secret AS (SELECT 2 AS y) SELECT * FROM secret), secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[98,6\]"|"position":"98"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[98,6\]"|"position":"98"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE OR REPLACE MACRO memory.vis.p5(nosuch_macro) AS nosuch_macro + main.nosuch_macro(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[70,20\]"|"position":"70"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[70,20\]"|"position":"70"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE OR REPLACE MACRO memory.vis.p5(secret_macro) AS secret_macro + main.secret_macro(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[70,20\]"|"position":"70"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[70,20\]"|"position":"70"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM memory.vis.ok AS nosuch, nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[39,6\]"|"position":"39"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"location":"\[39,6\]"|"position":"39"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM memory.vis.ok AS secret, secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[39,6\]"|"position":"39"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[39,6\]"|"position":"39"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+# K21: the position of the error, where DuckDB binds a name with a search path of its own (the default of a
+# column) or gives the error the position of a table function, and in the options of COPY
+statement error con_v
+CREATE TABLE memory.vis.t3(x INTEGER DEFAULT memory.nosuch_macro(1))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[45,22\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[45,22\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x INTEGER DEFAULT memory.secret_macro(1))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[45,22\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[45,22\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x INTEGER DEFAULT main.nosuch_macro(1))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[45,20\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[45,20\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x INTEGER DEFAULT main.secret_macro(1))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[45,20\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[45,20\]"|"position":"45"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x INTEGER CHECK (memory.nosuch_macro(x) > 0))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[44,22\]"|"position":"44"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[44,22\]"|"position":"44"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x INTEGER CHECK (memory.secret_macro(x) > 0))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[44,22\]"|"position":"44"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[44,22\]"|"position":"44"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x memory.nosuch_type)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ nosuch_type\ does\ not\ exist!"|"name":"nosuch_type"|"location":"\[29,18\]"|"position":"29"|"type":"Type"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ nosuch_type\ does\ not\ exist!"|"name":"nosuch_type"|"location":"\[29,18\]"|"position":"29"|"type":"Type"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE memory.vis.t3(x memory.secret_type)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ secret_type\ does\ not\ exist!"|"name":"secret_type"|"location":"\[29,18\]"|"position":"29"|"type":"Type"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Type\ with\ name\ secret_type\ does\ not\ exist!"|"name":"secret_type"|"location":"\[29,18\]"|"position":"29"|"type":"Type"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER COLUMN a SET DEFAULT memory.nosuch_macro(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[53,22\]"|"position":"53"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[53,22\]"|"position":"53"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER COLUMN a SET DEFAULT memory.secret_macro(1)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[53,22\]"|"position":"53"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[53,22\]"|"position":"53"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+COPY memory.vis.ok FROM '/dev/null' (FORMAT csv, HEADER memory.nix.m(1))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[56,15\]"|"position":"56"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[56,15\]"|"position":"56"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+COPY memory.vis.ok FROM '/dev/null' (FORMAT csv, HEADER memory.hid.m(1))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[56,15\]"|"position":"56"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ m\ does\ not\ exist!"|"name":"m"|"location":"\[56,15\]"|"position":"56"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+COPY (SELECT 1) TO '/dev/null' (FORMAT csv, DELIMITER nosuch_macro('x'))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[54,17\]"|"position":"54"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ nosuch_macro\ does\ not\ exist!"|"name":"nosuch_macro"|"location":"\[54,17\]"|"position":"54"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+COPY (SELECT 1) TO '/dev/null' (FORMAT csv, DELIMITER secret_macro('x'))
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[54,17\]"|"position":"54"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Scalar\ Function\ with\ name\ secret_macro\ does\ not\ exist!"|"name":"secret_macro"|"location":"\[54,17\]"|"position":"54"|"type":"Scalar\ Function"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+PRAGMA table_info('nosuch')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"position":"14"|"location":"\[14,27\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ nosuch\ does\ not\ exist!"|"name":"nosuch"|"position":"14"|"location":"\[14,27\]"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+PRAGMA table_info('secret')
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,27\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ secret\ does\ not\ exist!"|"name":"secret"|"location":"\[14,27\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+# K22: DuckDB quotes in its errors a name that needs quotes: the name that stands for a hidden one needs them too
+statement error con_v
+SHOW TABLES FROM "Nix Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Nix\ Den\\"\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Nix\ Den\\"\\"\ found\.")\}\n?
+
+statement error con_v
+SHOW TABLES FROM "Hid Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Hid\ Den\\"\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Hid\ Den\\"\\"\ found\.")\}\n?
+
+statement error con_v
+SHOW TABLES FROM memory."Nix Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Nix\ Den\\"\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Nix\ Den\\"\\"\ found\.")\}\n?
+
+statement error con_v
+SHOW TABLES FROM memory."Hid Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Hid\ Den\\"\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SHOW\ TABLES\ FROM:\ No\ catalog\ \+\ schema\ named\ \\"memory\.\\"Hid\ Den\\"\\"\ found\.")\}\n?
+
+statement error con_v
+SELECT * FROM "Nix Den".t
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Nix\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Nix\ Den\\"\ does\ not\ exist\."|"location":"\[14,11\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Nix\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Nix\ Den\\"\ does\ not\ exist\."|"location":"\[14,11\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM "Hid Den".t
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Hid\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Hid\ Den\\"\ does\ not\ exist\."|"location":"\[14,11\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Hid\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Hid\ Den\\"\ does\ not\ exist\."|"location":"\[14,11\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM memory."Nix Den".t
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Nix\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Nix\ Den\\"\ does\ not\ exist\."|"location":"\[14,18\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Nix\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Nix\ Den\\"\ does\ not\ exist\."|"location":"\[14,18\]"|"position":"14")\}\n?
+
+statement error con_v
+SELECT * FROM memory."Hid Den".t
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Hid\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Hid\ Den\\"\ does\ not\ exist\."|"location":"\[14,18\]"|"position":"14"),){3}("exception_type":"Catalog"|"exception_message":"Table\ with\ name\ \\"Hid\ Den\.t\\"\ does\ not\ exist\ because\ schema\ \\"Hid\ Den\\"\ does\ not\ exist\."|"location":"\[14,18\]"|"position":"14")\}\n?
+
+statement error con_v
+USE "Nix Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SET\ schema:\ No\ catalog\ \+\ schema\ named\ \\"Nix\ Den\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SET\ schema:\ No\ catalog\ \+\ schema\ named\ \\"Nix\ Den\\"\ found\.")\}\n?
+
+statement error con_v
+USE "Hid Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"SET\ schema:\ No\ catalog\ \+\ schema\ named\ \\"Hid\ Den\\"\ found\."),){1}("exception_type":"Catalog"|"exception_message":"SET\ schema:\ No\ catalog\ \+\ schema\ named\ \\"Hid\ Den\\"\ found\.")\}\n?
+
+statement error con_v
+CREATE TABLE "Nix Den".t2(x INTEGER)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Nix\ Den\ does\ not\ exist!"|"name":"Nix\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY"),){4}("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Nix\ Den\ does\ not\ exist!"|"name":"Nix\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+CREATE TABLE "Hid Den".t2(x INTEGER)
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Hid\ Den\ does\ not\ exist!"|"name":"Hid\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY"),){4}("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Hid\ Den\ does\ not\ exist!"|"name":"Hid\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+DROP SCHEMA "Nix Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Nix\ Den\ does\ not\ exist!"|"name":"Nix\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY"),){4}("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Nix\ Den\ does\ not\ exist!"|"name":"Nix\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+DROP SCHEMA "Hid Den"
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Hid\ Den\ does\ not\ exist!"|"name":"Hid\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY"),){4}("exception_type":"Catalog"|"exception_message":"Schema\ with\ name\ Hid\ Den\ does\ not\ exist!"|"name":"Hid\ Den"|"type":"Schema"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+# K23: the macros of a visible schema are listed where a hidden schema, nested in another, has its name
+# (duckdb_functions() has no schema oid): but for those that have the name of a macro of the hidden schema
+statement ok con_v
+CREATE OR REPLACE MACRO memory.vis.sm3(x) AS x + 1
+
+query TT con_v
+SELECT schema_name, function_name FROM duckdb_functions() WHERE function_name IN ('sm3', 'hm')
+----
+vis	sm3
+
+query T con_v
+SELECT proname FROM pg_catalog.pg_proc WHERE proname IN ('sm3', 'hm')
+----
+sm3
+
+statement ok con_v
+SET errors_as_json = false

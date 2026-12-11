@@ -1,0 +1,288 @@
+# name: test/sql/k_visibility_other_lookups.test
+# description: K. `visible`: the lookups that the binder of the statement doesn't make fail as for a missing name
+# group: [sql]
+
+require access_policies
+
+require ducklake
+
+require icu
+
+require json
+
+require parquet
+
+include test/sql/setup/visibility.test_template
+
+statement ok
+CREATE SEQUENCE hiddendb.main.hseq
+
+statement ok
+CREATE SEQUENCE memory.hid.hid_seq
+
+# K27: nextval, currval and setval look their sequence up with the binder that binds them. The parameters of EXECUTE,
+# the arguments of PRAGMA and the expressions of an index each have a binder of their own
+statement ok con_v
+PREPARE echo AS SELECT $1
+
+statement error con_v
+EXECUTE echo(currval('memory.main.nosuch_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(currval('memory.main.secret_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(currval('secret_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(nextval('memory.main.nosuch_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(nextval('memory.main.secret_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(setval('memory.main.nosuch_seq', 100))
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(setval('memory.main.secret_seq', 100))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+# a sequence in a hidden schema, and in a hidden catalog
+statement error con_v
+EXECUTE echo(currval('memory.nosuchschema.hid_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name hid_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(currval('memory.hid.hid_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name hid_seq does not exist!\n?
+
+statement error con_v
+EXECUTE echo(currval('nosuchdb.main.hseq'))
+----
+<REGEX>:Catalog Error: Sequence with name "nosuchdb\.main\.hseq" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+EXECUTE echo(currval('hiddendb.main.hseq'))
+----
+<REGEX>:Catalog Error: Sequence with name "hiddendb\.main\.hseq" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+# the same in a statement, whether the hidden catalog has the sequence or not
+statement error con_v
+SELECT currval('nosuchdb.main.hseq')
+----
+<REGEX>:Catalog Error: Sequence with name "nosuchdb\.main\.hseq" does not exist because schema "nosuchdb\.main" does not exist\.\n?
+
+statement error con_v
+SELECT currval('hiddendb.main.hseq')
+----
+<REGEX>:Catalog Error: Sequence with name "hiddendb\.main\.hseq" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+statement error con_v
+SELECT nextval('hiddendb.main.nosuch_seq')
+----
+<REGEX>:Catalog Error: Sequence with name "hiddendb\.main\.nosuch_seq" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+statement error con_v
+CREATE TABLE memory.vis.hidden_default(x INTEGER DEFAULT nextval('hiddendb.main.hseq'))
+----
+<REGEX>:Catalog Error: Sequence with name "hiddendb\.main\.hseq" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+# the arguments of PRAGMA are bound before the statement is planned: the error of a missing sequence suggests no
+# hidden one
+statement error con_v
+PRAGMA table_info(currval('memory.main.nosuch_seq')::VARCHAR)
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+PRAGMA table_info(currval('memory.main.secret_seq')::VARCHAR)
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+PRAGMA table_info(nextval('memory.main.secret_seq')::VARCHAR)
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+PRAGMA table_info(currval('memory.main.secret_se')::VARCHAR)
+----
+<REGEX>:Catalog Error: Sequence with name secret_se does not exist!\n?
+
+statement error con_v
+PRAGMA table_info(currval('hiddendb.main.hseq')::VARCHAR)
+----
+<REGEX>:Catalog Error: Sequence with name "hiddendb\.main\.hseq" does not exist because schema "hiddendb\.main" does not exist\.\n?
+
+# the expressions of an index
+statement error con_v
+CREATE INDEX ok_seq_key ON memory.vis.ok((a + currval('memory.main.nosuch_seq')))
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+CREATE INDEX ok_seq_key ON memory.vis.ok((a + currval('memory.main.secret_seq')))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+# the hidden sequences didn't move
+query I
+SELECT nextval('memory.main.secret_seq')
+----
+1
+
+query I
+SELECT nextval('hiddendb.main.hseq')
+----
+1
+
+# a visible sequence is found by every binder
+query I con_v
+SELECT nextval('memory.vis.ok_seq')
+----
+1
+
+query I con_v
+EXECUTE echo(currval('memory.vis.ok_seq'))
+----
+1
+
+statement error con_v
+PRAGMA table_info(currval('memory.vis.ok_seq')::VARCHAR)
+----
+<REGEX>:Catalog Error: Table with name 1 does not exist!\n?.*
+
+# K28: index_key looks its table up on its own, in any catalog: it is refused, whatever the table
+statement error con_v
+SELECT index_key({'catalog': 'memory', 'schema': 'main', 'table': 'secret'}, 'secret_salary', 1)
+----
+<REGEX>:.*access_policies.*scalar function index_key is refused.*
+
+statement error con_v
+SELECT index_key({'catalog': 'hiddendb', 'schema': 'main', 'table': 't'}, 'nosuch', 1)
+----
+<REGEX>:.*access_policies.*scalar function index_key is refused.*
+
+statement error con_v
+SELECT index_key({'catalog': 'memory', 'schema': 'vis', 'table': 'ok'}, 'ok_a', 1)
+----
+<REGEX>:.*access_policies.*scalar function index_key is refused.*
+
+statement error con_v
+EXECUTE echo(index_key({'catalog': 'memory', 'schema': 'main', 'table': 'secret'}, 'secret_salary', 1))
+----
+<REGEX>:.*access_policies.*scalar function index_key is refused.*
+
+query II
+SELECT function_kind, visible_rule FROM access_policies_function_rules() WHERE function_name = 'index_key'
+----
+scalar	refused
+
+# index_key came with a version of DuckDB. Every scalar function of the build was reviewed for lookups of its own: a
+# new one is reviewed as docs/UPDATING.md says, then added to the list
+query I
+SELECT DISTINCT function_name FROM duckdb_functions() WHERE function_type = 'scalar'
+EXCEPT
+SELECT function_name FROM read_csv('test/sql/setup/reviewed_scalar_functions.csv', header = true, delim = ',',
+                                   quote = '"', columns = {'function_name': 'VARCHAR'})
+----
+
+# policies without `visible` hide no table: index_key is theirs to call
+statement ok con_masks
+SET access_policies = '{"masks": [{"name": "m", "columns": ["memory.main.customers.email"], "default": "NULL"}]}'
+
+statement error con_masks
+SELECT index_key({'catalog': 'memory', 'schema': 'main', 'table': 'secret'}, 'nosuch', 1)
+----
+<REGEX>:Catalog Error: index_key: index "nosuch" was not found on table .*
+
+# K29: ALTER SEQUENCE ... OWNED BY looks its owner up when it runs, as a table then as a sequence of the catalog of
+# the sequence
+statement error con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.nosuch
+----
+<REGEX>:Catalog Error: CatalogElement "main\.nosuch" does not exist!\n?
+
+statement error con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret
+----
+<REGEX>:Catalog Error: CatalogElement "main\.secret" does not exist!\n?
+
+statement error con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret_seq
+----
+<REGEX>:Catalog Error: CatalogElement "main\.secret_seq" does not exist!\n?
+
+statement error con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY secret
+----
+<REGEX>:Catalog Error: CatalogElement "main\.secret" does not exist!\n?
+
+statement error con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.nosuchschema.inside
+----
+<REGEX>:Catalog Error: CatalogElement "nosuchschema\.inside" does not exist!\n?
+
+statement error con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.hid.inside
+----
+<REGEX>:Catalog Error: CatalogElement "hid\.inside" does not exist!\n?
+
+# DuckDB looks the owner up only when it runs the statement: planned without running, a missing owner and a hidden one
+# are planned alike, and fail alike once EXPLAIN ANALYZE runs the statement
+statement ok con_v
+EXPLAIN ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.nosuch
+
+statement ok con_v
+EXPLAIN ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret
+
+statement error con_v
+EXPLAIN ANALYZE ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.nosuch
+----
+<REGEX>:Catalog Error: CatalogElement "main\.nosuch" does not exist!\n?
+
+statement error con_v
+EXPLAIN ANALYZE ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.main.secret
+----
+<REGEX>:Catalog Error: CatalogElement "main\.secret" does not exist!\n?
+
+# IF EXISTS on a missing sequence does nothing, whatever the owner
+statement ok con_v
+ALTER SEQUENCE IF EXISTS memory.vis.nosuch_seq OWNED BY memory.main.nosuch
+
+statement ok con_v
+ALTER SEQUENCE IF EXISTS memory.vis.nosuch_seq OWNED BY memory.main.secret
+
+# no hidden object came to own the sequence: the session can still drop it
+statement ok con_v
+ALTER SEQUENCE memory.vis.ok_seq OWNED BY memory.vis.ok
+
+statement ok con_v
+CREATE SEQUENCE memory.vis.own_seq
+
+statement error con_v
+ALTER SEQUENCE memory.vis.own_seq OWNED BY memory.main.secret
+----
+<REGEX>:Catalog Error: CatalogElement "main\.secret" does not exist!\n?
+
+statement ok con_v
+DROP SEQUENCE memory.vis.own_seq
+
+# a connection without policies is not restricted
+statement ok
+ALTER SEQUENCE memory.main.secret_seq OWNED BY memory.main.secret

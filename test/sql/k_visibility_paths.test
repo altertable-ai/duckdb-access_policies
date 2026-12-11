@@ -1,0 +1,661 @@
+# name: test/sql/k_visibility_paths.test
+# description: K. `visible`: the indirect paths to a hidden name fail as for a missing one
+# group: [sql]
+
+require access_policies
+
+require json
+
+require parquet
+
+include test/sql/setup/visibility.test_template
+
+statement ok
+COPY (SELECT 'a' AS c) TO '{TEST_DIR}/k9_one.csv'
+
+statement ok
+COPY (SELECT '{"c": "a"}' AS j) TO '{TEST_DIR}/k9_one.json' (FORMAT csv, HEADER false, QUOTE '')
+
+statement ok
+COPY (SELECT 'a' AS c) TO '{TEST_DIR}/k9_one.parquet'
+
+# K9: names that DuckDB only resolves once the statement is bound: computed strings, variables, the parameters of
+# macros, values read at run time. None of them can be replaced before the bind, so the lookups hide them
+
+# a sequence can't be named by a value computed at run time
+statement error con_v
+SELECT nextval(name) FROM (VALUES ('memory.main.nosuch_seq')) t(name)
+----
+Binder Error: The "sequence_name" argument in function "nextval" must be a constant expression
+
+statement error con_v
+SELECT nextval(name) FROM (VALUES ('memory.main.secret_seq')) t(name)
+----
+Binder Error: The "sequence_name" argument in function "nextval" must be a constant expression
+
+statement error con_v
+SELECT currval(name) FROM (VALUES ('memory.main.nosuch_seq')) t(name)
+----
+Binder Error: The "sequence_name" argument in function "currval" must be a constant expression
+
+statement error con_v
+SELECT currval(name) FROM (VALUES ('memory.main.secret_seq')) t(name)
+----
+Binder Error: The "sequence_name" argument in function "currval" must be a constant expression
+
+# the hidden sequence didn't move
+query I
+SELECT nextval('memory.main.secret_seq')
+----
+1
+
+statement error con_v
+SELECT nextval('nosuch_seq')
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_v
+SELECT nextval('secret_seq')
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+# names computed from strings
+statement error con_v
+SELECT * FROM query_table('memory.main.' || 'nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query_table('memory.main.' || 'secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM memory.main.' || 'nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query('SELECT * FROM memory.main.' || 'secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query_table(['memory.main.customers', 'memory.main.nosuch'])
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query_table(['memory.main.customers', 'memory.main.secret'])
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query_table(['memory.main.customers', 'memory.hid.inside'])
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n(\nLINE 1: .*)?
+
+# names held in variables
+statement ok con_v
+SET VARIABLE missing_name = 'memory.main.nosuch'
+
+statement ok con_v
+SET VARIABLE hidden_name = 'memory.main.secret'
+
+statement error con_v
+SELECT * FROM query_table(getvariable('missing_name'))
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM query_table(getvariable('hidden_name'))
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+# names given to the parameters of a macro, and names in the bodies of macros the session creates
+statement ok con_v
+CREATE TEMP MACRO by_name(n) AS TABLE SELECT * FROM query_table(n)
+
+statement ok con_v
+CREATE TEMP MACRO by_query(q) AS TABLE SELECT * FROM query(q)
+
+statement ok con_v
+CREATE TEMP MACRO by_name_twice(n) AS TABLE SELECT * FROM by_name(n)
+
+statement error con_v
+SELECT * FROM by_query('SELECT * FROM memory.main.nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM by_query\('SELECT \* FROM memory\.main\.nosuch'\)\n {22}\^{44}\n?
+
+statement error con_v
+SELECT * FROM by_query('SELECT * FROM memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM by_query\('SELECT \* FROM memory\.main\.secret'\)\n {22}\^{44}\n?
+
+statement error con_v
+SELECT 1 FROM memory.main.customers, by_name_twice('memory.main.nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT 1 FROM memory\.main\.customers, by_name_twice\('memory\.main\.nosuch'\)\n {45}\^{35}\n?
+
+statement error con_v
+SELECT 1 FROM memory.main.customers, by_name_twice('memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT 1 FROM memory\.main\.customers, by_name_twice\('memory\.main\.secret'\)\n {45}\^{35}\n?
+
+statement error con_v
+CREATE TEMP MACRO read_missing() AS TABLE SELECT * FROM nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: CREATE TEMP MACRO read_missing\(\) AS TABLE SELECT \* FROM nosuch\n {64}\^{6}\n?
+
+statement error con_v
+CREATE TEMP MACRO read_hidden() AS TABLE SELECT * FROM secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: CREATE TEMP MACRO read_hidden\(\) AS TABLE SELECT \* FROM secret\n {63}\^{6}\n?
+
+statement error con_v
+CREATE TEMP MACRO call_missing(x) AS nosuch_macro(x)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: CREATE TEMP MACRO call_missing\(x\) AS nosuch_macro\(x\)\n {45}\^{15}\n?
+
+statement error con_v
+CREATE TEMP MACRO call_hidden(x) AS secret_macro(x)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: CREATE TEMP MACRO call_hidden\(x\) AS secret_macro\(x\)\n {44}\^{15}\n?
+
+statement error con_v
+SELECT * FROM by_name('memory.main.nosuch')
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n\nLINE 1: SELECT \* FROM by_name\('memory\.main\.nosuch'\)\n {22}\^{29}\n?
+
+statement error con_v
+SELECT * FROM by_name('memory.main.secret')
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: SELECT \* FROM by_name\('memory\.main\.secret'\)\n {22}\^{29}\n?
+
+# unqualified names on the search path, and functions called as methods or in lambdas
+statement error con_v
+SELECT nosuch_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n\nLINE 1: SELECT nosuch_macro\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n\nLINE 1: SELECT secret_macro\(1\)\n               \^\^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT (1).nosuch_macro()
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT (1).secret_macro()
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT list_transform([1], lambda x: nosuch_macro(x))
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT list_transform([1], lambda x: secret_macro(x))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM nosuch_table()
+----
+<REGEX>:Catalog Error: Table Function with name nosuch_table does not exist!\n\nLINE 1: SELECT \* FROM nosuch_table\(\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT * FROM secret_table()
+----
+<REGEX>:Catalog Error: Table Function with name secret_table does not exist!\n\nLINE 1: SELECT \* FROM secret_table\(\)\n                      \^\^\^\^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 'a'::nosuch_type
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n\nLINE 1: SELECT 'a'::nosuch_type\n                    \^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT 'a'::secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n\nLINE 1: SELECT 'a'::secret_type\n                    \^\^\^\^\^\^\^\^\^\^\^\n?
+
+statement error con_v
+SELECT enum_range(NULL::secret_type)
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+CREATE TEMP TABLE typed(x memory.main.secret_type)
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+CREATE TEMP TABLE seq_default(x INTEGER DEFAULT nextval('memory.main.secret_seq'))
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+# K10: names of types written in strings, which DuckDB parses and looks up when it binds a function: the columns and
+# types of file readers, and the structures of JSON functions. A hidden type would show its values in the result or
+# in the error
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'nosuch_type'})
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'memory.main.secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'STRUCT(f secret_type)[]'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', types={'c': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', types=['secret_type'])
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', dtypes={'c': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', column_types={'c': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', auto_type_candidates=['secret_type'])
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', hive_types={'c': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_json('{TEST_DIR}/k9_one.json', columns={'c': 'nosuch_type'})
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_json('{TEST_DIR}/k9_one.json', columns={'c': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_json('{TEST_DIR}/k9_one.json', columns={'c': 'hid.mood'})
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT json_transform('{"c": "a"}', '{"c": "nosuch_type"}')
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT json_transform('{"c": "a"}', '{"c": "secret_type"}')
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT json_transform_strict('{"c": "a"}', '{"c": "secret_type"}')
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT from_json('{"c": "a"}', '{"c": "memory.main.secret_type"}')
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT from_json_strict('{"c": "a"}', '{"c": ["hid.mood"]}')
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n(\nLINE 1: .*)?
+
+
+statement error con_v
+SELECT * FROM read_parquet('{TEST_DIR}/k9_one.parquet', schema=MAP {0: {name: 'c', type: 'nosuch_type', default_value: NULL}})
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_parquet('{TEST_DIR}/k9_one.parquet', schema=MAP {0: {name: 'c', type: 'secret_type', default_value: NULL}})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT to_aggregate_state(1, 'sum', ['nosuch_type'])
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT to_aggregate_state(1, 'sum', ['secret_type'])
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+COPY (SELECT 1::VARIANT AS v) TO '{TEST_DIR}/k10_v.parquet' (FORMAT parquet, SHREDDING {'v': 'nosuch_type'})
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+COPY (SELECT 1::VARIANT AS v) TO '{TEST_DIR}/k10_v.parquet' (FORMAT parquet, SHREDDING {'v': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'STRUCT(f nosuch.mood)'})
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'STRUCT(f hid.mood)'})
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'memory.nosuch.mood[]'})
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'memory.hid.mood[]'})
+----
+<REGEX>:Catalog Error: Type with name mood does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'MAP(VARCHAR, nosuch_type)'})
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'MAP(VARCHAR, secret_type)'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'nosuchdb.main.x'})
+----
+<REGEX>:Catalog Error: Type with name "nosuchdb.main.x" does not exist because schema "nosuchdb.main" does not exist.\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'hiddendb.main.x'})
+----
+<REGEX>:Catalog Error: Type with name "hiddendb.main.x" does not exist because schema "hiddendb.main" does not exist.\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'secret_type', 'd': 'nosuch_type'})
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'nosuch_type', 'd': 'secret_type'})
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n(\nLINE 1: .*)?
+
+# a string that isn't a type keeps DuckDB's own error
+statement error con_v
+SELECT * FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'secret_type('})
+----
+Invalid Input Error: Value "secret_type(" can not be converted to a DuckDB Type.
+
+# visible types work there
+query I con_v
+SELECT json_transform('{"c": "red"}', '{"c": "memory.vis.color"}')
+----
+{'c': red}
+
+query I con_v
+SELECT c FROM read_csv('{TEST_DIR}/k9_one.csv', columns={'c': 'VARCHAR'})
+----
+a
+
+# K11: objects of the host in visible schemas that use hidden ones fail when used, as if those had been dropped
+statement ok
+CREATE VIEW memory.vis.host_view AS SELECT * FROM memory.main.secret
+
+statement ok
+CREATE MACRO memory.vis.host_table_macro() AS TABLE SELECT * FROM memory.main.secret
+
+statement ok
+CREATE MACRO memory.vis.host_scalar_macro() AS (SELECT max(salary) FROM memory.main.secret)
+
+statement ok
+CREATE MACRO memory.vis.host_wrapper(x) AS memory.main.secret_macro(x)
+
+statement ok
+CREATE VIEW memory.vis.host_view_of_view AS SELECT * FROM memory.vis.host_view
+
+statement ok
+CREATE TABLE memory.vis.host_default(id INTEGER DEFAULT nextval('memory.main.secret_seq'), n INTEGER)
+
+statement ok
+CREATE TABLE memory.vis.host_check(n INTEGER CHECK (memory.main.secret_macro(n) > 0))
+
+statement error con_v
+SELECT * FROM memory.vis.host_view
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+SELECT * FROM memory.vis.host_view_of_view
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_v
+SELECT * FROM memory.vis.host_table_macro()
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT memory.vis.host_scalar_macro()
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+SELECT memory.vis.host_wrapper(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n(\nLINE 1: .*)?
+
+statement error con_v
+INSERT INTO memory.vis.host_default(n) VALUES (1)
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_v
+INSERT INTO memory.vis.host_check VALUES (1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n(\nLINE 1: .*)?
+
+query I
+SELECT count(*) FROM memory.vis.host_default
+----
+0
+
+# K12: listings keep their rows to visible objects however they are reached: through a view or a macro of the host,
+# qualified, through PRAGMA, pg_catalog and information_schema
+statement ok
+CREATE VIEW memory.vis.all_tables AS SELECT database_name, schema_name, table_name FROM duckdb_tables()
+
+statement ok
+CREATE MACRO memory.vis.list_tables() AS TABLE SELECT database_name, schema_name, table_name FROM duckdb_tables()
+
+query III con_v
+SELECT * FROM memory.vis.all_tables WHERE table_name NOT LIKE 'host_%' ORDER BY ALL
+----
+memory	main	customers
+memory	vis	ok
+
+query III con_v
+SELECT * FROM memory.vis.list_tables() WHERE table_name NOT LIKE 'host_%' ORDER BY ALL
+----
+memory	main	customers
+memory	vis	ok
+
+query III con_v
+SELECT database_name, schema_name, table_name FROM system.main.duckdb_tables() WHERE table_name NOT LIKE 'host_%'
+ORDER BY ALL
+----
+memory	main	customers
+memory	vis	ok
+
+statement ok con_v
+CREATE TEMP VIEW my_tables AS SELECT table_name FROM duckdb_tables() WHERE table_name NOT LIKE 'host_%'
+
+query I con_v
+SELECT * FROM my_tables ORDER BY ALL
+----
+customers
+ok
+
+query I con_v
+PRAGMA show_tables
+----
+customers
+my_tables
+v_secret
+
+query I con_v
+SELECT name FROM (SHOW TABLES FROM memory.main) ORDER BY ALL
+----
+customers
+v_secret
+
+query I con_v
+SELECT count(*) FROM duckdb_functions() WHERE function_name IN ('secret_macro', 'secret_table', 'm')
+----
+0
+
+query I con_v
+SELECT count(*) FROM duckdb_types() WHERE type_name IN ('secret_type', 'mood')
+----
+0
+
+query I con_v
+SELECT count(*) FROM pg_catalog.pg_class WHERE relname IN ('secret', 'acl', 'inside', 't', 'nested', 'secret_salary', 'secret_seq')
+----
+0
+
+query I con_v
+SELECT count(*) FROM pg_catalog.pg_namespace WHERE nspname IN ('hid')
+----
+0
+
+query I con_v
+SELECT count(*) FROM pg_catalog.pg_proc WHERE proname IN ('secret_macro', 'secret_table', 'm')
+----
+0
+
+query I con_v
+SELECT count(*) FROM pg_catalog.pg_type WHERE typname IN ('secret_type', 'mood')
+----
+0
+
+query I con_v
+SELECT count(*) FROM pg_catalog.pg_settings WHERE name = 'access_policies'
+----
+0
+
+query II con_v
+SELECT catalog_name, schema_name FROM information_schema.schemata WHERE catalog_name NOT IN ('system', 'temp') ORDER BY ALL
+----
+memory	main
+memory	vis
+
+query I con_v
+SELECT DISTINCT table_name FROM information_schema.columns WHERE table_name NOT LIKE 'host_%' ORDER BY ALL
+----
+all_tables
+customers
+my_tables
+ok
+v_secret
+
+query I con_v
+SELECT count(*) FROM information_schema.table_constraints WHERE table_name IN ('secret', 'fk_parent', 'fk_child', 'inside', 't')
+----
+0
+
+# K13: what the session can read about its own statements doesn't name the hidden objects that policies read
+query II con_v
+EXPLAIN ANALYZE SELECT * FROM memory.main.customers
+----
+analyzed_plan	<!REGEX>:.*(acl|secret).*
+
+statement ok con_v
+SET explain_output = 'all'
+
+query II con_v
+EXPLAIN SELECT * FROM memory.main.customers
+----
+logical_plan	<!REGEX>:.*(acl|secret).*
+logical_opt	<!REGEX>:.*(acl|secret).*
+physical_plan	<!REGEX>:.*(acl|secret).*
+
+statement ok con_v
+RESET explain_output
+
+statement ok con_v
+SET enable_profiling = 'json'
+
+statement ok con_v
+SET profiling_output = '{TEST_DIR}/k13_profile.json'
+
+statement ok con_v
+SELECT * FROM memory.main.customers
+
+statement ok con_v
+SET enable_profiling = 'no_output'
+
+query I con_v
+SELECT content LIKE '%customers%' AND content NOT LIKE '%acl%' FROM read_text('{TEST_DIR}/k13_profile.json')
+----
+true
+
+# the errors in JSON are those of missing objects too. DuckDB writes the keys in an order that depends on the
+# standard library, so these match the same keys and values in any order
+statement ok con_v
+SET errors_as_json = true
+
+statement error con_v
+SELECT * FROM memory.main.nosuch
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table with name nosuch does not exist!"|"name":"nosuch"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table with name nosuch does not exist!"|"name":"nosuch"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM memory.main.secret
+----
+<REGEX>:\{(("exception_type":"Catalog"|"exception_message":"Table with name secret does not exist!"|"name":"secret"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY"),){6}("exception_type":"Catalog"|"exception_message":"Table with name secret does not exist!"|"name":"secret"|"location":"\[14,18\]"|"position":"14"|"type":"Table"|"error_subtype":"MISSING_ENTRY")\}\n?
+
+statement error con_v
+SELECT * FROM hiddendb.main.t
+----
+<!REGEX>:.*(access_policies|visible|_missing_).*
+
+statement error con_v
+SELECT 'a'::secret_type
+----
+<!REGEX>:.*(access_policies|visible|_missing_).*
+
+statement ok con_v
+SET errors_as_json = false

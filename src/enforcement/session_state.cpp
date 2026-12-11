@@ -4,6 +4,7 @@
 #include "bind_wrappers.hpp"
 #include "enforcement_context.hpp"
 #include "policy_errors.hpp"
+#include "session_path.hpp"
 
 namespace duckdb {
 
@@ -60,7 +61,12 @@ void AccessPoliciesState::Latch(ClientContext &context, const Value &value) {
 		// RESET of a setting that has no value: nothing to do
 		return;
 	}
-	policies = AccessPolicies::Parse(context, StringValue::Get(value));
+	auto parsed = AccessPolicies::Parse(context, StringValue::Get(value));
+	if (parsed->visible) {
+		Visibility visibility(context, parsed->visible);
+		SessionPath::CheckSession(visibility);
+	}
+	policies = std::move(parsed);
 }
 
 void AccessPoliciesState::StatementBegin(ClientContext &context) {
@@ -69,6 +75,39 @@ void AccessPoliciesState::StatementBegin(ClientContext &context) {
 
 void AccessPoliciesState::QueryEnd() {
 	enforcement.reset();
+	pending_error.reset();
+}
+
+bool AccessPoliciesState::CanRequestRebind() {
+	auto latched = GetPolicies();
+	return latched && latched->visible;
+}
+
+RebindQueryInfo AccessPoliciesState::OnPlanningError(ClientContext &context, SQLStatement &statement,
+                                                     ErrorData &error) {
+	if (pending_error) {
+		// the rebind raised the pending error: it is final
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	auto enforcement = Enforcement(context);
+	if (!enforcement || !enforcement->visibility.Restricts()) {
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	auto rewritten = enforcement->hidden_names.Rewrite(statement, error);
+	if (!rewritten) {
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	pending_error = make_uniq<ErrorData>(std::move(*rewritten));
+	return RebindQueryInfo::ATTEMPT_TO_REBIND;
+}
+
+void AccessPoliciesState::ThrowPendingError(ClientContext &context) {
+	auto state = Get(context);
+	if (!state || !state->pending_error) {
+		return;
+	}
+	auto pending = std::move(state->pending_error);
+	pending->Throw();
 }
 
 RebindQueryInfo AccessPoliciesState::OnRebindPreparedStatement(ClientContext &context,

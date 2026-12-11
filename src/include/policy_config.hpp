@@ -29,8 +29,9 @@ struct TagSelector {
 struct QualifiedObjectName {
 	vector<string> parts;
 
-	//! Parses a dotted name, where each part may be double-quoted
-	static QualifiedObjectName Parse(const string &text, idx_t expected_parts, const string &policy_name);
+	//! Parses a dotted name, where each part may be double-quoted. `owner` names what the name belongs to, for error
+	//! messages (`policy "name"`)
+	static QualifiedObjectName Parse(const string &text, idx_t expected_parts, const string &owner);
 	//! A key that two names have in common when they are equal, compared case-insensitively
 	static string Key(const vector<string> &parts);
 };
@@ -72,6 +73,32 @@ struct RowFilterPolicy {
 	PolicyExpression filter;
 };
 
+//! The objects a connection may see (the `visible` allow-list, with the system and temp catalogs), as keys of their
+//! names. Visibility adds the tables and views that the tag selectors select
+struct VisibleObjects {
+	//! Keys (QualifiedObjectName::Key) of the listed catalogs, schemas (catalog.schema) and entries
+	//! (catalog.schema.name): visible with everything in them
+	unordered_set<string> catalogs;
+	unordered_set<string> schemas;
+	unordered_set<string> entries;
+	//! Keys of the parents of what is listed: visible, but not the rest of their content
+	unordered_set<string> catalog_parents;
+	unordered_set<string> schema_parents;
+	//! The tag selectors: DuckLake tables and views with a matching tag are visible
+	vector<TagSelector> tags;
+
+	//! Lists a catalog (1 part), schema (2 parts) or entry (3 parts)
+	void Add(const vector<string> &parts);
+
+	//! Whether the names listed make it visible
+	bool CatalogListed(const string &catalog) const;
+	bool SchemaListed(const string &catalog, const string &schema) const;
+	bool EntryListed(const string &catalog, const string &schema, const string &name) const;
+	//! Whether it is listed with everything in it
+	bool CatalogFullyListed(const string &catalog) const;
+	bool SchemaFullyListed(const string &catalog, const string &schema) const;
+};
+
 //! The value of the `access_policies` setting
 struct AccessPolicies {
 	optional<string> principal;
@@ -79,9 +106,11 @@ struct AccessPolicies {
 	unordered_map<string, string> attributes;
 	vector<MaskPolicy> masks;
 	vector<RowFilterPolicy> row_filters;
+	//! The `visible` allow-list, or nullptr when every object is visible
+	shared_ptr<const VisibleObjects> visible;
 
 	bool HasPolicies() const {
-		return !masks.empty() || !row_filters.empty();
+		return !masks.empty() || !row_filters.empty() || visible;
 	}
 	//! Whether a policy could match a table of the catalog: if not, its metadata need not be read
 	bool CouldMatchCatalog(const string &catalog) const;

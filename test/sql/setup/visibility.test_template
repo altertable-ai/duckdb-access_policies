@@ -1,0 +1,91 @@
+statement ok
+ATTACH ':memory:' AS hiddendb
+
+statement ok
+CREATE TABLE hiddendb.main.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.vis
+
+statement ok
+CREATE SCHEMA memory.hid
+
+statement ok
+CREATE TABLE memory.vis.ok(a INTEGER)
+
+statement ok
+INSERT INTO memory.vis.ok VALUES (1)
+
+statement ok
+CREATE TABLE memory.hid.inside(a INTEGER)
+
+statement ok
+CREATE MACRO memory.hid.m(x) AS x + 1
+
+statement ok
+CREATE TABLE memory.main.customers(id INTEGER, email VARCHAR)
+
+statement ok
+INSERT INTO memory.main.customers VALUES (1, 'a@x.io'), (2, 'b@x.io')
+
+statement ok
+CREATE TABLE memory.main.secret(id INTEGER, salary INTEGER)
+
+statement ok
+INSERT INTO memory.main.secret VALUES (1, 100)
+
+statement ok
+CREATE TABLE memory.main.acl(id INTEGER)
+
+statement ok
+INSERT INTO memory.main.acl VALUES (1)
+
+statement ok
+CREATE VIEW memory.main.v_secret AS SELECT * FROM memory.main.secret
+
+statement ok
+CREATE MACRO memory.main.secret_macro(x) AS x
+
+statement ok
+CREATE SEQUENCE memory.main.secret_seq
+
+statement ok
+CREATE MACRO memory.main.secret_table() AS TABLE SELECT 1
+
+statement ok
+CREATE TYPE memory.main.secret_type AS ENUM ('a')
+
+statement ok
+CREATE INDEX ok_a ON memory.vis.ok(a)
+
+statement ok
+CREATE INDEX secret_salary ON memory.main.secret(salary)
+
+statement ok
+CREATE SEQUENCE memory.vis.ok_seq
+
+statement ok
+CREATE TYPE memory.vis.color AS ENUM ('red')
+
+statement ok
+CREATE TYPE memory.hid.mood AS ENUM ('ok')
+
+# a schema nested in a hidden one, with the name of a visible one
+statement ok
+CREATE SCHEMA memory.hid.vis
+
+statement ok
+CREATE TABLE memory.hid.vis.nested(x INTEGER)
+
+statement ok
+CREATE TABLE memory.main.fk_parent(id INTEGER PRIMARY KEY)
+
+statement ok
+CREATE TABLE memory.main.fk_child(pid INTEGER REFERENCES memory.main.fk_parent(id), n INTEGER CHECK (n > 0))
+
+# con_v sees memory.main.customers, the view memory.main.v_secret and the whole schema memory.vis. Not memory.main.secret,
+# memory.main.acl (which the row filter of customers reads), the schema memory.hid, nor the catalog hiddendb
+statement ok con_v
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.v_secret"]},
+                                     {"schemas": ["memory.vis"]}],
+  "row_filters": [{"name": "acl", "tables": ["memory.main.customers"], "filter": "id IN (SELECT id FROM memory.main.acl)"}]}$$

@@ -14,6 +14,8 @@
 
 namespace duckdb {
 
+class Visibility;
+
 struct ClosedPath {
 	//! The path, normalized: absolute, lowercased, and remote paths without their scheme
 	string path;
@@ -25,7 +27,8 @@ struct ClosedPath {
 //! statement of a connection with policies can attach or detach a database
 class PathGuard {
 public:
-	explicit PathGuard(ClientContext &context);
+	//! The errors don't name the catalogs that are not visible
+	PathGuard(ClientContext &context, Visibility &visibility);
 
 	//! Throws when `path`, or any path the glob pattern `path` can match, is a closed path or lies under one.
 	//! `what` names the operation in the error
@@ -38,6 +41,7 @@ private:
 	const vector<ClosedPath> &ClosedPaths();
 
 	ClientContext &context;
+	Visibility &visibility;
 	optional<vector<ClosedPath>> closed;
 };
 

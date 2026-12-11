@@ -21,7 +21,7 @@ namespace duckdb {
 // calls the callback of its slot. The wrapper only depends on its own address, so functions that other extensions
 // copy from the catalog after it was wrapped still reach their original callback.
 static constexpr idx_t TABLE_SLOT_COUNT = 1024;
-//! Only the few refused scalar functions are wrapped (see FunctionRules::RefusedScalarFunctions)
+//! Only the few scalar functions that have a rule are wrapped (see FunctionRules::ScalarFunctionsWithRules)
 static constexpr idx_t SCALAR_SLOT_COUNT = 16;
 
 namespace {
@@ -74,8 +74,8 @@ static void CheckBind(ClientContext &context, TableFunctionBindInput &input) {
 	}
 	auto enforcement = AccessPoliciesState::Enforcement(context);
 	if (enforcement) {
-		FunctionRules::Check(FunctionKind::TABLE, enforcement->paths,
-		                     input.table_function.GetName().GetIdentifierName(), input.inputs, input.named_parameters);
+		FunctionRules::CheckTableBind(*enforcement, input.table_function.GetName().GetIdentifierName(), input.inputs,
+		                              input.named_parameters);
 	}
 }
 
@@ -89,6 +89,8 @@ static unique_ptr<LogicalOperator> GuardedBindOperator(ClientContext &context, T
                                                        TableIndex bind_index, vector<Identifier> &return_names);
 template <idx_t SLOT>
 static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input);
+template <idx_t SLOT>
+static void GuardedScalarResolveTypes(ResolveScalarFunctionTypesInput &input);
 
 template <size_t... SLOTS>
 static std::array<table_function_bind_t, TABLE_SLOT_COUNT> MakeBindWrappers(std::index_sequence<SLOTS...>) {
@@ -108,6 +110,11 @@ template <size_t... SLOTS>
 static std::array<bind_scalar_function_t, SCALAR_SLOT_COUNT> MakeScalarBindWrappers(std::index_sequence<SLOTS...>) {
 	return {{GuardedScalarBind<SLOTS>...}};
 }
+template <size_t... SLOTS>
+static std::array<resolve_scalar_types_t, SCALAR_SLOT_COUNT>
+MakeScalarResolveTypesWrappers(std::index_sequence<SLOTS...>) {
+	return {{GuardedScalarResolveTypes<SLOTS>...}};
+}
 
 namespace {
 
@@ -116,13 +123,15 @@ struct Guards {
 	    : binds(MakeBindWrappers(std::make_index_sequence<TABLE_SLOT_COUNT>())),
 	      bind_replaces(MakeBindReplaceWrappers(std::make_index_sequence<TABLE_SLOT_COUNT>())),
 	      bind_operators(MakeBindOperatorWrappers(std::make_index_sequence<TABLE_SLOT_COUNT>())),
-	      scalar_binds(MakeScalarBindWrappers(std::make_index_sequence<SCALAR_SLOT_COUNT>())) {
+	      scalar_binds(MakeScalarBindWrappers(std::make_index_sequence<SCALAR_SLOT_COUNT>())),
+	      scalar_resolve_types(MakeScalarResolveTypesWrappers(std::make_index_sequence<SCALAR_SLOT_COUNT>())) {
 	}
 
 	GuardTable<table_function_bind_t, TABLE_SLOT_COUNT> binds;
 	GuardTable<table_function_bind_replace_t, TABLE_SLOT_COUNT> bind_replaces;
 	GuardTable<table_function_bind_operator_t, TABLE_SLOT_COUNT> bind_operators;
 	GuardTable<bind_scalar_function_t, SCALAR_SLOT_COUNT> scalar_binds;
+	GuardTable<resolve_scalar_types_t, SCALAR_SLOT_COUNT> scalar_resolve_types;
 	//! Guards the tables while functions are wrapped; the wrappers only read slots that were filled before
 	mutex lock;
 	atomic<bool> complete {true};
@@ -156,7 +165,13 @@ static unique_ptr<FunctionData> GuardedBind(ClientContext &context, TableFunctio
 template <idx_t SLOT>
 static unique_ptr<TableRef> GuardedBindReplace(ClientContext &context, TableFunctionBindInput &input) {
 	CheckBind(context, input);
-	return GetGuards().bind_replaces.originals[SLOT](context, input);
+	auto result = GetGuards().bind_replaces.originals[SLOT](context, input);
+	auto enforcement = AccessPoliciesState::Enforcement(context);
+	if (result && input.binder && enforcement) {
+		// DuckDB binds the replacement next: its hidden names are replaced first
+		enforcement->hidden_names.RenameReplacement(*result);
+	}
+	return result;
 }
 
 template <idx_t SLOT>
@@ -170,11 +185,19 @@ template <idx_t SLOT>
 static unique_ptr<FunctionData> GuardedScalarBind(BindScalarFunctionInput &input) {
 	auto enforcement = AccessPoliciesState::Enforcement(input.GetClientContext());
 	if (enforcement) {
-		FunctionRules::Check(FunctionKind::SCALAR, enforcement->paths,
-		                     input.GetBoundFunction().GetName().GetIdentifierName(), {}, {});
+		FunctionRules::CheckScalarBind(*enforcement, input);
 	}
 	auto original = GetGuards().scalar_binds.originals[SLOT];
 	return original ? original(input) : nullptr;
+}
+
+template <idx_t SLOT>
+static void GuardedScalarResolveTypes(ResolveScalarFunctionTypesInput &input) {
+	auto enforcement = AccessPoliciesState::Enforcement(input.GetClientContext());
+	if (enforcement) {
+		FunctionRules::CheckScalarTypes(*enforcement, input.GetBoundFunction().GetName().GetIdentifierName());
+	}
+	GetGuards().scalar_resolve_types.originals[SLOT](input);
 }
 
 static void WrapTableFunctions(Guards &guards, SchemaCatalogEntry &schema) {
@@ -214,7 +237,7 @@ static void WrapTableFunctions(Guards &guards, SchemaCatalogEntry &schema) {
 }
 
 static void WrapScalarFunctions(Guards &guards, DatabaseInstance &db, SchemaCatalogEntry &schema) {
-	for (auto &name : FunctionRules::RefusedScalarFunctions()) {
+	for (auto &name : FunctionRules::ScalarFunctionsWithRules()) {
 		auto entry = schema.GetEntry(CatalogTransaction::GetSystemTransaction(db), CatalogType::SCALAR_FUNCTION_ENTRY,
 		                             Identifier(name));
 		if (!entry || entry->type != CatalogType::SCALAR_FUNCTION_ENTRY) {
@@ -223,7 +246,11 @@ static void WrapScalarFunctions(Guards &guards, DatabaseInstance &db, SchemaCata
 		auto &functions = entry->Cast<ScalarFunctionCatalogEntry>().functions;
 		bool guarded = true;
 		for (auto &function : functions.functions) {
-			guarded = guarded && guards.scalar_binds.IsWrapper(function->GetBindCallback());
+			// a function resolves its types before it binds; a missing callback is never called, so it needs no
+			// wrapper
+			auto resolve_types = function->GetResolveTypesCallback();
+			guarded = guarded && guards.scalar_binds.IsWrapper(function->GetBindCallback()) &&
+			          (!resolve_types || guards.scalar_resolve_types.IsWrapper(resolve_types));
 		}
 		if (guarded) {
 			continue;
@@ -233,6 +260,11 @@ static void WrapScalarFunctions(Guards &guards, DatabaseInstance &db, SchemaCata
 			auto callback = function.GetBindCallback();
 			guards.Wrap(guards.scalar_binds, callback);
 			function.SetBindCallback(callback);
+			auto resolve_types = function.GetResolveTypesCallback();
+			if (resolve_types) {
+				guards.Wrap(guards.scalar_resolve_types, resolve_types);
+				function.SetResolveTypesCallback(resolve_types);
+			}
 		});
 	}
 }

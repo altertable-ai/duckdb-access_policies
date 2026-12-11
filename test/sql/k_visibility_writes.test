@@ -1,0 +1,371 @@
+# name: test/sql/k_visibility_writes.test
+# description: K. `visible`: writes and DDL whose policies or dependents are hidden
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K8: writes and DDL whose policies or dependents are hidden. COPY FROM a hidden table fails as for a missing one,
+# without naming its policies; a DROP, an ALTER or a write that an object the session can't see depends on is refused
+# without naming it (only that some object depends on it can be told)
+statement ok
+CREATE TABLE memory.main.pk(id INTEGER PRIMARY KEY)
+
+statement ok
+INSERT INTO memory.main.pk VALUES (1), (2)
+
+statement ok
+CREATE SEQUENCE memory.vis.dep_seq
+
+statement ok
+CREATE TYPE memory.vis.dep_type AS ENUM ('x')
+
+statement ok
+CREATE TABLE memory.main.hid_dep(id INTEGER DEFAULT nextval('memory.vis.dep_seq'), c memory.vis.dep_type,
+                                 r INTEGER REFERENCES memory.main.pk(id))
+
+statement ok
+INSERT INTO memory.main.hid_dep VALUES (1, 'x', 1)
+
+statement ok
+CREATE SEQUENCE memory.vis.vdep_seq
+
+statement ok
+CREATE TABLE memory.vis.vdep(id INTEGER DEFAULT nextval('memory.vis.vdep_seq'))
+
+statement ok con_k8
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.pk"]}, {"schemas": ["memory.vis"]}],
+  "masks": [{"name": "salary_mask", "columns": ["memory.main.secret.salary"], "default": "NULL"},
+            {"name": "dep_mask", "columns": ["memory.main.hid_dep.r"], "default": "NULL"}]}$$
+
+statement error con_k8
+COPY memory.main.secret FROM '__TEST_DIR__/k8.csv'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+DROP SEQUENCE memory.vis.dep_seq
+----
+<REGEX>:Permission Error: access_policies: DROP on sequence memory\.vis\.dep_seq is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+DROP TYPE memory.vis.dep_type
+----
+<REGEX>:Permission Error: access_policies: DROP on type memory\.vis\.dep_type is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+DROP TABLE memory.main.pk
+----
+<REGEX>:Permission Error: access_policies: DROP on table memory\.main\.pk is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+ALTER TABLE memory.main.pk RENAME COLUMN id TO id2
+----
+<REGEX>:Permission Error: access_policies: ALTER on table memory\.main\.pk is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k8
+DELETE FROM memory.main.pk WHERE id = 1
+----
+<REGEX>:Permission Error: access_policies: DELETE on table memory\.main\.pk is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k8
+UPDATE memory.main.pk SET id = 3 WHERE id = 2
+----
+<REGEX>:Permission Error: access_policies: UPDATE on table memory\.main\.pk is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+# an insert into the referenced table can't break the foreign key, so it tells nothing, and works
+statement ok con_k8
+INSERT INTO memory.main.pk VALUES (9)
+
+# dependents the session sees are named, as by stock DuckDB
+statement error con_k8
+DROP SEQUENCE memory.vis.vdep_seq
+----
+<REGEX>:Dependency Error: .*vdep.*
+
+statement ok con_k8
+DROP TABLE memory.vis.vdep
+
+statement ok con_k8
+DROP SEQUENCE memory.vis.vdep_seq
+
+# a write to a hidden table that a policy protects fails as for a missing table, without naming the policy
+statement error con_k8
+INSERT INTO memory.main.nosuch VALUES (1, 1)
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_k8
+INSERT INTO memory.main.secret VALUES (1, 1)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+UPDATE memory.main.secret SET salary = 0
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_k8
+DELETE FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+TRUNCATE memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_k8
+TRUNCATE memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+MERGE INTO memory.main.nosuch USING (SELECT 1 AS id) s ON s.id = nosuch.id WHEN MATCHED THEN DELETE
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?.*
+
+statement error con_k8
+MERGE INTO memory.main.secret USING (SELECT 1 AS id) s ON s.id = secret.id WHEN MATCHED THEN DELETE
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?.*
+
+statement error con_k8
+MERGE INTO memory.vis.vdep_seq_target USING memory.main.secret s ON true WHEN MATCHED THEN DELETE
+----
+<REGEX>:Catalog Error: Table with name .* does not exist!.*
+
+statement error con_k8
+INSERT INTO memory.main.customers SELECT id, 'x' FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_k8
+UPDATE memory.main.pk SET id = id WHERE id IN (SELECT id FROM memory.main.secret)
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+statement error con_k8
+COPY (SELECT * FROM memory.main.secret) TO '{TEST_DIR}/k8_out.csv'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n\nLINE 1: .*
+
+# the indexes, columns and comments of hidden objects fail as those of missing ones
+statement error con_k8
+DROP INDEX memory.main.nosuch_index
+----
+<REGEX>:Catalog Error: Index with name nosuch_index does not exist!\n?
+
+statement error con_k8
+DROP INDEX memory.main.secret_salary
+----
+<REGEX>:Catalog Error: Index with name secret_salary does not exist!\n?
+
+statement error con_k8
+DROP INDEX secret_salary
+----
+<REGEX>:Catalog Error: Index with name secret_salary does not exist!\n?
+
+statement ok con_k8
+DROP INDEX IF EXISTS memory.main.secret_salary
+
+query I
+SELECT count(*) FROM duckdb_indexes() WHERE index_name = 'secret_salary'
+----
+1
+
+statement error con_k8
+COMMENT ON INDEX memory.main.nosuch_index IS 'x'
+----
+<REGEX>:Catalog Error: Index with name nosuch_index does not exist!\n?
+
+statement error con_k8
+COMMENT ON INDEX memory.main.secret_salary IS 'x'
+----
+<REGEX>:Catalog Error: Index with name secret_salary does not exist!\n?
+
+statement error con_k8
+COMMENT ON COLUMN memory.main.nosuch.salary IS 'x'
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?
+
+statement error con_k8
+COMMENT ON COLUMN memory.main.secret.salary IS 'x'
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?
+
+statement error con_k8
+COMMENT ON SEQUENCE memory.main.nosuch_seq IS 'x'
+----
+<REGEX>:Catalog Error: Sequence with name nosuch_seq does not exist!\n?
+
+statement error con_k8
+COMMENT ON SEQUENCE memory.main.secret_seq IS 'x'
+----
+<REGEX>:Catalog Error: Sequence with name secret_seq does not exist!\n?
+
+statement error con_k8
+COMMENT ON TYPE memory.main.nosuch_type IS 'x'
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?
+
+statement error con_k8
+COMMENT ON TYPE memory.main.secret_type IS 'x'
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?
+
+statement error con_k8
+ALTER SEQUENCE memory.main.nosuch_seq RESTART
+----
+<REGEX>:.*nosuch_seq.*
+
+statement error con_k8
+ALTER SEQUENCE memory.main.secret_seq RESTART
+----
+<REGEX>:.*secret_seq.*
+
+query I
+SELECT count(*) FROM duckdb_tables() WHERE comment IS NOT NULL AND comment <> ''
+----
+0
+
+# K21: a foreign key to a hidden table, from a visible one: whether a write succeeds would tell whether a hidden row
+# holds the key, so INSERT, UPDATE and COPY FROM on the referencing table are refused, whatever the key
+statement ok con_k21
+SET access_policies = '{"visible": [{"tables": ["memory.main.fk_child"]}]}'
+
+statement error con_k21
+INSERT INTO memory.main.fk_child VALUES (1, 1)
+----
+<REGEX>:Permission Error: access_policies: INSERT on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+INSERT INTO memory.main.fk_child VALUES (2, 1)
+----
+<REGEX>:Permission Error: access_policies: INSERT on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+UPDATE memory.main.fk_child SET pid = 1
+----
+<REGEX>:Permission Error: access_policies: UPDATE on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+COPY memory.main.fk_child FROM '{TEST_DIR}/k21.csv'
+----
+<REGEX>:Permission Error: access_policies: COPY FROM on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+statement error con_k21
+MERGE INTO memory.main.fk_child USING (SELECT 1 AS pid) s ON s.pid = fk_child.pid WHEN NOT MATCHED THEN INSERT VALUES (1, 1)
+----
+<REGEX>:Permission Error: access_policies: .* on table memory\.main\.fk_child is refused while policies are set: a foreign key links it to a table that is not visible\n?
+
+query I
+SELECT count(*) FROM memory.main.fk_child
+----
+0
+
+# COMMENT ON COLUMN of visible tables and views works (DuckDB resolves whether it names a table or a view when it binds)
+statement ok
+CREATE TABLE memory.vis.commented(x INTEGER)
+
+statement ok
+CREATE VIEW memory.vis.commented_view AS SELECT 1 AS y
+
+statement ok con_k8
+COMMENT ON COLUMN memory.vis.commented.x IS 'cx'
+
+statement ok con_k8
+COMMENT ON COLUMN memory.vis.commented_view.y IS 'cy'
+
+query II con_k8
+SELECT column_name, comment FROM duckdb_columns() WHERE table_name LIKE 'commented%' ORDER BY ALL
+----
+x	cx
+y	cy
+
+statement error con_k8
+COMMENT ON COLUMN memory.hid.inside.a IS 'x'
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement error con_k8
+COMMENT ON COLUMN memory.vis.commented.nosuch IS 'x'
+----
+<REGEX>:.*nosuch.*
+
+# K22: DROP SCHEMA without CASCADE of a schema that isn't empty fails with an error that names every entry in it: it is
+# refused, naming none of them, when one of them is not visible (an entry of a partly visible schema that isn't listed,
+# a schema nested in a schema of a catalog that isn't listed). A schema whose entries are all visible fails with
+# DuckDB's error, and an empty one is dropped
+statement ok
+CREATE SCHEMA memory.k22_partly
+
+statement ok
+CREATE TABLE memory.k22_partly.listed(x INTEGER)
+
+statement ok
+CREATE VIEW memory.k22_partly.payroll AS SELECT 1 AS x
+
+statement ok
+CREATE MACRO memory.k22_partly.bonus(x) AS x
+
+statement ok
+CREATE SCHEMA memory.k22_full
+
+statement ok
+CREATE TABLE memory.k22_full.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.k22_full.nested_secret
+
+statement ok
+CREATE TABLE memory.k22_full.nested_secret.inner_t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.k22_open
+
+statement ok
+CREATE TABLE memory.k22_open.t(x INTEGER)
+
+statement ok
+CREATE SCHEMA memory.k22_empty
+
+statement ok con_k22
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.k22_partly.listed"]},
+                                     {"schemas": ["memory.k22_full", "memory.k22_open", "memory.k22_empty"]}]}$$
+
+statement error con_k22
+DROP SCHEMA memory.k22_partly
+----
+<REGEX>:Permission Error: access_policies: DROP on schema memory\.k22_partly is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k22
+DROP SCHEMA memory.k22_full
+----
+<REGEX>:Permission Error: access_policies: DROP on schema memory\.k22_full is refused while policies are set: an object that is not visible depends on it\n?
+
+statement error con_k22
+DROP SCHEMA memory.k22_open
+----
+<REGEX>:Dependency Error: Cannot drop entry "k22_open" because there are entries that depend on it\.\ntable "t" depends on schema "k22_open"\.\nUse DROP\.\.\.CASCADE to drop all dependents\.\n?
+
+statement ok con_k22
+DROP SCHEMA memory.k22_empty
+
+# K26: the refusal of a write to a table that policies protect doesn't name the policies, which the session can't read
+statement error con_v
+INSERT INTO memory.main.customers VALUES (9, 'z@x.io')
+----
+<REGEX>:Permission Error: access_policies: INSERT on table memory\.main\.customers is refused: policies protect the table\n?
+
+statement error con_v
+UPDATE memory.main.customers SET email = 'z'
+----
+<REGEX>:Permission Error: access_policies: UPDATE on table memory\.main\.customers is refused: policies protect the table\n?
+
+statement error con_v
+DELETE FROM memory.main.customers
+----
+<REGEX>:Permission Error: access_policies: DELETE on table memory\.main\.customers is refused: policies protect the table\n?
+

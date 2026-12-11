@@ -1,0 +1,439 @@
+# name: test/sql/k_visibility_definitions.test
+# description: K. `visible`: hidden names in what DuckDB binds with lookups of its own, or looks up when it runs
+# group: [sql]
+
+require access_policies
+
+include test/sql/setup/visibility.test_template
+
+# K11: the definitions of views and tables, which DuckDB binds with lookups of its own. A hidden name fails there as
+# a missing one whatever else is wrong in the definition: an error on what the hidden object is (its columns, the
+# parameters of a macro) would tell that it exists. Each hidden case follows a missing case
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT zzcol FROM memory.nosuchschema.inside
+----
+<REGEX>:Catalog Error: Table with name "nosuchschema\.inside" does not exist because schema "nosuchschema" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT zzcol FROM memory.hid.inside
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT zzcol FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT zzcol FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE VIEW memory.vis.v8(a, b, c) AS SELECT * FROM memory.main.nosuch
+----
+<REGEX>:Catalog Error: Table with name nosuch does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE VIEW memory.vis.v8(a, b, c) AS SELECT * FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE OR REPLACE VIEW memory.vis.v8 AS SELECT id + 'x' FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?(\nLINE 1: .*)?
+
+statement error con_v
+EXPLAIN CREATE VIEW memory.vis.v8 AS SELECT zzcol FROM memory.main.secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?(\nLINE 1: .*)?
+
+# a hidden macro called with the wrong number of arguments
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT memory.main.nosuch_macro(1, 2, 3)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n?.*
+
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT memory.main.secret_macro(1, 2, 3)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT nosuchdb.main.f(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name "nosuchdb\.main\.f" does not exist because schema "nosuchdb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE VIEW memory.vis.v8 AS SELECT hiddendb.main.f(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name "hiddendb\.main\.f" does not exist because schema "hiddendb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER DEFAULT memory.main.nosuch_macro(1, 2, 3))
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n?.*
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER DEFAULT memory.main.secret_macro(1, 2, 3))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER CHECK (memory.main.secret_macro(x, x)))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER, y INTEGER GENERATED ALWAYS AS (memory.main.secret_macro(x, 1)))
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x nosuchdb.main.mood)
+----
+<REGEX>:Catalog Error: Type with name "nosuchdb\.main\.mood" does not exist because schema "nosuchdb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x hiddendb.main.mood)
+----
+<REGEX>:Catalog Error: Type with name "hiddendb\.main\.mood" does not exist because schema "hiddendb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+CREATE TABLE memory.vis.t8(x INTEGER DEFAULT hiddendb.main.f(1))
+----
+<REGEX>:Catalog Error: Scalar Function with name "hiddendb\.main\.f" does not exist because schema "hiddendb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+# what ALTER TABLE adds, which DuckDB binds when the statement runs
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN c INTEGER DEFAULT memory.main.nosuch_macro(1, 2, 3)
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n?.*
+
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN c INTEGER DEFAULT memory.main.secret_macro(1, 2, 3)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN c INTEGER DEFAULT hiddendb.main.f(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name "hiddendb\.main\.f" does not exist because schema "hiddendb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ADD COLUMN c hiddendb.main.mood
+----
+<REGEX>:Catalog Error: Type with name "hiddendb\.main\.mood" does not exist because schema "hiddendb\.main" does not exist\.\n?(\nLINE 1: .*)?
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER a SET DEFAULT memory.main.secret_macro(1, 2, 3)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+ALTER TABLE memory.vis.ok ALTER a TYPE BIGINT USING memory.main.secret_macro(a, a)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+query I
+SELECT count(*) FROM duckdb_columns() WHERE table_name = 'ok' AND schema_name = 'vis'
+----
+1
+
+# K12: DuckDB binds a CTE only when it is used, so a hidden name in one that is not used does nothing, as a missing
+# name does. What is stored keeps the names as they are written
+query I con_v
+WITH c AS (SELECT * FROM memory.nosuchschema.inside) SELECT 1
+----
+1
+
+query I con_v
+WITH c AS (SELECT * FROM memory.hid.inside) SELECT 1
+----
+1
+
+query I con_v
+WITH c AS (SELECT * FROM memory.main.secret) SELECT 1
+----
+1
+
+query I con_v
+WITH c AS (SELECT memory.hid.m(1)) SELECT 1
+----
+1
+
+query I con_v
+WITH c AS (SELECT * FROM hiddendb.main.t) SELECT 1
+----
+1
+
+statement ok con_v
+EXPLAIN WITH c AS (SELECT * FROM memory.hid.inside) SELECT 1
+
+statement ok con_v
+PREPARE unused_cte AS WITH c AS (SELECT * FROM memory.hid.inside) SELECT 1
+
+query I con_v
+EXECUTE unused_cte
+----
+1
+
+statement ok con_v
+DEALLOCATE unused_cte
+
+statement ok con_v
+CREATE VIEW memory.vis.vc AS WITH c AS (SELECT * FROM memory.hid.inside) SELECT 1 AS one
+
+query T
+SELECT sql FROM duckdb_views() WHERE view_name = 'vc'
+----
+CREATE VIEW vis.vc AS WITH c AS (SELECT * FROM hid.inside) SELECT 1 AS one;
+
+query I con_v
+SELECT one FROM memory.vis.vc
+----
+1
+
+statement ok con_v
+DROP VIEW memory.vis.vc
+
+# a view that DuckDB doesn't bind when it is created keeps its names too, and fails when it is used
+statement ok con_v
+CREATE VIEW memory.vis.vn WITH (defer_binding) AS SELECT * FROM memory.nosuchschema.inside
+
+statement ok con_v
+CREATE VIEW memory.vis.vd WITH (defer_binding) AS SELECT * FROM memory.hid.inside
+
+query T
+SELECT sql FROM duckdb_views() WHERE view_name = 'vd'
+----
+CREATE VIEW vis.vd AS SELECT * FROM hid.inside;
+
+statement error con_v
+SELECT * FROM memory.vis.vn
+----
+<REGEX>:Catalog Error: Table with name "nosuchschema\.inside" does not exist because schema "nosuchschema" does not exist\.\n?
+
+statement error con_v
+SELECT * FROM memory.vis.vd
+----
+<REGEX>:Catalog Error: Table with name "hid\.inside" does not exist because schema "hid" does not exist\.\n?
+
+statement ok con_v
+DROP VIEW memory.vis.vn
+
+statement ok con_v
+DROP VIEW memory.vis.vd
+
+# K13: DuckDB looks the schema of DROP SCHEMA and ALTER SCHEMA up when the statement runs: EXPLAIN plans a missing
+# one, and EXPLAIN ANALYZE fails on it
+statement ok con_v
+EXPLAIN DROP SCHEMA memory.nosuchschema
+
+statement ok con_v
+EXPLAIN DROP SCHEMA memory.hid
+
+statement error con_v
+EXPLAIN ANALYZE DROP SCHEMA memory.nosuchschema
+----
+<REGEX>:Catalog Error: Schema with name nosuchschema does not exist!\n?
+
+statement error con_v
+EXPLAIN ANALYZE DROP SCHEMA memory.hid
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement error con_v
+EXPLAIN ANALYZE ALTER SCHEMA memory.nosuchschema SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name nosuchschema does not exist!\n?
+
+statement error con_v
+EXPLAIN ANALYZE ALTER SCHEMA memory.hid SET (a = 1)
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+# so are the parents of a new schema: the first one that is missing fails as DuckDB fails on it
+statement error con_v
+CREATE SCHEMA nosuchschema.x
+----
+<REGEX>:Catalog Error: "nosuchschema" is not a catalog or schema\n?
+
+statement error con_v
+CREATE SCHEMA hid.x
+----
+<REGEX>:Catalog Error: "hid" is not a catalog or schema\n?
+
+statement error con_v
+CREATE SCHEMA memory.vis.nosuchschema.x
+----
+<REGEX>:Catalog Error: Schema with name nosuchschema does not exist!\n?
+
+statement error con_v
+CREATE SCHEMA memory.vis.hid.x
+----
+<REGEX>:Catalog Error: Schema with name hid does not exist!\n?
+
+statement ok con_v
+EXPLAIN CREATE SCHEMA nosuchschema.x
+
+statement ok con_v
+EXPLAIN CREATE SCHEMA hid.x
+
+# a name alone is a schema of the current catalog, also when a catalog has the name: memory is only partly visible
+statement error con_v
+CREATE SCHEMA nosuchschema
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+statement error con_v
+CREATE SCHEMA hiddendb
+----
+<REGEX>:Permission Error: access_policies: CREATE SCHEMA in catalog memory is refused while policies are set: .*
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE schema_name IN ('hiddendb', 'nosuchschema', 'x')
+----
+0
+
+# K14: every name of a function is checked: the function of a window, the default of a macro parameter and its type
+statement error con_v
+SELECT memory.main.nosuch_macro(a) OVER () FROM memory.vis.ok
+----
+<REGEX>:Catalog Error: Aggregate Function with name nosuch_macro does not exist!\n?.*
+
+statement error con_v
+SELECT memory.main.secret_macro(a) OVER () FROM memory.vis.ok
+----
+<REGEX>:Catalog Error: Aggregate Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+SELECT secret_macro(a) OVER (PARTITION BY a) FROM memory.vis.ok
+----
+<REGEX>:Catalog Error: Aggregate Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+SELECT a FROM memory.vis.ok QUALIFY memory.hid.m(a) OVER () > 0
+----
+<REGEX>:Catalog Error: Aggregate Function with name m does not exist!\n?.*
+
+statement error con_v
+CREATE VIEW memory.vis.wv AS SELECT memory.main.secret_macro(a) OVER () FROM memory.vis.ok
+----
+<REGEX>:Catalog Error: Aggregate Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+CREATE MACRO memory.vis.f9(x := memory.main.nosuch_macro(1)) AS x
+----
+<REGEX>:Catalog Error: Scalar Function with name nosuch_macro does not exist!\n?.*
+
+statement error con_v
+CREATE MACRO memory.vis.f9(x := memory.main.secret_macro(1)) AS x
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_v
+CREATE MACRO memory.vis.f9(x memory.main.nosuch_type) AS x
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?.*
+
+statement error con_v
+CREATE MACRO memory.vis.f9(x memory.main.secret_type) AS x
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?.*
+
+# the enum of PIVOT ... IN, which DuckDB looks up outside the lookups of its binder
+statement error con_v
+SELECT * FROM (PIVOT memory.main.customers ON email IN nosuch_type USING sum(id))
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?.*
+
+statement error con_v
+SELECT * FROM (PIVOT memory.main.customers ON email IN secret_type USING sum(id))
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?.*
+
+statement error con_v
+CREATE VIEW memory.vis.pvv AS SELECT * FROM (PIVOT memory.main.customers ON email IN secret_type USING sum(id))
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?.*
+
+statement error con_v
+CREATE MACRO memory.vis.pvm() AS TABLE SELECT * FROM (PIVOT memory.main.customers ON email IN secret_type USING sum(id))
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?.*
+
+# a name without its schema that DuckDB finds in the default schema of the catalog, where that schema is hidden:
+# nothing that is written names what is hidden, so the name of the entry itself is the missing one
+statement ok
+CREATE TABLE memory.vis.pv(k VARCHAR, v INTEGER)
+
+statement ok
+INSERT INTO memory.vis.pv VALUES ('a', 1)
+
+statement ok
+CREATE VIEW memory.vis.host_pivot AS SELECT * FROM (PIVOT memory.vis.pv ON k IN secret_type USING sum(v))
+
+statement ok con_s
+USE memory.vis
+
+statement ok con_s
+SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
+
+statement error con_s
+SELECT * FROM (PIVOT pv ON k IN nosuch_type USING sum(v))
+----
+<REGEX>:Catalog Error: Type with name nosuch_type does not exist!\n?.*
+
+statement error con_s
+SELECT * FROM (PIVOT pv ON k IN secret_type USING sum(v))
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?.*
+
+statement error con_s
+SELECT 'a'::secret_type
+----
+<REGEX>:Catalog Error: Type with name secret_type does not exist!\n?.*
+
+statement error con_s
+SELECT secret_macro(1)
+----
+<REGEX>:Catalog Error: Scalar Function with name secret_macro does not exist!\n?.*
+
+statement error con_s
+SELECT * FROM secret
+----
+<REGEX>:Catalog Error: Table with name secret does not exist!\n?.*
+
+statement ok con_s
+DROP TABLE IF EXISTS secret
+
+query I
+SELECT count(*) FROM memory.main.secret
+----
+1
+
+# a known limitation, pinned: DuckDB binds the view of the host with lookups of its own, and looks the enum of its
+# PIVOT up outside of them, so the labels of the hidden enum are the columns of the visible view (see the README)
+query I con_s
+SELECT a FROM host_pivot
+----
+1
+
+# K15: a statement that is refused is refused before its names are looked up: the trigger of a hidden table and of a
+# missing one alike
+statement error con_v
+DROP TRIGGER tr ON memory.main.nosuch
+----
+<REGEX>:Permission Error: access_policies: DROP Trigger is refused while policies are set: .*
+
+statement error con_v
+DROP TRIGGER tr ON memory.main.secret
+----
+<REGEX>:Permission Error: access_policies: DROP Trigger is refused while policies are set: .*
+
+statement error con_v
+DROP TRIGGER IF EXISTS tr ON memory.hid.inside
+----
+<REGEX>:Permission Error: access_policies: DROP Trigger is refused while policies are set: .*

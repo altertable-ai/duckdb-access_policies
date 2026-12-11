@@ -37,9 +37,12 @@ public:
 	//! The enforcement context lives for one statement
 	void StatementBegin(ClientContext &context) override;
 	void QueryEnd() override;
-	bool CanRequestRebind() override {
-		return false;
-	}
+	//! With `visible`, the errors of a statement that names hidden objects are raised again on a rebind, as for missing
+	//! ones (HiddenNames::Rewrite)
+	bool CanRequestRebind() override;
+	RebindQueryInfo OnPlanningError(ClientContext &context, SQLStatement &statement, ErrorData &error) override;
+	//! Throws the error that OnPlanningError kept for the rebind, if any
+	static void ThrowPendingError(ClientContext &context);
 	//! A prepared statement is planned again on every execution while policies are active: tags may have changed
 	//! since, and it may have been prepared before the setting was set
 	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
@@ -53,6 +56,8 @@ private:
 	shared_ptr<const AccessPolicies> policies;
 	//! Only used by the thread that plans the connection's queries
 	unique_ptr<EnforcementContext> enforcement;
+	//! The error to raise on the rebind
+	unique_ptr<ErrorData> pending_error;
 };
 
 //! The callback of the `access_policies` setting, for SET and RESET in every scope
