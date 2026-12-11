@@ -13,6 +13,11 @@
 #ifndef _WIN32
 #include <sys/stat.h>
 #endif
+#ifdef __APPLE__
+#include <fcntl.h>
+#include <sys/param.h>
+#include <unistd.h>
+#endif
 
 namespace duckdb {
 
@@ -60,11 +65,51 @@ static string ResolveComponentWise(FileSystem &fs, const string &absolute_path) 
 	return current.empty() ? "/" : current;
 }
 
-//! The forms a path can take once resolved: relative paths are resolved against the working directory, every entry
-//! of file_search_path and `extra_bases`; symbolic links are followed where the path exists; the result is lowercased.
-//! Remote paths lose their scheme, so that aliases of the same store (s3://, s3a://, ...) compare equal
-static vector<string> Normalize(ClientContext &context, const string &path_p,
-                                const vector<string> &extra_bases = vector<string>()) {
+#ifdef __APPLE__
+//! The path that the system gives for an absolute path, where it or a directory above it exists. Names that are not
+//! symbolic links lead to another file too: the firmlink of a volume, an open descriptor under /dev/fd, a file id
+//! under /.vol
+static string SystemPath(FileSystem &fs, const string &absolute_path) {
+	string current = absolute_path;
+	string remainder;
+	while (current.size() > 1) {
+		struct stat info;
+		if (stat(current.c_str(), &info) == 0) {
+			if (!S_ISREG(info.st_mode) && !S_ISDIR(info.st_mode)) {
+				break;
+			}
+			auto descriptor = open(current.c_str(), O_EVTONLY | O_CLOEXEC);
+			if (descriptor < 0) {
+				break;
+			}
+			char buffer[MAXPATHLEN];
+			auto found = fcntl(descriptor, F_GETPATH, buffer) == 0;
+			close(descriptor);
+			if (!found) {
+				break;
+			}
+			return fs.FileSystem::CanonicalizePath(string(buffer) + "/" + remainder);
+		}
+		auto slash = current.find_last_of('/');
+		remainder = current.substr(slash + 1) + "/" + remainder;
+		current = current.substr(0, slash);
+	}
+	return absolute_path;
+}
+#endif
+
+//! The strings a path may be opened as. The first two are what DuckDB opens: the path as given, and as DuckDB expands
+//! it ("~", and the file URLs it knows). The last reads it more loosely than DuckDB does: backslashes as separators,
+//! no surrounding whitespace, a "file:" prefix in any case
+static vector<string> PathReadings(FileSystem &fs, const string &path_p) {
+	vector<string> result;
+	auto add = [&](const string &reading) {
+		if (std::find(result.begin(), result.end(), reading) == result.end()) {
+			result.push_back(reading);
+		}
+	};
+	add(path_p);
+	add(fs.ExpandPath(path_p));
 	auto path = StringUtil::Replace(path_p, "\\", "/");
 	StringUtil::Trim(path);
 	if (StringUtil::StartsWith(StringUtil::Lower(path), "file://")) {
@@ -72,30 +117,19 @@ static vector<string> Normalize(ClientContext &context, const string &path_p,
 	} else if (StringUtil::StartsWith(StringUtil::Lower(path), "file:")) {
 		path = path.substr(5);
 	}
-	auto remote = RemoteLocation(path);
-	if (remote) {
-		return {REMOTE_PREFIX + StringUtil::Lower(StringUtil::Join(SplitComponents(*remote), "/"))};
-	}
-	auto &fs = FileSystem::GetFileSystem(context);
 	if (StringUtil::StartsWith(path, "~")) {
 		path = fs.ExpandPath(path);
 	}
-	vector<string> bases;
-	if (!path.empty() && path[0] == '/') {
-		bases.emplace_back();
-	} else {
-		bases.push_back(FileSystem::GetWorkingDirectory());
-		Value search_path;
-		if (context.TryGetCurrentSetting("file_search_path", search_path) && !search_path.IsNull()) {
-			for (auto &entry : StringUtil::Split(search_path.ToString(), ',')) {
-				StringUtil::Trim(entry);
-				if (!entry.empty()) {
-					bases.push_back(entry);
-				}
-			}
-		}
-		bases.insert(bases.end(), extra_bases.begin(), extra_bases.end());
-	}
+	add(path);
+	return result;
+}
+
+//! The forms a path can take once resolved: relative paths are resolved against the working directory, every entry
+//! of file_search_path and `extra_bases`; symbolic links are followed where the path exists; the result is lowercased.
+//! Remote paths lose their scheme, so that aliases of the same store (s3://, s3a://, ...) compare equal
+static vector<string> Normalize(ClientContext &context, const string &path_p,
+                                const vector<string> &extra_bases = vector<string>()) {
+	auto &fs = FileSystem::GetFileSystem(context);
 	vector<string> result;
 	auto add = [&](const string &form) {
 		auto normalized = StringUtil::Lower(form);
@@ -103,14 +137,43 @@ static vector<string> Normalize(ClientContext &context, const string &path_p,
 			result.push_back(std::move(normalized));
 		}
 	};
-	for (auto &base : bases) {
-		auto full = MakeAbsolute(base.empty() ? path : base + "/" + path);
-		// as written, with "." and ".." collapsed
-		add(fs.FileSystem::CanonicalizePath(full));
-		// with the symbolic links in the part of the path that exists followed
-		add(fs.CanonicalizePath(full));
-		if (StringUtil::Contains(full, "..")) {
-			add(ResolveComponentWise(fs, full));
+	for (auto &path : PathReadings(fs, path_p)) {
+		auto remote = RemoteLocation(path);
+		if (remote) {
+			add(REMOTE_PREFIX + StringUtil::Join(SplitComponents(*remote), "/"));
+			if (FileSystem::IsRemoteFile(path)) {
+				continue;
+			}
+			// a scheme that no file system is known for is opened as a local path, under a directory "scheme:"
+		}
+		vector<string> bases;
+		if (!path.empty() && path[0] == '/') {
+			bases.emplace_back();
+		} else {
+			bases.push_back(FileSystem::GetWorkingDirectory());
+			Value search_path;
+			if (context.TryGetCurrentSetting("file_search_path", search_path) && !search_path.IsNull()) {
+				for (auto &entry : StringUtil::Split(search_path.ToString(), ',')) {
+					StringUtil::Trim(entry);
+					if (!entry.empty()) {
+						bases.push_back(entry);
+					}
+				}
+			}
+			bases.insert(bases.end(), extra_bases.begin(), extra_bases.end());
+		}
+		for (auto &base : bases) {
+			auto full = MakeAbsolute(base.empty() ? path : base + "/" + path);
+			// as written, with "." and ".." collapsed
+			add(fs.FileSystem::CanonicalizePath(full));
+			// with the symbolic links in the part of the path that exists followed
+			add(fs.CanonicalizePath(full));
+			if (StringUtil::Contains(full, "..")) {
+				add(ResolveComponentWise(fs, full));
+			}
+#ifdef __APPLE__
+			add(SystemPath(fs, full));
+#endif
 		}
 	}
 	return result;
@@ -120,8 +183,9 @@ static bool HasGlobCharacters(const string &component) {
 	return component.find_first_of("*?[") != string::npos;
 }
 
-//! Whether a normalized pattern can match the normalized path, a path under it, or a directory above it
-static bool PatternReaches(const string &pattern, const string &path) {
+//! Whether a normalized pattern can match the normalized path, a path under it, or a directory above it. A `literal`
+//! pattern is a path: its glob characters are part of its names
+static bool PatternReaches(const string &pattern, const string &path, bool literal = false) {
 	if (StringUtil::StartsWith(pattern, REMOTE_PREFIX) != StringUtil::StartsWith(path, REMOTE_PREFIX)) {
 		return false;
 	}
@@ -133,11 +197,17 @@ static bool PatternReaches(const string &pattern, const string &path) {
 			return true;
 		}
 		auto &component = pattern_components[i];
+		auto &target = path_components[i];
+		if (literal) {
+			if (component != target) {
+				return false;
+			}
+			continue;
+		}
 		if (component.find("**") != string::npos || component.find('{') != string::npos) {
 			// recursive globs and brace alternatives can reach anything below this point
 			return true;
 		}
-		auto &target = path_components[i];
 		if (HasGlobCharacters(component) ? !Glob(target.c_str(), target.size(), component.c_str(), component.size())
 		                                 : component != target) {
 			return false;
@@ -252,12 +322,47 @@ void PathGuard::Check(const string &path, const string &what) {
 	if (closed_paths.empty()) {
 		return;
 	}
+	auto refuse = [&](const ClosedPath &closed_path) {
+		throw PermissionException(PolicyError::Format("%s is refused: \"%s\" is in %s, which cannot be read or "
+		                                              "written directly while policies are set",
+		                                              what, path, closed_path.description));
+	};
 	for (auto &candidate : Normalize(context, path)) {
 		for (auto &closed_path : closed_paths) {
 			if (PatternReaches(candidate, closed_path.path)) {
-				throw PermissionException(PolicyError::Format("%s is refused: \"%s\" is in %s, which cannot be read or "
-				                                              "written directly while policies are set",
-				                                              what, path, closed_path.description));
+				refuse(closed_path);
+			}
+		}
+	}
+	if (!FileSystem::HasGlob(path) || FileSystem::IsRemoteFile(path)) {
+		return;
+	}
+	// the text of a glob does not tell which symbolic links its components match: the files it matches do
+	auto &fs = FileSystem::GetFileSystem(context);
+	//! Per directory of a match, whether a file in it can be a closed path
+	unordered_map<string, bool> directories;
+	for (auto &match : fs.Glob(path)) {
+		auto full = MakeAbsolute(match.path);
+		auto slash = full.find_last_of('/');
+		auto directory = slash == 0 ? string("/") : full.substr(0, slash);
+		auto entry = directories.find(directory);
+		if (entry == directories.end()) {
+			bool reaches = false;
+			for (auto &form : Normalize(context, directory)) {
+				for (auto &closed_path : closed_paths) {
+					reaches = reaches || PatternReaches(form, closed_path.path, true);
+				}
+			}
+			entry = directories.emplace(directory, reaches).first;
+		}
+		if (!entry->second && !MayBeSymbolicLink(full)) {
+			continue;
+		}
+		for (auto &form : Normalize(context, full)) {
+			for (auto &closed_path : closed_paths) {
+				if (PatternReaches(form, closed_path.path, true)) {
+					refuse(closed_path);
+				}
 			}
 		}
 	}
