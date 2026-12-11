@@ -117,14 +117,6 @@ SELECT count(*) FROM duckdb_settings() WHERE name = 'access_policies'
 ----
 1
 
-statement ok con_principal
-SET access_policies = '{"principal": "ann", "visible": [{"catalogs": ["memory"]}]}'
-
-query T con_principal
-SELECT access_policies_principal()
-----
-ann
-
 # `visible` is set only where the connection's current schema, and its search path, are visible
 statement error con_k6_main
 SET access_policies = '{"visible": [{"schemas": ["memory.vis"]}]}'
@@ -236,3 +228,22 @@ statement error con_v
 USE "hiddendb"."main"
 ----
 <REGEX>:Catalog Error: SET schema: No catalog \+ schema named "hiddendb\.main" found\.\n?
+
+# K7: `visible` is set with the policies, before the lock, and makes them unreadable
+statement ok con_k7_locked
+SET lock_access_policies = true
+
+statement error con_k7_locked
+SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+----
+<REGEX>:Permission Error: access_policies: SET access_policies is refused: the policies of this connection are locked \(lock_access_policies\)\n?
+
+statement error con_v
+FROM duckdb_access_policies()
+----
+<REGEX>:Permission Error: access_policies: table function duckdb_access_policies is refused while policies are set: it lists the policies, which can name objects that are not visible\n\nLINE 1: .*
+
+statement error con_v
+SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'
+----
+<REGEX>:Permission Error: "access_policies" is already set for this connection and cannot be changed or reset\n?

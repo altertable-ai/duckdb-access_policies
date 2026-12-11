@@ -204,7 +204,10 @@ SELECT function_name FROM read_csv('test/sql/setup/reviewed_scalar_functions.csv
 
 # policies without `visible` hide no table: index_key is theirs to call
 statement ok con_masks
-SET access_policies = '{"masks": [{"name": "m", "columns": ["memory.main.customers.email"], "default": "NULL"}]}'
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_masks
+CREATE TEMP MASKING POLICY m ON COLUMN email IN memory.main.customers AS (val) -> NULL
 
 statement error con_masks
 SELECT index_key({'catalog': 'memory', 'schema': 'main', 'table': 'secret'}, 'nosuch', 1)

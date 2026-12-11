@@ -172,12 +172,12 @@ PolicyResolver::LatestColumns(const string &display_name, TableCatalogEntry &tab
 	return result;
 }
 
-optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &column_path,
+optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &table_path, const string &column_name,
                                                          optional_ptr<const vector<MetadataTag>> tags,
                                                          const string &display_name) const {
 	optional_ptr<const MaskPolicy> mask;
 	for (auto &candidate : policies.masks) {
-		if (!candidate.selector.Matches(column_path, tags)) {
+		if (!candidate.Matches(table_path, column_name, tags)) {
 			continue;
 		}
 		if (mask) {
@@ -214,7 +214,7 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 			column_tags = latest.tags;
 		}
 		auto display = result.name + "." + column_name;
-		auto mask = MatchMask(column_path, column_tags, display);
+		auto mask = MatchMask(table_path, column_path.back(), column_tags, display);
 		if (mask && column.Generated()) {
 			throw NotImplementedException(PolicyError::Format("mask \"%s\" matches generated column %s, which "
 			                                                  "cannot be masked",
@@ -224,9 +224,8 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 		result.column_masks.push_back(mask);
 	}
 
-	auto table_tags = tags ? &tags->table_tags : nullptr;
 	for (auto &filter : policies.row_filters) {
-		if (filter.selector.Matches(table_path, table_tags)) {
+		if (filter.Matches(table_path)) {
 			result.row_filters.push_back(filter);
 		}
 	}

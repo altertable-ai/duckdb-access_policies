@@ -615,7 +615,10 @@ SELECT current_setting('nosuch_setting')
 
 # connections without `visible` keep their suggestions
 statement ok con_plain
-SET access_policies = $${"masks": [{"name": "salary", "columns": ["memory.main.secret.salary"], "default": "NULL"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_plain
+CREATE TEMP MASKING POLICY salary ON COLUMN salary IN memory.main.secret AS (val) -> NULL
 
 statement error con_plain
 SELECT * FROM memory.main.secre

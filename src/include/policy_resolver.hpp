@@ -66,7 +66,7 @@ private:
 	static vector<ColumnMetadata> LatestColumns(const string &display_name, TableCatalogEntry &table,
 	                                            const DuckLakeTableTags &tags);
 	//! The mask that applies to a column, if any
-	optional_ptr<const MaskPolicy> MatchMask(const vector<string> &column_path,
+	optional_ptr<const MaskPolicy> MatchMask(const vector<string> &table_path, const string &column_name,
 	                                         optional_ptr<const vector<MetadataTag>> tags,
 	                                         const string &display_name) const;
 

@@ -7,17 +7,18 @@ include test/sql/setup/ducklake_users.test_template
 statement ok
 CREATE TABLE memory.people AS SELECT range AS id, 'p' || range || '@x.io' AS email FROM range(10000)
 
-# without the setting: plain plans
+# without policies: plain plans
 query II
 EXPLAIN SELECT * FROM lake.users
 ----
 physical_plan	<!REGEX>:.*Secure View.*
 
 statement ok
-SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
-  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}},
-            {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"';
+CREATE TEMP MASKING POLICY people_emails ON COLUMN email IN memory.main.people AS (val) -> 'hidden'
 
 # F1: a table no policy matches gets a plain plan
 query II

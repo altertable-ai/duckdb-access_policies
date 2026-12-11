@@ -37,7 +37,7 @@ unique_ptr<FunctionData> ListingBind(ClientContext &context, TableFunctionBindIn
 		return_types.push_back(column.second);
 	}
 	auto data = make_uniq<ListingData>();
-	data->rows = listing.rows();
+	data->rows = listing.rows(context);
 	std::sort(data->rows.begin(), data->rows.end(), [](const vector<Value> &a, const vector<Value> &b) {
 		return StringValue::Get(a[0]) < StringValue::Get(b[0]);
 	});

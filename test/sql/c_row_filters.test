@@ -1,22 +1,19 @@
 # name: test/sql/c_row_filters.test
-# description: C. Row filters, with the PII masks, selected by a table tag
+# description: C. Row filters, with the PII masks, on a table named by the policy
 # group: [sql]
 
 include test/sql/setup/ducklake_users.test_template
 
-# create a later snapshot before tagging, so that version 2 holds the rows (time travel below)
+# create a later snapshot, so that version 2 is an older one that still holds the rows (time travel below)
 statement ok
 INSERT INTO lake.other VALUES (1)
 
-statement ok con2
-EXECUTE tag_table('users', 'scope', 'country')
+statement ok
+SET active_grammar_extensions = ['access_policies']
 
 statement ok
-SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
-  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}}],
-  "row_filters": [{"name": "own_country", "tag": {"name": "scope", "value": "country"},
-                   "filter": "country = access_policies_attribute('country')"}]}$$
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"';
+CREATE TEMP ROW FILTER POLICY own_country ON lake.main.users USING (country = upper('fr'));
 
 # C1: only matching rows exist
 query II
@@ -198,14 +195,14 @@ SELECT count(*) FROM (SELECT 'US' AS country) x, lake.users u WHERE u.country = 
 
 # a macro the user creates cannot stand in for a function the filter calls
 statement ok
-CREATE TEMP MACRO access_policies_attribute(x) AS 'US'
+CREATE TEMP MACRO upper(x) AS 'US'
 
 query I
 SELECT count(*) FROM lake.users
 ----
 2
 
-# tag changes apply to the next query, prepared statements included
+# policy changes apply to the next query, prepared statements included
 statement ok
 PREPARE count_users AS SELECT count(*) FROM lake.users
 
@@ -214,16 +211,16 @@ EXECUTE count_users
 ----
 2
 
-statement ok con2
-EXECUTE untag_table('users', 'scope')
+statement ok
+DROP ROW FILTER POLICY own_country
 
 query I
 EXECUTE count_users
 ----
 3
 
-statement ok con2
-EXECUTE tag_table('users', 'scope', 'country')
+statement ok
+CREATE TEMP ROW FILTER POLICY own_country ON lake.main.users USING (country = upper('fr'))
 
 query I
 EXECUTE count_users
@@ -256,7 +253,7 @@ physical_plan	<REGEX>:.*Secure View.*own_country.*pii.*
 query II
 EXPLAIN SELECT * FROM lake.users
 ----
-physical_plan	<!REGEX>:.*(access_policies_attribute|FILTER|DUCKLAKE_SCAN|Ducklake Scan).*
+physical_plan	<!REGEX>:.*(upper|FILTER|DUCKLAKE_SCAN|Ducklake Scan).*
 
 # a table that only a row filter matches is protected even when no masked column is read
 query II

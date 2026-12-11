@@ -45,8 +45,8 @@ void SettingRules::Check(PathGuard &paths, const string &name, SetScope scope, o
 		// policies cannot read variables
 		return;
 	}
-	if (StringUtil::CIEquals(name, ACCESS_POLICIES_SETTING)) {
-		// the setting refuses to be changed once it is set
+	if (StringUtil::CIEquals(name, LOCK_SETTING) || StringUtil::CIEquals(name, ACCESS_POLICIES_SETTING)) {
+		// the settings refuse to be changed once they are set, and once the policies are locked
 		return;
 	}
 	auto what = StringUtil::Format("%s %s", value ? "SET" : "RESET", name);
@@ -69,7 +69,7 @@ void SettingRules::Register(ExtensionLoader &loader) {
 	RulesListing listing;
 	listing.function_name = "access_policies_setting_rules";
 	listing.columns = {{"setting_name", LogicalType::VARCHAR}, {"checks_paths", LogicalType::BOOLEAN}};
-	listing.rows = [] {
+	listing.rows = [](ClientContext &context) {
 		vector<vector<Value>> rows;
 		for (auto &entry : Rules()) {
 			rows.push_back({Value(entry.first), Value::BOOLEAN(entry.second == SettingAccess::CHECK_PATH)});

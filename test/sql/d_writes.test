@@ -14,10 +14,11 @@ statement ok
 CREATE TABLE memory.open(id INTEGER)
 
 statement ok
-SET access_policies = $${"principal": "svc_mcp", "attributes": {"country": "FR"},
-  "masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'", "JSON": "'\"PII_MASKED\"'"}},
-            {"name": "people_emails", "columns": ["memory.main.people.email"], "default": "'hidden'"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED', (val JSON) -> '"PII_MASKED"';
+CREATE TEMP MASKING POLICY people_emails ON COLUMN email IN memory.main.people AS (val) -> 'hidden'
 
 statement error
 INSERT INTO lake.users (id) VALUES (4)
@@ -204,7 +205,7 @@ DROP TABLE memory.referencing
 statement ok
 DROP TABLE memory.keyed
 
-# a foreign key made before the policies were set: whether a write to a linked table succeeds tells whether a hidden
+# a foreign key made before the policies were created: whether a write to a linked table succeeds tells whether a hidden
 # row holds a key, so the tables linked to a protected table are read-only, both ways
 statement ok con2
 CREATE TABLE memory.depts(id INTEGER PRIMARY KEY, label VARCHAR)
@@ -222,9 +223,11 @@ statement ok con2
 CREATE TABLE memory.notes(staff_id INTEGER REFERENCES memory.staff(id), staff_email VARCHAR REFERENCES memory.staff(email))
 
 statement ok con_fk
-SET access_policies = $${"attributes": {"country": "FR"},
-  "masks": [{"name": "staff_email", "columns": ["memory.main.staff.email"], "default": "'hidden'"}],
-  "row_filters": [{"name": "own_country", "tables": ["memory.main.staff"], "filter": "country = access_policies_attribute('country')"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_fk
+CREATE TEMP MASKING POLICY staff_email ON COLUMN email IN memory.main.staff AS (val) -> 'hidden';
+CREATE TEMP ROW FILTER POLICY own_country ON memory.main.staff USING (country = 'FR')
 
 query I con_fk
 SELECT id FROM memory.staff
@@ -301,7 +304,10 @@ statement ok con2
 CREATE UNIQUE INDEX deps_idx ON memory.deps(id)
 
 statement ok con_deps
-SET access_policies = $${"masks": [{"name": "deps_ids", "columns": ["memory.main.deps.id"], "default": "NULL"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_deps
+CREATE TEMP MASKING POLICY deps_ids ON COLUMN id IN memory.main.deps AS (val) -> NULL
 
 statement error con_deps
 DROP SEQUENCE memory.util.ids CASCADE

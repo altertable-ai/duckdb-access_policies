@@ -35,9 +35,16 @@ statement ok
 CREATE TABLE memory.vis.vdep(id INTEGER DEFAULT nextval('memory.vis.vdep_seq'))
 
 statement ok con_k8
-SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.pk"]}, {"schemas": ["memory.vis"]}],
-  "masks": [{"name": "salary_mask", "columns": ["memory.main.secret.salary"], "default": "NULL"},
-            {"name": "dep_mask", "columns": ["memory.main.hid_dep.r"], "default": "NULL"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_k8
+CREATE TEMP MASKING POLICY salary_mask ON COLUMN salary IN memory.main.secret AS (val) -> NULL
+
+statement ok con_k8
+CREATE TEMP MASKING POLICY dep_mask ON COLUMN r IN memory.main.hid_dep AS (val) -> NULL
+
+statement ok con_k8
+SET access_policies = $${"visible": [{"tables": ["memory.main.customers", "memory.main.pk"]}, {"schemas": ["memory.vis"]}]}$$
 
 statement error con_k8
 COPY memory.main.secret FROM '__TEST_DIR__/k8.csv'

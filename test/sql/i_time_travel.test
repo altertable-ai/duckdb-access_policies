@@ -10,8 +10,10 @@ statement ok con2
 EXECUTE tag_column('users', 'email', 'pii', 'true')
 
 statement ok con1
-SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con1
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED'
 
 query I con1
 SELECT email FROM lake.users AT (TIMESTAMP => now()) ORDER BY id LIMIT 1
@@ -61,8 +63,10 @@ statement ok con2
 ATTACH 'ducklake:{DUCKLAKE_CONNECTION}' AS lake (DATA_PATH '{DATA_PATH}/{BASE_TEST_NAME}', SNAPSHOT_VERSION getvariable('pinned'))
 
 statement ok con3
-SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con3
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED'
 
 query I con3
 SELECT email FROM lake.t ORDER BY id LIMIT 1

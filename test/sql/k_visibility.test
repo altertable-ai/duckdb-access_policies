@@ -57,11 +57,16 @@ SET access_policies = '{"visible": [{"catalogs": ["a"]}, {"tag": {"name": ""}}]}
 ----
 Invalid Input Error: Invalid value for "access_policies": the tag name of entry 2 of "visible" cannot be empty
 
-# masks and row filters keep their messages
+# the setting holds `visible` only: masks and row filters are policy statements
 statement error con_k0_mask_form
-SET access_policies = '{"masks": [{"name": "m", "columns": ["a.b"], "default": "NULL"}]}'
+SET access_policies = '{"masks": []}'
 ----
-Invalid Input Error: Invalid value for "access_policies": policy "m": "a.b" must have the form catalog.schema.table.column
+Invalid Input Error: Invalid value for "access_policies": unknown field "masks" in the value
+
+statement error con_k0_missing
+SET access_policies = '{}'
+----
+Invalid Input Error: Invalid value for "access_policies": missing field "visible" in the value
 
 statement ok con_k0_catalog
 SET access_policies = '{"visible": [{"catalogs": ["memory"]}]}'

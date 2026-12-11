@@ -2,8 +2,8 @@
 # that tag and untag columns and tables by writing to the metadata tables:
 #   EXECUTE tag_column('users', 'email', 'pii', 'true')
 #   EXECUTE untag_column('users', 'email', 'pii')
-#   EXECUTE tag_table('users', 'scope', 'country')
-#   EXECUTE untag_table('users', 'scope')
+#   EXECUTE tag_table('users', 'pii', 'true')
+#   EXECUTE untag_table('users', 'pii')
 
 require ducklake
 

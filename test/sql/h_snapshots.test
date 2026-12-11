@@ -10,8 +10,10 @@ statement ok con2
 EXECUTE tag_column('users', 'email', 'pii', 'true')
 
 statement ok con1
-SET access_policies = $${"masks": [{"name": "pii", "tag": {"name": "pii", "value": "true"},
-             "by_type": {"VARCHAR": "'PII_MASKED'"}}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con1
+CREATE TEMP MASKING POLICY pii ON TAG pii = 'true' AS (val VARCHAR) -> 'PII_MASKED'
 
 # H1: another connection renames the table and creates an untagged one under its name while con1 reads in a
 # transaction: con1 still reads the old table, which is still masked
@@ -89,7 +91,10 @@ statement ok con2
 ALTER TABLE lake.swapped RENAME tmp TO b
 
 statement ok con_tz
-SET access_policies = $${"masks": [{"name": "secret", "columns": ["lake.main.swapped.b"], "default": "NULL"}]}$$
+SET active_grammar_extensions = ['access_policies']
+
+statement ok con_tz
+CREATE TEMP MASKING POLICY secret ON COLUMN b IN lake.main.swapped AS (val) -> NULL
 
 query II con_tz
 SELECT b, a FROM lake.swapped

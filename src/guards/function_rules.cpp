@@ -229,6 +229,11 @@ const case_insensitive_map_t<FunctionRule> &TableRules() {
 	    {"pg_timezone_names", Allowed()},
 	    {"access_policies_function_rules", Allowed()},
 	    {"access_policies_setting_rules", Allowed()},
+	    // the policies of the connection: the statements that change them are refused once they are locked. With
+	    // `visible`, the policies are not readable: they would name what the session can't see
+	    {"duckdb_access_policies",
+	     Allowed(RefusedWhenVisible("it lists the policies, which can name objects that are not visible"))},
+	    {POLICY_STATEMENT_FUNCTION, Allowed()},
 	    // the catalog, the settings and the state of the connection
 	    {"duckdb_approx_database_count", Allowed(RefusedWhenVisible(VISIBLE_CATALOGS_REASON))},
 	    {"duckdb_available_metrics", Allowed()},
@@ -466,7 +471,7 @@ void FunctionRules::Register(ExtensionLoader &loader) {
 	listing.columns = {{"function_name", LogicalType::VARCHAR}, {"function_kind", LogicalType::VARCHAR},
 	                   {"allowed", LogicalType::BOOLEAN},       {"checks_paths", LogicalType::BOOLEAN},
 	                   {"reason", LogicalType::VARCHAR},        {"visible_rule", LogicalType::VARCHAR}};
-	listing.rows = [] {
+	listing.rows = [](ClientContext &context) {
 		vector<vector<Value>> rows;
 		auto add = [&](const case_insensitive_map_t<FunctionRule> &rules, const char *kind) {
 			for (auto &entry : rules) {

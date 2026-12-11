@@ -16,8 +16,6 @@
 
 namespace duckdb {
 
-static constexpr const char *VALUE_NAME = "val";
-
 //===--------------------------------------------------------------------===//
 // Casting the result to the column's type
 //===--------------------------------------------------------------------===//
@@ -86,14 +84,15 @@ static unique_ptr<Expression> CastMaskResult(ClientContext &context, unique_ptr<
 unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const MaskPolicy &mask,
                                 const BoundColumnRefExpression &value, const string &column) {
 	auto &type = value.GetReturnType();
+	auto &overload = mask.OverloadFor(type);
 	unique_ptr<Expression> result;
-	// `val` is bound to a table index of its own, and then replaced by the column
+	// the parameter is bound to a table index of its own, and then replaced by the column
 	auto value_index = binder.GenerateTableIndex();
 	try {
-		auto expression = mask.ExpressionFor(type).expression->Copy();
+		auto expression = overload.expression.expression->Copy();
 		auto mask_binder = Binder::CreateBinder(context);
 		PolicyCatalog::Restrict(*mask_binder, StringUtil::Format("mask \"%s\"", mask.name));
-		vector<Identifier> names {Identifier(VALUE_NAME)};
+		vector<Identifier> names {Identifier(overload.parameter)};
 		vector<LogicalType> types {type};
 		mask_binder->bind_context.AddGenericBinding(value_index, Identifier("access_policies_mask_input"), names,
 		                                            types);
@@ -116,7 +115,7 @@ unique_ptr<Expression> BindMask(ClientContext &context, Binder &binder, const Ma
 		child = value.Copy();
 	});
 	if (foreign_reference) {
-		throw BinderException(PolicyError::Format("mask \"%s\" can only refer to %s", mask.name, VALUE_NAME));
+		throw BinderException(PolicyError::Format("mask \"%s\" can only refer to %s", mask.name, overload.parameter));
 	}
 	PolicyGuard::GuardExpression(context, result, StringUtil::Format("mask \"%s\" on column %s", mask.name, column));
 	return CastMaskResult(context, std::move(result), type, mask.name, column);
