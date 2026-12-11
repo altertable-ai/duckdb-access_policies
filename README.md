@@ -431,7 +431,9 @@ CREATE TEMP MASKING POLICY pii
   row as a struct (`SELECT u FROM t u`, `to_json(u)`), `WHERE`, joins, `GROUP BY`, `ORDER BY`, aggregates, window
   functions, subqueries, CTEs, views (whoever created them), `query()` and `query_table()`, `CREATE TABLE AS`,
   `INSERT ... SELECT`, `COPY ... TO`, `SUMMARIZE` and `stats()`. Nested types and `JSON` are masked as a whole.
-- **Two masks on one column** is an error that names both policies, for any query on that table.
+- **One mask per column: the last one.** When several masks match a column, the one created last applies, and only
+  that one. A mask dropped and created again counts as created last. Since tags are read at query time, which masks
+  match a column can change from one query to the next: the order of creation is what decides between them.
 - **Errors raised by a mask don't show their message**: a failing `CAST` or function would quote the value it read
   (`Could not convert string 'alice@x.io'`). The query fails with an error that names the mask and the column, and
   nothing else. `error()` with a constant message keeps its message, since the policy chose it.
@@ -925,7 +927,6 @@ The query fails rather than returning unprotected data when:
 - a row filter doesn't bind (for example after a column it uses was dropped), reads its own table, or fails when it
   runs (without the message of the error, which could quote a value);
 - a mask fails when it runs (without the message of the error either);
-- two masks match one column;
 - tags can't be read, or a DuckLake table or column can't be found in the metadata (for example time travel to a
   table or column that was dropped since), or the transaction changed the schema of the DuckLake catalog; with
   `visible`, the tables and views that can't be told apart are hidden;

@@ -136,6 +136,7 @@ struct VisibleObjects {
 //! The policies of a connection. A value is never changed once it is shared: creating or dropping a policy makes a
 //! new one, so that a statement keeps the policies it started with
 struct AccessPolicies {
+	//! In the order they were created: of the masks that match a column, the last one applies
 	vector<MaskPolicy> masks;
 	vector<RowFilterPolicy> row_filters;
 	//! The `visible` allow-list, or nullptr when every object is visible

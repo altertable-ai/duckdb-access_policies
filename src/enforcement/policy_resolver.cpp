@@ -173,22 +173,14 @@ PolicyResolver::LatestColumns(const string &display_name, TableCatalogEntry &tab
 }
 
 optional_ptr<const MaskPolicy> PolicyResolver::MatchMask(const vector<string> &table_path, const string &column_name,
-                                                         optional_ptr<const vector<MetadataTag>> tags,
-                                                         const string &display_name) const {
-	optional_ptr<const MaskPolicy> mask;
-	for (auto &candidate : policies.masks) {
-		if (!candidate.Matches(table_path, column_name, tags)) {
-			continue;
+                                                         optional_ptr<const vector<MetadataTag>> tags) const {
+	// the masks are in the order they were created: the last one that matches applies
+	for (auto candidate = policies.masks.rbegin(); candidate != policies.masks.rend(); candidate++) {
+		if (candidate->Matches(table_path, column_name, tags)) {
+			return &*candidate;
 		}
-		if (mask) {
-			throw PermissionException(PolicyError::Format("column %s is matched by more than one mask (%s), so the "
-			                                              "query is refused",
-			                                              display_name,
-			                                              PolicyError::Names({mask->name, candidate.name})));
-		}
-		mask = &candidate;
 	}
-	return mask;
+	return nullptr;
 }
 
 ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<const DuckLakeTableTags> tags) const {
@@ -214,7 +206,7 @@ ResolvedTable PolicyResolver::ResolveTable(const Target &target, optional_ptr<co
 			column_tags = latest.tags;
 		}
 		auto display = result.name + "." + column_name;
-		auto mask = MatchMask(table_path, column_path.back(), column_tags, display);
+		auto mask = MatchMask(table_path, column_path.back(), column_tags);
 		if (mask && column.Generated()) {
 			throw NotImplementedException(PolicyError::Format("mask \"%s\" matches generated column %s, which "
 			                                                  "cannot be masked",

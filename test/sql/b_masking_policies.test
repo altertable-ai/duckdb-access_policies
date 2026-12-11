@@ -108,23 +108,48 @@ SELECT email FROM lake.users
 ----
 <REGEX>:.*denied: masked row.*
 
-# B12: two masks on one column fail the query
+# B12: of the masks that match a column, the one created last applies, and only that one
 statement ok con_two
 SET active_grammar_extensions = ['access_policies']
 
 statement ok con_two
-CREATE TEMP MASKING POLICY m1 ON TAG pii AS (val) -> NULL;
-CREATE TEMP MASKING POLICY m2 ON COLUMN email IN lake.main.users AS (val) -> NULL
+CREATE TEMP MASKING POLICY m1 ON TAG pii AS (val VARCHAR) -> 'm1';
+CREATE TEMP MASKING POLICY m2 ON COLUMN email IN lake.main.users AS (val VARCHAR) -> val || ' m2'
 
-statement error con_two
-SELECT email FROM lake.users
+query III con_two
+SELECT id, email, age FROM lake.users WHERE id = 1
 ----
-<REGEX>:.*access_policies.*m1.*m2.*
+1	alice@x.io m2	NULL
 
-statement error con_two
-SELECT id FROM lake.users
+query I con_two
+SELECT count(*) FROM lake.users WHERE email = 'm1'
 ----
-<REGEX>:.*access_policies.*m1.*m2.*
+0
+
+query II con_two
+EXPLAIN SELECT email FROM lake.users
+----
+physical_plan	<REGEX>:.*masks: "m2" on email.*
+
+# a mask created again comes last
+statement ok con_two
+DROP MASKING POLICY m1;
+CREATE TEMP MASKING POLICY m1 ON TAG pii AS (val VARCHAR) -> 'm1'
+
+query II con_two
+SELECT email, age FROM lake.users WHERE id = 1
+----
+m1	NULL
+
+# the order is the order of creation, whatever selects the column
+statement ok con_two
+DROP MASKING POLICY m2;
+CREATE TEMP MASKING POLICY m2 ON COLUMN email IN lake.main.users AS (val VARCHAR) -> val || ' m2'
+
+query I con_two
+SELECT email FROM lake.users WHERE id = 1
+----
+alice@x.io m2
 
 # a column selector on a DuckLake table
 statement ok con_lake_columns
